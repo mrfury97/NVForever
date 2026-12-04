@@ -438,6 +438,20 @@ fn describe(weather: Option<&str>, w: f32, wind: f32, d: f32, far: f32, multipli
     )
 }
 
+/// Current outdoor desert-haze density for `sky` (0 when desert haze is off, indoors, or not
+/// installed). Used by `underwater.rs` when exiting water in `PostUpdate` so `inscattering.z`
+/// is restored immediately without a 1-frame haze drop.
+pub(crate) fn current_density(sky: &SkyState, graphics: Option<&crate::graphics::Graphics>) -> f32 {
+    if !graphics.is_some_and(|g| g.desert_haze) || !crate::fog::installed() || PATCH.load(Ordering::Relaxed) != PATCH_IN_PLACE || sky.interior.is_some() {
+        return 0.0;
+    }
+    let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
+    let (near, far, strength) = range.unwrap_or((0.0, 0.0, 0.0));
+    let wind_now = f32::from(sky.weather.wind_speed);
+    let wind = sky.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.fade);
+    density(near, far, sky.fog_power(), strength, wind, 1.0)
+}
+
 /// Every frame after the sky: with the switch on, outdoors, write the haze's numbers into
 /// the camera's fog from the sky as it is now; otherwise leave the fog as the sky set it.
 fn update_haze(
@@ -492,7 +506,12 @@ fn update_haze(
     let d = density(near, far, power, strength, wind, multiplier);
     let far_now = effective_far(near, far);
     let up = smoothstep(0.0, SUN_RISE_DEG, sky.sun_elevation());
-    let target = sun_target(sky.color(ColorType::Fog), sky.color(ColorType::Sunlight), up);
+    let target = if nvf_assets::authored::physical_pbr() {
+        sun_target(sky.physical_horizon_color(), sky.physical_horizon_sun_color(), up)
+    } else {
+        let base = sun_target(sky.color(ColorType::Fog), sky.color(ColorType::Sunlight), up);
+        if !crate::lights::display_clip() { nvf_assets::tone_input::tony_inverse_rgb(base) } else { base }
+    };
 
     // The base height: the ground under the camera, smoothed.
     let cam = crate::world::bevy_to_game(cam_t.translation);

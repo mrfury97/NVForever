@@ -378,7 +378,7 @@ pub fn air_uniform(cam: &AirCamera, phase: &NormedPhase, view: &AirViewInputs) -
         phase: Vec4::from_array(packed.phase),
         phase2: Vec4::from_array(packed.phase2),
         light: cam.to_light.extend(medium_air::light_flag(cam.has_light && cam.draws, cam.tune.floor)),
-        fog_colour: cam.fog_colour.extend(if cam.display_blend { 1.0 } else { 0.0 }),
+        fog_colour: cam.fog_colour.extend(if cam.display_blend { if nvf_assets::authored::physical_pbr() { 2.0 } else { 1.0 } } else { 0.0 }),
         misc: Vec4::new(cam.tune.occluders.code() as f32, cam.tune.samples.clamp(1, 8) as f32, cam.tune.sky_weight, cam.tune.sky_phase),
         viewport: Vec4::new(view.origin.x as f32, view.origin.y as f32, view.render.x.max(1) as f32, view.render.y.max(1) as f32),
         // Filled by [`AirGpuUniform::with_terrain`].

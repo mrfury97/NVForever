@@ -745,10 +745,12 @@ mod tests {
         assert_eq!(result.matches("air_near_share(").count(), 1);
         assert!(!block(&source, "fn air_correction(").contains("air_near_share("));
         assert!(result.contains("let t = air_sample_blend(air_far_blend(s), f_near);"));
-        // The bright hold acts on gains alone and before the colour and the views' scalar.
-        assert!(result.contains("if c > 0.0 {\n        c = c * (1.0 - t * air_bright_hold(px.src_peak, c * mix(px.fog_peak, px.src_peak, t)));"));
+        // The bright hold acts on gains alone (both linear HDR and display paths) before the colour and the views' scalar.
+        assert!(result.contains("if c > 0.0 {\n        if px.linear_hdr {\n            let p0 = air_hdr_peak(px.src_peak);"));
+        assert!(result.contains("c = c * (1.0 - t * air_bright_hold(px.src_peak, c * mix(px.fog_peak, px.src_peak, t)));"));
         assert!(result.find("air_bright_hold(").expect("the hold") < result.find("var delta = c * budget;").expect("the change"));
-        assert!(source.contains("px.src_d = pow(air_held(src.rgb), vec3<f32>(1.0 / DISPLAY_GAMMA));"));
+        assert!(source.contains("let src_lin = air_held(src.rgb);"));
+        assert!(source.contains("px.src_d = select(pow(src_lin, vec3<f32>(1.0 / DISPLAY_GAMMA)), src_lin, px.linear_hdr);"));
         assert!(result.contains("air_correction(px, f_near, vc, t)") && result.contains("mix(px.fog_d, px.src_d, vec3<f32>(t))"));
     }
 

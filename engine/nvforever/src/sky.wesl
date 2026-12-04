@@ -85,10 +85,10 @@ const ATMO_RE: f32 = 6360.0;
 const ATMO_RA: f32 = 6460.0;
 const ATMO_H0: f32 = 1.1;
 const ATMO_HR: f32 = 8.0;
-const ATMO_HM: f32 = 1.0;
+const ATMO_HM: f32 = 1.2;
 const ATMO_SUN_IRRADIANCE: f32 = 8.2;
-const BETA_R: vec3<f32> = vec3<f32>(4.60e-3, 13.00e-3, 35.50e-3);
-const BETA_O: vec3<f32> = vec3<f32>(1.10e-3, 2.35e-3, 0.06e-3);
+const BETA_R: vec3<f32> = vec3<f32>(5.802e-3, 13.558e-3, 33.100e-3);
+const BETA_O: vec3<f32> = vec3<f32>(0.650e-3, 1.881e-3, 0.085e-3);
 
 fn ray_sphere_exit(r: f32, mu: f32, rad: f32) -> f32 {
     let disc = max(r * r * (mu * mu - 1.0) + rad * rad, 0.0);
@@ -137,7 +137,7 @@ fn eval_physical_sky(dir: vec3<f32>, sun_dir: vec3<f32>, clearness: f32) -> vec3
     let mu_v = max(d_sky.y, 0.004);
     let cos_t = clamp(dot(d_sky, s), -1.0, 1.0);
 
-    let beta_m_s = mix(14.0e-3, 1.0e-3, c_clamped);
+    let beta_m_s = mix(14.0e-3, 3.996e-3, c_clamped);
     let beta_m_e = beta_m_s * 1.11;
     let sky_pi = 3.14159265;
     let phase_r = (3.0 / (16.0 * sky_pi)) * (1.0 + cos_t * cos_t);
@@ -295,7 +295,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var out: FragmentOutput;
         let alpha_mode = pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
         if alpha_mode == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD {
-            let a = c.rgb * select(1.0, c.a, sky.params.y > 0.5);
+            var a = c.rgb * select(1.0, c.a, sky.params.y > 0.5);
+            if sky.params.z < 0.5 && sky.night.x > 0.0 && max(a.r, max(a.g, a.b)) > NIGHT_TWINKLE_SKIP {
+                let star_dir = normalize(in.world_position.xyz - night_centre(in.instance_index));
+                a *= night_twinkle(star_dir);
+            }
             out.color = vec4(a * 1.35, 1.0);
         } else if sky.params.y > 0.5 {
             let a = clamp(c.a, 0.0, 1.0);
@@ -310,6 +314,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let glare_tex = sun_texel(glare_texture, glare_sampler, dir, sky.glare.w, vec3(0.0));
             let disc_core = smoothstep(0.99978, 0.99993, dot(dir, sd)) * 18.0;
             sky_rad += sky.sun.rgb * (sun_tex * 2.4 + vec3<f32>(disc_core)) + sky.glare.rgb * glare_tex * 1.1;
+            if sky.night.w > 0.0 {
+                let to_moon = night_centre(in.instance_index) + sky.moon.xyz - view.world_position.xyz;
+                sky_rad += night_moon(vec3(1.0), dir, to_moon);
+            }
             out.color = vec4(sky_rad, 1.0);
         } else if sky.params.w > 0.5 {
             let clear_day = day_vis * phys_weight;
@@ -319,7 +327,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let cloud_gain = mix(1.0, density_gain, clear_day) * mix(1.0, 1.55, day_vis * (1.0 - phys_weight));
             let silver = 1.0 + 0.50 * pow(max(dot(dir, sd), 0.0), 8.0) * day_vis;
             let glare_tex = sun_texel(glare_texture, glare_sampler, dir, sky.glare.w, vec3(0.0));
-            let cloud_rad = c.rgb * (cloud_gain * silver) + sky.glare.rgb * glare_tex * 1.1;
+            let scaled_cloud = select(base_rgb, base_rgb * sky.params.x, sky.params.z > 0.5);
+            var cloud_rad = scaled_cloud * (cloud_gain * silver) + sky.glow.rgb + sky.glare.rgb * glare_tex * 1.1;
+            if sky.night.w > 0.0 {
+                let to_moon = night_centre(in.instance_index) + sky.moon.xyz - view.world_position.xyz;
+                cloud_rad += night_moon(scaled_cloud, dir, to_moon);
+            }
             out.color = vec4(cloud_rad, cloud_alpha);
         } else {
             out.color = c;

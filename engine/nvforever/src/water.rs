@@ -1040,8 +1040,24 @@ pub fn update_water_sky(sky: Res<SkyState>, graphics: Option<Res<crate::graphics
             let f = linear(l.fog_color);
             (f, f)
         }
-        // Blended across a weather fade, like the dome.
-        None => (Vec3::from_array(sky.color(ColorType::SkyUpper)), Vec3::from_array(sky.color(ColorType::Horizon))),
+        // Blended across a weather fade, like the dome, in the same lighting space as sky.wesl.
+        None => {
+            let scale = sky.sky_scale();
+            let flash = Vec3::from_array(sky.flash);
+            if nvf_assets::authored::physical_pbr() {
+                let u = Vec3::from_array(sky.physical_dome(sky.color(ColorType::SkyUpper), Vec3::Y)) * scale + flash;
+                let h = Vec3::from_array(sky.physical_horizon_color());
+                (u.max(Vec3::ZERO), h.max(Vec3::ZERO))
+            } else {
+                let mut u = (Vec3::from_array(sky.color(ColorType::SkyUpper)) * scale + flash).max(Vec3::ZERO);
+                let mut h = (Vec3::from_array(sky.color(ColorType::Horizon)) * scale + flash).max(Vec3::ZERO);
+                if !crate::lights::display_clip() {
+                    u = Vec3::from_array(nvf_assets::tone_input::tony_inverse_rgb(u.to_array()));
+                    h = Vec3::from_array(nvf_assets::tone_input::tony_inverse_rgb(h.to_array()));
+                }
+                (u, h)
+            }
+        }
     };
     let (upper, horizon) = (upper.extend(1.0), horizon.extend(1.0));
     let effects = graphics.is_some_and(|g| g.water_effects);

@@ -162,7 +162,7 @@ pub fn underwater_fog(
     tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
 ) {
     let Ok((gt, mut fog)) = cam.single_mut() else { return };
-    let enhanced = graphics.is_some_and(|g| g.water_effects);
+    let enhanced = graphics.as_ref().is_some_and(|g| g.water_effects);
     let camera = bevy_to_game(gt.translation());
     let under = water_above(&world, &streamer, phys.as_deref(), sim.as_deref(), &mut placed_types, camera);
     let water = under.and_then(|(_, wid)| {
@@ -182,6 +182,12 @@ pub fn underwater_fog(
             info!("underwater: the camera is out of the water, the cell's fog again");
             let emissive = screen.as_deref().map_or(1.0, |s| s.hdr_ratio(fnv_world::imagespace::HDR_EMISSIVE_MULT));
             crate::sky::apply_cell_fog(&sky, &mut fog, emissive, tweaks.as_ref().is_some_and(|t| t.no_interior_fog));
+            let haze_d = crate::haze::current_density(&sky, graphics.as_deref());
+            if haze_d > 0.0 {
+                if let FogFalloff::Atmospheric { extinction, inscattering } = fog.falloff {
+                    fog.falloff = FogFalloff::Atmospheric { extinction, inscattering: inscattering.with_z(haze_d) };
+                }
+            }
         }
         return;
     };

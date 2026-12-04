@@ -87,6 +87,9 @@ pub const HG_G: f32 = 0.6;
 /// How far the in-scatter colour moves toward the sun colour looking straight at the sun (at
 /// full weight, the sun up).
 pub const LOBE_MOST: f32 = 0.35;
+/// Under Physical lighting (linear HDR), looking toward the sun blends farther toward the
+/// physical Mie horizon radiance so distant ridges match the bright forward-scattered sky.
+pub const PHYSICAL_LOBE_MOST: f32 = 0.85;
 /// The sun lobe fades in as the sun's elevation rises through these degrees, as the sky's disc
 /// and glare do (sky.rs `SkyState::light`): nothing at night.
 pub const SUN_FADE_DEG: (f32, f32) = (-2.0, 3.0);
@@ -296,6 +299,34 @@ pub fn aerial(strength: f32, sky: &SkyColours) -> Option<Aerial> {
         lower: toward(sky.lower),
         sun: sky.sun.map(display),
         lobe: (a * LOBE_MOST).min(1.0) * up,
+        light_is_sun: sky.light_is_sun,
+    })
+}
+
+/// Linear HDR aerial terms under Physical lighting (`fog.rs` `bi.x > 1.5`): `sky.fog`,
+/// `sky.horizon`, `sky.lower` and `sky.sun` are already final linear HDR sky/horizon radiances
+/// (no `pow(1/2.2)` encoding and `sky_scale` already applied).
+pub fn aerial_linear(strength: f32, sky: &SkyColours) -> Option<Aerial> {
+    if !(strength.is_finite() && strength > 0.0) {
+        return None;
+    }
+    let a = strength.min(DEBUG_MOST);
+    let clean = |c: [f32; 3]| c.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 });
+    let fog = clean(sky.fog);
+    let sky_share = (a * DOME_MIX).min(1.0);
+    let toward = |c: [f32; 3]| -> [f32; 3] {
+        let d = clean(c);
+        std::array::from_fn(|i| fog[i] + (d[i] - fog[i]) * sky_share)
+    };
+    let up = if sky.sun_elevation.is_finite() { smoothstep(SUN_FADE_DEG.0, SUN_FADE_DEG.1, sky.sun_elevation) } else { 0.0 };
+    let horizon = toward(sky.horizon);
+    Some(Aerial {
+        weights: chroma_weights(clean(sky.horizon), a * CHROMA_GAIN),
+        sky_share,
+        horizon,
+        lower: toward(sky.lower),
+        sun: clean(sky.sun),
+        lobe: (a * PHYSICAL_LOBE_MOST).min(1.0) * up,
         light_is_sun: sky.light_is_sun,
     })
 }
@@ -585,8 +616,9 @@ struct AerialState {
 }
 
 /// What the derivation reads: the strength; the weather's fog, horizon, sky-lower, sky-upper
-/// and sun colours, the sky level, the sun's elevation and side; the dome mesh read.
-type DeriveKey = (f32, [[f32; 3]; 5], [f32; 2], bool, Option<AssetId<Mesh>>);
+/// and sun colours; the sky level, sun elevation, physical clearness and flash; sun side,
+/// physical-pbr and display-clip flags; and the dome mesh read.
+type DeriveKey = (f32, [[f32; 3]; 5], [f32; 3], [f32; 3], [bool; 3], Option<AssetId<Mesh>>);
 
 /// The figures for the log.
 fn describe(weather: Option<&str>, weight: f32, multiplier: f32, a: Option<&Aerial>) -> String {
@@ -657,8 +689,18 @@ fn update_aerial(
             }
         }
     }
+    let physical = nvf_assets::authored::physical_pbr();
+    let clip = crate::lights::display_clip();
+    let clearness = if physical { sky.physical_sky_clearness() } else { 0.0 };
     let raw = [ColorType::Fog, ColorType::Horizon, ColorType::SkyLower, ColorType::SkyUpper, ColorType::Sun].map(|t| sky.color(t));
-    let key: DeriveKey = (weight * multiplier, raw, [sky.sky_scale(), sky.sun_elevation()], sky.sun_elevation_at(sky.sun_light_hour()) >= 0.0, state.dome.as_ref().map(|(id, _)| *id));
+    let key: DeriveKey = (
+        weight * multiplier,
+        raw,
+        [sky.sky_scale(), sky.sun_elevation(), clearness],
+        sky.flash,
+        [sky.sun_elevation_at(sky.sun_light_hour()) >= 0.0, physical, clip],
+        state.dome.as_ref().map(|(id, _)| *id),
+    );
     let now = match &state.derived {
         Some((k, a)) if *k == key => *a,
         _ => {
@@ -668,8 +710,42 @@ fn update_aerial(
                 Some((_, [l, h])) => (l.colour(dome), h.colour(dome)),
                 None => (dome(NO_DOME_WEIGHTS[0]), dome(NO_DOME_WEIGHTS[1])),
             };
-            let colours = SkyColours { fog, horizon: low, lower: high, sun, sky_scale: key.2[0], sun_elevation: key.2[1], light_is_sun: key.3 };
-            let a = aerial(key.0, &colours);
+            let a = if physical {
+                let scale = key.2[0];
+                let flash = sky.flash;
+                let phys_ring = |weather: [f32; 3], sin_e: f32| -> [f32; 3] {
+                    let d = sky.physical_dome_at(weather, sin_e);
+                    std::array::from_fn(|i| (d[i] * scale + flash[i]).max(0.0))
+                };
+                let colours = SkyColours {
+                    fog: sky.physical_horizon_color(),
+                    // Sample the physical dome at 4° (matching `physical_horizon_color` and
+                    // distant ridge heights without grazing-angle blue extinction) and 20°.
+                    horizon: phys_ring(low, 0.07),
+                    lower: phys_ring(high, LOWER_SIN),
+                    sun: sky.physical_horizon_sun_color(),
+                    sky_scale: 1.0,
+                    sun_elevation: key.2[1],
+                    light_is_sun: key.4[0],
+                };
+                aerial_linear(key.0, &colours)
+            } else if !clip {
+                let scale = key.2[0].max(0.0);
+                let inv = nvf_assets::tone_input::tony_inverse_rgb;
+                let colours = SkyColours {
+                    fog: inv(fog),
+                    horizon: inv(low.map(|v| v * scale)),
+                    lower: inv(high.map(|v| v * scale)),
+                    sun: inv(sun),
+                    sky_scale: 1.0,
+                    sun_elevation: key.2[1],
+                    light_is_sun: key.4[0],
+                };
+                aerial(key.0, &colours)
+            } else {
+                let colours = SkyColours { fog, horizon: low, lower: high, sun, sky_scale: key.2[0], sun_elevation: key.2[1], light_is_sun: key.4[0] };
+                aerial(key.0, &colours)
+            };
             state.derived = Some((key, a));
             a
         }
@@ -1281,5 +1357,25 @@ struct Lights {
             let back: f32 = wgsl_float(v).parse().unwrap();
             assert!((back - v).abs() <= v.abs() * 1e-6, "{v}");
         }
+    }
+
+    #[test]
+    fn aerial_linear_preserves_hdr_radiance_without_display_gamma() {
+        let hdr = SkyColours {
+            fog: [1.2, 1.0, 0.8],
+            horizon: [1.4, 1.1, 0.9],
+            lower: [0.4, 0.7, 1.5],
+            sun: [3.2, 2.0, 1.0],
+            sky_scale: 1.0,
+            sun_elevation: 6.0,
+            light_is_sun: true,
+        };
+        let a = aerial_linear(1.0, &hdr).expect("on");
+        let p = pack(Some(&a));
+        assert!(a.horizon[0] > 1.3 && a.sun[0] > 3.0, "HDR values kept linear: {:?}", (a.horizon, a.sun));
+        assert!((a.lobe - PHYSICAL_LOBE_MOST).abs() < 1e-5, "physical sun lobe: {}", a.lobe);
+        assert!(p[0].w > 0.0 && p[0].w <= 1.0 && p[1].w > 0.0);
+        let (air, _) = resolve(&p, 0.0).expect("resolved");
+        assert!((air[0] - a.horizon[0]).abs() < 1e-5);
     }
 }

@@ -700,9 +700,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // exact were the tonemapping linear, as it is without it, where the swap is made above].
     @if(TONEMAP_IN_SHADER) if traced.w > 0.0 {
         let sky_shown = pbr_functions::main_pass_post_lighting_processing(pbr, vec4(sky, 1.0)).rgb;
-        var hit_shown = traced.rgb;
-        @if(DISTANCE_FOG) hit_shown = pbr_functions::apply_fog(distance_fog, vec4(hit_shown, 1.0), pos, view.world_position.xyz, in.position.xy).rgb;
-        result = max(result + fr * edge * traced.w * (hit_shown - sky_shown), vec3(0.0));
+        // `traced.rgb` comes from the opaque transmission copy, which is already fogged and tonemapped.
+        result = max(result + fr * edge * traced.w * (traced.rgb - sky_shown), vec3(0.0));
     }
     if above && shot.z != 0.0 {
         result *= 1.0 + clamp(shot.z, -0.21, 0.35) * edge;

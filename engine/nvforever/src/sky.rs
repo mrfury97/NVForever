@@ -370,9 +370,9 @@ const ATMO_RE: f32 = 6360.0;
 const ATMO_RA: f32 = 6460.0;
 const ATMO_H0: f32 = 1.1;
 const ATMO_HR: f32 = 8.0;
-const ATMO_HM: f32 = 1.0;
-const BETA_R: Vec3 = Vec3::new(4.60e-3, 13.00e-3, 35.50e-3);
-const BETA_O: Vec3 = Vec3::new(1.10e-3, 2.35e-3, 0.06e-3);
+const ATMO_HM: f32 = 1.2;
+const BETA_R: Vec3 = Vec3::new(5.802e-3, 13.558e-3, 33.100e-3);
+const BETA_O: Vec3 = Vec3::new(0.650e-3, 1.881e-3, 0.085e-3);
 const ATMO_SUN_IRRADIANCE: f32 = 8.2;
 
 fn ray_sphere_exit(r: f32, mu: f32, rad: f32) -> f32 {
@@ -383,7 +383,7 @@ fn ray_sphere_exit(r: f32, mu: f32, rad: f32) -> f32 {
 /// Mojave aerosol Mie scattering coefficient (`/km`) modulated by weather clearness `[0, 1]`.
 pub(crate) fn physical_mie_coeff(clearness: f32) -> f32 {
     let c = clearness.clamp(0.0, 1.0);
-    14.0e-3 + (1.0e-3 - 14.0e-3) * c
+    14.0e-3 + (3.996e-3 - 14.0e-3) * c
 }
 
 /// Spherical Rayleigh + Mie + Chappuis ozone transmittance from radial altitude `r` (km) toward sun cosine `mu_s`.
@@ -1560,7 +1560,7 @@ impl SkyState {
             let fog_factor = w
                 .fog_at(&self.climate, self.hour)
                 .map_or(1.0, |(_, far)| smoothstep(4_000.0, 28_000.0, far).clamp(0.25, 1.0));
-            let blueness = if sun_y > 0.08 {
+            let raw_blue = {
                 let u = w.color(&self.climate, ColorType::SkyUpper, self.hour);
                 let sum = u[0] + u[1] + u[2];
                 if sum > 1e-4 {
@@ -1568,9 +1568,10 @@ impl SkyState {
                 } else {
                     1.0
                 }
-            } else {
-                1.0
             };
+            // Smoothly fade stylized-sky blueness dampening over 1.1°..8.0° sun elevation
+            // instead of snapping at a hard threshold.
+            let blueness = 1.0 + (raw_blue - 1.0) * smoothstep(0.02, 0.14, sun_y);
             class_factor * fog_factor * blueness
         };
         let cur = weather_clearness(&self.weather);
@@ -1661,21 +1662,40 @@ impl SkyState {
         self.physical_dome(weather, across * (1.0 - sin_e * sin_e).sqrt() + Vec3::Y * sin_e)
     }
 
-    /// Horizon scattering colour matched to `eval_physical_sky` at 4° elevation so aerial
-    /// perspective fog and the physical sky dome meet seamlessly at distant ridges.
+    /// Horizon scattering colour matched to `sky.wesl` at 4° elevation (where distant ridges
+    /// meet the sky without grazing-angle blue extinction) so distance fog, desert haze, aerial
+    /// perspective and the physical sky dome meet seamlessly across day, sunset, overcast,
+    /// lightning flashes and night.
     pub(crate) fn physical_horizon_color(&self) -> [f32; 3] {
         let sun_dir = self.sun_dir().normalize_or(Vec3::Y);
         let clearness = self.physical_sky_clearness();
         let phys_weight = smoothstep(0.10, 0.85, clearness);
-        let perp = Vec3::new(-sun_dir.z, 0.0, sun_dir.x).normalize_or(Vec3::X);
+        let day_vis = smoothstep(-0.04, 0.25, sun_dir.y);
+        let perp = Self::across_sun(sun_dir);
         let horizon_ray = (perp * 0.9975 + Vec3::Y * 0.07).normalize();
         let phys_horizon = eval_physical_sky(horizon_ray, sun_dir, clearness);
-        let weather_fog = Vec3::from_array(self.color(ColorType::Fog));
-        let mut col = weather_fog.lerp(phys_horizon, phys_weight);
-        if sun_dir.y < -0.05 {
-            col = col.max(weather_fog);
-        }
-        col.to_array()
+        let weather_level = self.sky_scale() * (0.45 + 0.90 * day_vis);
+        let weather_fog = Vec3::from_array(self.color(ColorType::Fog)) * weather_level;
+        let col = weather_fog.lerp(phys_horizon, phys_weight) + Vec3::from_array(self.flash);
+        col.max(Vec3::ZERO).to_array()
+    }
+
+    /// Physical forward-scattering horizon radiance toward the sun's azimuth (~2° elevation),
+    /// in the same linear HDR space as [`Self::physical_horizon_color`] and `sky.wesl`. Used by
+    /// aerial perspective and desert haze so distant ridges toward the sun match the physical
+    /// Mie glow behind them.
+    pub(crate) fn physical_horizon_sun_color(&self) -> [f32; 3] {
+        let sun_dir = self.sun_dir().normalize_or(Vec3::Y);
+        let clearness = self.physical_sky_clearness();
+        let phys_weight = smoothstep(0.10, 0.85, clearness);
+        let day_vis = smoothstep(-0.04, 0.25, sun_dir.y);
+        let sun_horiz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or(Vec3::X);
+        let sun_ray = (sun_horiz * 0.99939 + Vec3::Y * 0.035).normalize();
+        let phys_sun_horizon = eval_physical_sky(sun_ray, sun_dir, clearness);
+        let weather_level = self.sky_scale() * (0.45 + 0.90 * day_vis);
+        let weather_sun = Vec3::from_array(self.color(ColorType::Sun)) * weather_level;
+        let col = weather_sun.lerp(phys_sun_horizon, phys_weight) + Vec3::from_array(self.flash);
+        col.max(Vec3::ZERO).to_array()
     }
 
     /// How daylight changes the sky's display colours now (see [`SkyLight`]).
@@ -2899,15 +2919,24 @@ pub(crate) fn apply_cell_fog(sky: &SkyState, fog: &mut DistanceFog, emissive_mod
     } else {
         let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
         let (near, far, strength) = range.unwrap_or((0.0, 0.0, 0.0));
-        // Under Physical lighting the game's fog fades far land into the physical dome's
-        // horizon colour, the sky behind it (graphics-enhanced.md §3.25).
-        let fog_rgb = if nvf_assets::authored::physical_pbr() {
+        // Under Physical lighting the game's fog fades far land linearly in HDR into the
+        // physical dome's horizon colour, the sky behind it (graphics-enhanced.md §3.25).
+        // Under display lighting with Tony McMapface (`NVF_TONEMAP=tony`), pre-invert fog
+        // colour with `tony_inverse_rgb` so fully fogged terrain matches `sky.wesl`.
+        let physical = nvf_assets::authored::physical_pbr();
+        let fog_rgb = if physical {
             sky.physical_horizon_color()
+        } else if !crate::lights::display_clip() {
+            nvf_assets::tone_input::tony_inverse_rgb(sky.color(ColorType::Fog))
         } else {
             sky.color(ColorType::Fog)
         };
         fog.color = to_color(fog_rgb).with_alpha(strength);
-        fog.falloff = crate::fog::falloff(near.max(0.0), far, sky.fog_power(), true, sky.emissive_scale() * emissive_mod);
+        fog.falloff = if physical {
+            crate::fog::falloff_hdr(near.max(0.0), far, sky.fog_power(), sky.emissive_scale() * emissive_mod)
+        } else {
+            crate::fog::falloff(near.max(0.0), far, sky.fog_power(), true, sky.emissive_scale() * emissive_mod)
+        };
     }
 }
 
@@ -4368,6 +4397,50 @@ mod tests {
             ..default()
         };
         assert!(s.physical_sky_clearness() <= 0.3, "stylized crimson sky stays faithful: {}", s.physical_sky_clearness());
+
+        // Stylized non-blue sky clearness transitions continuously across low sun elevations
+        // (no hard snap at sun_y == 0.08).
+        let mut last = s.physical_sky_clearness();
+        for step in 0..=40 {
+            s.hour = 17.0 + step as f32 * 0.05;
+            let now = s.physical_sky_clearness();
+            assert!((now - last).abs() < 0.15, "clearness jumped at hour {}: {last} -> {now}", s.hour);
+            last = now;
+        }
+    }
+
+    #[test]
+    fn physical_horizon_color_is_continuous_and_matches_night_sky() {
+        let mut s = authored_session_sky();
+        s.climate.sunrise = (5.0, 7.0);
+        s.climate.sunset = (18.0, 20.0);
+        let mut cols = vec![vec![[0, 0, 0]; 4]; 10];
+        cols[ColorType::SkyUpper as usize] = vec![[40, 46, 255]; 4];
+        cols[ColorType::Horizon as usize] = vec![[162, 194, 204]; 4];
+        cols[ColorType::Fog as usize] = vec![[150, 168, 190]; 4];
+        cols[ColorType::Sun as usize] = vec![[255, 220, 180]; 4];
+        s.weather = Weather { classification: 1, fog: [0.0, 200_000.0, 0.0, 0.0, 0.6, 0.6], colors: cols, ..default() };
+        // At clear midnight, physical horizon fog matches the dark physical night sky (no bright
+        // weather-fog floor spike that makes distant hills glow against the night dome).
+        s.hour = 23.0;
+        let night_fog = s.physical_horizon_color();
+        assert!(night_fog.iter().all(|&v| v < 0.02), "clear night horizon fog stays dark: {night_fog:?}");
+        // Smooth across twilight (no snap at sun_dir.y == -0.05).
+        let mut prev = Vec3::from_array({
+            s.hour = 18.8;
+            s.physical_horizon_color()
+        });
+        for k in 1..=20 {
+            s.hour = 18.8 + k as f32 * 0.05;
+            let cur = Vec3::from_array(s.physical_horizon_color());
+            assert!((cur - prev).abs().max_element() < 0.15, "horizon jump at hour {}: {prev} -> {cur}", s.hour);
+            prev = cur;
+        }
+        // Forward-scattering sun horizon at sunset is warmer/brighter than perpendicular horizon.
+        s.hour = 18.7;
+        let perp = Vec3::from_array(s.physical_horizon_color());
+        let sun_h = Vec3::from_array(s.physical_horizon_sun_color());
+        assert!(sun_h.x > perp.x, "sunset forward Mie horizon ({sun_h}) brighter in red than perp ({perp})");
     }
 
     fn assert_fog_falloff(actual: &FogFalloff, expected: &FogFalloff) {

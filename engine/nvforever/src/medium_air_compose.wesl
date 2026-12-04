@@ -138,6 +138,7 @@ struct AirPixel {
     fog_d: vec3<f32>,
     src_peak: f32,
     fog_peak: f32,
+    linear_hdr: bool,
 }
 
 // The depth's sample count.
@@ -335,8 +336,17 @@ fn air_held(c: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3<f32>(0.0), vec3<f32>(AIR_HDR_MAX));
 }
 
+// Approximate post-tonemap display value of a linear HDR peak (matches Tony McMapface's
+// grey curve near 1.0: 1/(1+0.85) = 0.541 vs tony_forward(1.0) = 0.546) so `air_bright_hold`
+// protects sun glare without clamping daytime physical-sky shafts to zero.
+fn air_hdr_peak(x: f32) -> f32 {
+    let xx = max(x, 0.0);
+    return pow(xx / (xx + 0.85), 1.0 / DISPLAY_GAMMA);
+}
+
 // One sample's result (medium_air.rs `sample_blend`, `hold_bright`, `compose_blended`): xyz the composed
-// linear colour, max(Y' + delta, 0)^2.2 held with delta = corr_t x mix(C', Y', t); w its scalar corr_t,
+// linear colour, max(Y' + delta, 0)^2.2 held with delta = corr_t x mix(C', Y', t) in display mode
+// (or linear HDR when air.fog_colour.w > 1.5); w its scalar corr_t,
 // the bright hold taken of it when above 0 (one scalar, so a hue keeps). A
 // sample with geometry holds delta per channel to at least -F_near x C' (the fog's own share of
 // the fog colour), so far terrain keeps its surface light at every t: Y' + delta >= (1 - f) S'
@@ -347,7 +357,13 @@ fn air_result(px: AirPixel, s: AirSample, vc: f32) -> vec4<f32> {
     let t = air_sample_blend(air_far_blend(s), f_near);
     var c = air_correction(px, f_near, vc, t);
     if c > 0.0 {
-        c = c * (1.0 - t * air_bright_hold(px.src_peak, c * mix(px.fog_peak, px.src_peak, t)));
+        if px.linear_hdr {
+            let p0 = air_hdr_peak(px.src_peak);
+            let p1 = air_hdr_peak(px.src_peak + c * mix(px.fog_peak, px.src_peak, t));
+            c = c * (1.0 - t * air_bright_hold(p0, max(p1 - p0, 0.0)));
+        } else {
+            c = c * (1.0 - t * air_bright_hold(px.src_peak, c * mix(px.fog_peak, px.src_peak, t)));
+        }
     }
     let budget = mix(px.fog_d, px.src_d, vec3<f32>(t));
     var delta = c * budget;
@@ -355,7 +371,8 @@ fn air_result(px: AirPixel, s: AirSample, vc: f32) -> vec4<f32> {
         delta = max(delta, -f_near * px.fog_d);
     }
     let shown = max(px.src_d + delta, vec3<f32>(0.0));
-    return vec4<f32>(air_held(pow(shown, vec3<f32>(DISPLAY_GAMMA))), c);
+    let out_lin = select(pow(shown, vec3<f32>(DISPLAY_GAMMA)), shown, px.linear_hdr);
+    return vec4<f32>(air_held(out_lin), c);
 }
 
 // The pixel's result (medium_air_compose.rs `pixel_mirror`): the mean of its samples' results
@@ -443,8 +460,11 @@ fn air_compose(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         px.v_ref = air_reference();
         px.scale = air.phase2.z * air_deck_share();
         // Held before the transfer: an infinity times a scalar of 0 would be no number.
-        px.src_d = pow(air_held(src.rgb), vec3<f32>(1.0 / DISPLAY_GAMMA));
-        px.fog_d = pow(max(air.fog_colour.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / DISPLAY_GAMMA));
+        px.linear_hdr = air.fog_colour.w > 1.5;
+        let src_lin = air_held(src.rgb);
+        let fog_lin = max(air.fog_colour.rgb, vec3<f32>(0.0));
+        px.src_d = select(pow(src_lin, vec3<f32>(1.0 / DISPLAY_GAMMA)), src_lin, px.linear_hdr);
+        px.fog_d = select(pow(fog_lin, vec3<f32>(1.0 / DISPLAY_GAMMA)), fog_lin, px.linear_hdr);
         px.src_peak = max(px.src_d.r, max(px.src_d.g, px.src_d.b));
         px.fog_peak = max(px.fog_d.r, max(px.fog_d.g, px.fog_d.b));
         let result = air_pixel(px, pixel);

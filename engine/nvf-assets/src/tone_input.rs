@@ -21,6 +21,19 @@ pub fn tony_inverse(y: f32) -> f32 {
     TONY_IN[TONY_IN.len() - 1]
 }
 
+/// tone_input.wesl's `tony_inverse_rgb`: chromaticity-preserving inverse of Tony McMapface.
+pub fn tony_inverse_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    let r = if rgb[0].is_finite() { rgb[0].max(0.0) } else { 0.0 };
+    let g = if rgb[1].is_finite() { rgb[1].max(0.0) } else { 0.0 };
+    let b = if rgb[2].is_finite() { rgb[2].max(0.0) } else { 0.0 };
+    let m = r.max(g).max(b);
+    if m <= 1e-6 {
+        return [0.0; 3];
+    }
+    let s = tony_inverse(m) / m;
+    [r * s, g * s, b * s]
+}
+
 /// The table forward (the tone map `tony_inverse` undoes), piecewise linear.
 pub fn tony_forward(x: f32) -> f32 {
     for i in 1..TONY_IN.len() {
@@ -56,5 +69,9 @@ mod tests {
         for (x, y) in TONY_IN.iter().zip(TONY_OUT.iter()) {
             assert!((tony_inverse(*y) - x).abs() < 1e-4 && (tony_forward(*x) - y).abs() < 1e-6, "{x} {y}");
         }
+        assert_eq!(tony_inverse_rgb([0.0; 3]), [0.0; 3]);
+        let inv = tony_inverse_rgb([0.2, 0.4, 0.5]);
+        assert!((inv[2] - tony_inverse(0.5)).abs() < 1e-5);
+        assert!((inv[0] / inv[2] - 0.4).abs() < 1e-5 && (inv[1] / inv[2] - 0.8).abs() < 1e-5);
     }
 }

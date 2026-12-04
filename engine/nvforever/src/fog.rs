@@ -41,11 +41,13 @@ const BEVY_ATMOSPHERIC: &str = "    let extinction_factor = 1.0 - 1.0 / exp(dist
 /// it only ever brightens the pixel shown; otherwise the lines below run as before
 /// [design, #2993].
 const GAME_FOG: &str = "    let fog_t = clamp((distance - fog_params.be.x) / max(fog_params.be.y - fog_params.be.x, 1.0), 0.0, 1.0);
-    let fog_share = select(0.0, pow(fog_t, fog_params.be.z), fog_t > 0.0) * fog_color.a;
+    let fog_share = select(0.0, pow(select(1.0, fog_t, fog_t > 0.0), max(fog_params.be.z, 1e-6)), fog_t > 0.0) * fog_color.a;
     if fog_params.bi.x > 0.5 {
+        let linear_hdr = fog_params.bi.x > 1.5;
         if fog_params.nvf_params[0].w < -1.5 {
             // NVForever aerial perspective (aerial.rs): per-channel shares, the in-scatter colour,
-            // the sun lobe on the finished pixel.
+            // the sun lobe on the finished pixel. When bi.x > 1.5 (physical-pbr), blend directly in
+            // linear HDR radiance; otherwise in pow(1/2.2) display values.
             let kept = 1.0 - clamp(fog_share, 0.0, 1.0);
             var air_share = vec3<f32>(1.0);
             if kept > 0.0 {
@@ -58,17 +60,21 @@ const GAME_FOG: &str = "    let fog_t = clamp((distance - fog_params.be.x) / max
             var sun_veil = sun;
             if scattering.x > 0.0 && fog_params.directional_light_color.a <= 0.0 {
                 let haze_share = clamp(scattering.x, 0.0, 1.0);
-                let haze_colour = mix(fog_color.rgb, fog_params.directional_light_color.rgb, clamp(scattering.y, 0.0, 1.0));
+                let haze_colour = max(mix(fog_color.rgb, fog_params.directional_light_color.rgb, clamp(scattering.y, 0.0, 1.0)), vec3<f32>(0.0));
                 veil_share = vec3<f32>(1.0) - (vec3<f32>(1.0) - air_share) * (1.0 - haze_share);
-                let haze_part = pow(max(haze_colour, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * (haze_share * (vec3<f32>(1.0) - air_share));
+                let haze_enc = select(pow(haze_colour, vec3<f32>(1.0 / 2.2)), haze_colour, linear_hdr);
+                let haze_part = haze_enc * (haze_share * (vec3<f32>(1.0) - air_share));
                 veil = (air * air_share + haze_part) / max(veil_share, vec3<f32>(1e-6));
                 sun_veil = (sun * air_share + haze_part) / max(veil_share, vec3<f32>(1e-6));
             }
-            let shown = pow(max(input_color.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-            var aerial = pow(mix(shown, veil, veil_share), vec3<f32>(2.2));
+            let inp = max(input_color.rgb, vec3<f32>(0.0));
+            let shown = select(pow(inp, vec3<f32>(1.0 / 2.2)), inp, linear_hdr);
+            let mixed = mix(shown, veil, veil_share);
+            var aerial = select(pow(mixed, vec3<f32>(2.2)), mixed, linear_hdr);
             let lobe_weight = fog_params.nvf_params[2].w;
             if lobe_weight > 0.0 {
-                let toward = pow(mix(shown, sun_veil, veil_share), vec3<f32>(2.2));
+                let toward_mixed = mix(shown, sun_veil, veil_share);
+                let toward = select(pow(toward_mixed, vec3<f32>(2.2)), toward_mixed, linear_hdr);
                 let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
                 let toward_luma = dot(toward, luma);
                 let brightening = clamp((toward_luma - dot(aerial, luma)) / max(toward_luma, 1e-4), 0.0, 1.0);
@@ -79,11 +85,19 @@ const GAME_FOG: &str = "    let fog_t = clamp((distance - fog_params.be.x) / max
         if scattering.x > 0.0 && fog_params.directional_light_color.a <= 0.0 {
             // NVForever desert haze (haze.rs): total share 1 - (1 - fog)(1 - haze), one blend.
             let haze_share = clamp(scattering.x, 0.0, 1.0);
-            let haze_colour = mix(fog_color.rgb, fog_params.directional_light_color.rgb, clamp(scattering.y, 0.0, 1.0));
+            let haze_colour = max(mix(fog_color.rgb, fog_params.directional_light_color.rgb, clamp(scattering.y, 0.0, 1.0)), vec3<f32>(0.0));
             let veil_share = 1.0 - (1.0 - fog_share) * (1.0 - haze_share);
-            let veil = (pow(max(fog_color.rgb, vec3(0.0)), vec3(1.0 / 2.2)) * fog_share + pow(max(haze_colour, vec3(0.0)), vec3(1.0 / 2.2)) * (haze_share * (1.0 - fog_share))) / max(veil_share, 1e-6);
+            if linear_hdr {
+                let fog_c = max(fog_color.rgb, vec3<f32>(0.0));
+                let veil = (fog_c * fog_share + haze_colour * (haze_share * (1.0 - fog_share))) / max(veil_share, 1e-6);
+                return vec4<f32>(mix(input_color.rgb, veil, veil_share), input_color.a);
+            }
+            let veil = (pow(max(fog_color.rgb, vec3(0.0)), vec3(1.0 / 2.2)) * fog_share + pow(haze_colour, vec3(1.0 / 2.2)) * (haze_share * (1.0 - fog_share))) / max(veil_share, 1e-6);
             let hazy = mix(pow(max(input_color.rgb, vec3(0.0)), vec3(1.0 / 2.2)), veil, veil_share);
             return vec4<f32>(pow(hazy, vec3(2.2)), input_color.a);
+        }
+        if linear_hdr {
+            return vec4<f32>(mix(input_color.rgb, fog_color.rgb, fog_share), input_color.a);
         }
         let shown = mix(pow(max(input_color.rgb, vec3(0.0)), vec3(1.0 / 2.2)), pow(max(fog_color.rgb, vec3(0.0)), vec3(1.0 / 2.2)), fog_share);
         return vec4<f32>(pow(shown, vec3(2.2)), input_color.a);
@@ -164,6 +178,19 @@ pub fn falloff(near: f32, far: f32, power: f32, display: bool, emissive_scale: f
     let power = if power > 0.0 { power } else { 1.0 };
     if INSTALLED.load(Ordering::Relaxed) {
         FogFalloff::Atmospheric { extinction: Vec3::new(near, far, power), inscattering: Vec3::new(if display { 1.0 } else { 0.0 }, emissive_scale.max(0.0), 0.0) }
+    } else {
+        FogFalloff::Linear { start: near, end: far }
+    }
+}
+
+/// Outdoor fog falloff in linear HDR radiance (`bi.x = 2.0`), used under Physical lighting
+/// so distance fog, desert haze and aerial perspective blend in linear Beer-Lambert light
+/// instead of `pow(1/2.2)` display space.
+pub fn falloff_hdr(near: f32, far: f32, power: f32, emissive_scale: f32) -> FogFalloff {
+    let far = far.max(near + 1.0);
+    let power = if power > 0.0 { power } else { 1.0 };
+    if INSTALLED.load(Ordering::Relaxed) {
+        FogFalloff::Atmospheric { extinction: Vec3::new(near, far, power), inscattering: Vec3::new(2.0, emissive_scale.max(0.0), 0.0) }
     } else {
         FogFalloff::Linear { start: near, end: far }
     }
