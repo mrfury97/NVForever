@@ -1,0 +1,477 @@
+//! Vegas-Shaders-style floating in-game shader overlay (`O` key).
+//!
+//! Keeps the 3D world running live while freeing the cursor and capturing gameplay input
+//! via [`nvf_play::bindings::OverlayCapture`]. Persists custom tuning in `<EngineHome>\ShaderSettings.toml`
+//! without touching `NVForever.ini`.
+
+pub mod config;
+mod ui;
+
+use crate::bend_shadows::BendTuning;
+use crate::fly::FlyCam;
+use crate::fog::FogTuning;
+use crate::graphics::Graphics;
+use crate::medium_air_demand::AirStrengthSetting;
+use crate::sky::SkyTuning;
+use crate::tone_presets::{TonePresets, HIGHLIGHTS_GAIN_DROP};
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::ButtonState;
+use bevy::prelude::*;
+use bevy::render::view::ColorGrading;
+use config::ShaderConfig;
+use nvf_play::bindings::{KeyboardCapture, OverlayCapture};
+use nvf_play::console::Console;
+use nvf_play::main_menu::MainMenu;
+use nvf_play::menu::ActiveMenu;
+use nvf_play::pause::Paused;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderId {
+    Atmosphere,
+    Lighting,
+    Post,
+    Tools,
+}
+
+impl FolderId {
+    pub const ALL: [Self; 4] = [Self::Atmosphere, Self::Lighting, Self::Post, Self::Tools];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Atmosphere => "Atmosphere",
+            Self::Lighting => "Lighting",
+            Self::Post => "Post",
+            Self::Tools => "Tools",
+        }
+    }
+
+    pub fn pages(self) -> &'static [PageId] {
+        match self {
+            Self::Atmosphere => &[PageId::Sky, PageId::Clouds, PageId::Fog],
+            Self::Lighting => &[PageId::Shadows, PageId::Indirect, PageId::VolumetricLight],
+            Self::Post => &[PageId::Tonemapping, PageId::GlowBloom, PageId::WaterMisc],
+            Self::Tools => &[PageId::Status],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageId {
+    Sky,
+    Clouds,
+    Fog,
+    Shadows,
+    Indirect,
+    VolumetricLight,
+    Tonemapping,
+    GlowBloom,
+    WaterMisc,
+    Status,
+}
+
+impl PageId {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sky => "Sky",
+            Self::Clouds => "Volumetric Clouds",
+            Self::Fog => "Fog & Haze",
+            Self::Shadows => "Shadows & SSS",
+            Self::Indirect => "Indirect & AO",
+            Self::VolumetricLight => "Volumetric Light",
+            Self::Tonemapping => "Tonemapping",
+            Self::GlowBloom => "Glow & Bloom",
+            Self::WaterMisc => "Water & Misc",
+            Self::Status => "Status / Overview",
+        }
+    }
+}
+
+#[derive(Resource)]
+pub struct ShaderOverlayState {
+    pub open: bool,
+    /// Keeps `OverlayCapture(true)` through the closing frame so `Escape` closes the overlay
+    /// without opening the pause menu on the same frame.
+    pub closed_this_frame: bool,
+    pub active_page: PageId,
+    pub collapsed_folders: [bool; 4],
+    pub search: String,
+    pub search_focused: bool,
+    pub config: ShaderConfig,
+    pub saved_config: ShaderConfig,
+    pub session_snapshot: ShaderConfig,
+    pub snapshot_taken: bool,
+    pub status_line: String,
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub fps_accum_secs: f32,
+    pub fps_accum_frames: u32,
+    pub was_tonemap_override: bool,
+}
+
+impl Default for ShaderOverlayState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            closed_this_frame: false,
+            active_page: PageId::Shadows,
+            collapsed_folders: [false; 4],
+            search: String::new(),
+            search_focused: false,
+            config: ShaderConfig::default(),
+            saved_config: ShaderConfig::default(),
+            session_snapshot: ShaderConfig::default(),
+            snapshot_taken: false,
+            status_line: "Ready - O toggle | Esc close | ShaderSettings.toml".into(),
+            fps: 0.0,
+            frame_ms: 0.0,
+            fps_accum_secs: 0.0,
+            fps_accum_frames: 0,
+            was_tonemap_override: false,
+        }
+    }
+}
+
+impl ShaderOverlayState {
+    pub fn dirty(&self) -> bool {
+        self.config != self.saved_config
+    }
+
+    pub fn set_open(&mut self, open: bool) {
+        if open && !self.snapshot_taken {
+            self.session_snapshot = self.config;
+            self.snapshot_taken = true;
+        }
+        if !open && self.open {
+            self.closed_this_frame = true;
+            self.search_focused = false;
+        }
+        self.open = open;
+    }
+
+    pub fn reset_page(&mut self, air_strength: Option<&mut AirStrengthSetting>) {
+        let def = ShaderConfig::default();
+        match self.active_page {
+            PageId::Sky => self.config.sky = def.sky,
+            PageId::Fog => self.config.fog = def.fog,
+            PageId::Shadows => self.config.bend_sss = def.bend_sss,
+            PageId::Tonemapping => self.config.tonemapping = def.tonemapping,
+            PageId::VolumetricLight => {
+                if let Some(air) = air_strength {
+                    *air = AirStrengthSetting::default();
+                }
+            }
+            _ => {}
+        }
+        self.status_line = format!("Reset {} values to defaults", self.active_page.label());
+    }
+}
+
+pub struct ShaderOverlayPlugin;
+
+impl Plugin for ShaderOverlayPlugin {
+    fn build(&self, app: &mut App) {
+        let (mut cfg, found_file, load_err) = config::load_from_disk();
+        // If no ShaderSettings.toml exists yet, preserve any NVF_PLAY_DEBUG_BEND_* env overrides.
+        if !found_file {
+            if let Some(bend) = app.world().get_resource::<BendTuning>().copied() {
+                cfg.bend_sss = bend.into();
+            }
+        }
+        let open_at_start = std::env::var("NVF_SHADER_OVERLAY_OPEN")
+            .ok()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+
+        let mut state = ShaderOverlayState {
+            config: cfg,
+            saved_config: cfg,
+            session_snapshot: cfg,
+            snapshot_taken: open_at_start,
+            open: open_at_start,
+            ..default()
+        };
+        if let Some(err) = load_err {
+            warn!("shader overlay: {err}");
+            state.status_line = err;
+        } else if found_file {
+            info!("shader overlay: loaded ShaderSettings.toml");
+            state.status_line = "Loaded ShaderSettings.toml".into();
+        }
+
+        let bend_tuning: BendTuning = state.config.bend_sss.into();
+        let fog_tuning: FogTuning = state.config.fog.into();
+        let sky_tuning: SkyTuning = state.config.sky.into();
+
+        app.init_resource::<OverlayCapture>()
+            .insert_resource(state)
+            .insert_resource(bend_tuning)
+            .insert_resource(fog_tuning)
+            .insert_resource(sky_tuning)
+            .add_systems(
+                PreUpdate,
+                handle_hotkeys
+                    .after(bevy::input::InputSystems)
+                    .before(nvf_play::PlaySet::Input),
+            )
+            .add_systems(
+                Update,
+                (update_fps_stats, ui::update_overlay_ui, sync_live_tuning).chain(),
+            )
+            .add_systems(
+                PostUpdate,
+                apply_tonemap_override.after(crate::tone_presets::apply_preset),
+            );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_hotkeys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut typed: MessageReader<KeyboardInput>,
+    mut state: ResMut<ShaderOverlayState>,
+    mut capture: ResMut<OverlayCapture>,
+    menu_flags: (
+        Option<Res<MainMenu>>,
+        Option<Res<Console>>,
+        Option<Res<Paused>>,
+        Option<Res<ActiveMenu>>,
+        Option<Res<KeyboardCapture>>,
+    ),
+) {
+    state.closed_this_frame = false;
+    let (main_menu, console, paused, active_menu, external_kb) = menu_flags;
+    let blocked_by_game_ui = main_menu.is_some_and(|m| m.open)
+        || console.is_some_and(|c| c.open)
+        || paused.is_some_and(|p| p.0)
+        || active_menu.is_some_and(|a| a.0.is_some())
+        || external_kb.is_some_and(|k| k.0);
+
+    if blocked_by_game_ui {
+        if state.open {
+            state.set_open(false);
+        }
+        capture.set_if_neq(OverlayCapture(false));
+        typed.clear();
+        return;
+    }
+
+    if state.open && state.search_focused {
+        for ev in typed.read() {
+            if ev.state != ButtonState::Pressed {
+                continue;
+            }
+            match &ev.logical_key {
+                Key::Escape => {
+                    if !state.search.is_empty() {
+                        state.search.clear();
+                    }
+                    state.search_focused = false;
+                }
+                Key::Enter => {
+                    state.search_focused = false;
+                }
+                Key::Backspace => {
+                    state.search.pop();
+                }
+                Key::Space => {
+                    if state.search.len() < 48 {
+                        state.search.push(' ');
+                    }
+                }
+                _ => {
+                    if let Some(txt) = &ev.text {
+                        for ch in txt.chars() {
+                            if !ch.is_control() && state.search.len() < 48 {
+                                state.search.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        typed.clear();
+        let mods = keys.any_pressed([
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+        ]);
+        if !mods && keys.just_pressed(KeyCode::KeyO) {
+            let next = !state.open;
+            state.set_open(next);
+        } else if state.open && keys.just_pressed(KeyCode::Escape) {
+            state.set_open(false);
+        }
+    }
+
+    capture.set_if_neq(OverlayCapture(state.open || state.closed_this_frame));
+}
+
+fn update_fps_stats(time: Res<Time<Real>>, mut state: ResMut<ShaderOverlayState>) {
+    if !state.open {
+        state.fps_accum_secs = 0.0;
+        state.fps_accum_frames = 0;
+        return;
+    }
+    state.fps_accum_secs += time.delta_secs();
+    state.fps_accum_frames += 1;
+    if state.fps_accum_secs >= 0.25 {
+        let frames = state.fps_accum_frames.max(1) as f32;
+        state.frame_ms = (state.fps_accum_secs / frames) * 1000.0;
+        state.fps = frames / state.fps_accum_secs.max(1e-5);
+        state.fps_accum_secs = 0.0;
+        state.fps_accum_frames = 0;
+    }
+}
+
+fn sync_live_tuning(
+    state: Res<ShaderOverlayState>,
+    mut bend: ResMut<BendTuning>,
+    mut fog: ResMut<FogTuning>,
+    mut sky: ResMut<SkyTuning>,
+) {
+    bend.set_if_neq(state.config.bend_sss.into());
+    fog.set_if_neq(state.config.fog.into());
+    sky.set_if_neq(state.config.sky.into());
+}
+
+fn apply_tonemap_override(
+    mut state: ResMut<ShaderOverlayState>,
+    presets: Res<TonePresets>,
+    mut cams: Query<&mut ColorGrading, With<FlyCam>>,
+) {
+    let tm = state.config.tonemapping;
+    if tm.enabled {
+        let mut want = presets.active_preset().grading();
+        want.global.exposure = tm.exposure;
+        want.global.post_saturation = tm.saturation;
+        for section in [&mut want.shadows, &mut want.midtones, &mut want.highlights] {
+            section.contrast = tm.contrast;
+            section.gamma = tm.gamma;
+        }
+        want.highlights.gain = 1.0 - HIGHLIGHTS_GAIN_DROP * tm.highlights;
+        for mut grading in &mut cams {
+            if *grading != want {
+                *grading = want.clone();
+            }
+        }
+        state.was_tonemap_override = true;
+    } else if state.was_tonemap_override {
+        let base = presets.active_preset().grading();
+        for mut grading in &mut cams {
+            if *grading != base {
+                *grading = base.clone();
+            }
+        }
+        state.was_tonemap_override = false;
+    }
+}
+
+/// Graphics switches accessible through the overlay UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GfxBoolKey {
+    NightSkyDetail,
+    PhysicalPbr,
+    VolumetricClouds,
+    CloudShadows,
+    AerialPerspective,
+    DesertHaze,
+    HeatHaze,
+    ScreenSpaceShadows,
+    TerrainShadows,
+    FineShadows,
+    SubsurfaceScattering,
+    AmbientOcclusion,
+    Ssgi,
+    MeshTerrainBlend,
+    DistantLights,
+    VolumetricLight,
+    LightShafts,
+    Bloom,
+    Glow,
+    EyeAdaptation,
+    NeonGlow,
+    Sharpen,
+    WaterMirror,
+    WaterReflections,
+    WaterEffects,
+    TerrainHeightBlend,
+    TerrainAntiTiling,
+    TerrainParallax,
+}
+
+impl GfxBoolKey {
+    pub fn get(self, g: &Graphics) -> bool {
+        match self {
+            Self::NightSkyDetail => g.night_sky_detail,
+            Self::PhysicalPbr => g.physical_pbr,
+            Self::VolumetricClouds => g.volumetric_clouds,
+            Self::CloudShadows => g.cloud_shadows,
+            Self::AerialPerspective => g.aerial_perspective,
+            Self::DesertHaze => g.desert_haze,
+            Self::HeatHaze => g.heat_haze,
+            Self::ScreenSpaceShadows => g.screen_space_shadows,
+            Self::TerrainShadows => g.terrain_shadows,
+            Self::FineShadows => g.fine_shadows,
+            Self::SubsurfaceScattering => g.subsurface_scattering,
+            Self::AmbientOcclusion => g.ambient_occlusion,
+            Self::Ssgi => g.ssgi,
+            Self::MeshTerrainBlend => g.mesh_terrain_blend,
+            Self::DistantLights => g.distant_lights,
+            Self::VolumetricLight => g.volumetric_light,
+            Self::LightShafts => g.light_shafts,
+            Self::Bloom => g.bloom,
+            Self::Glow => g.glow,
+            Self::EyeAdaptation => g.eye_adaptation,
+            Self::NeonGlow => g.neon_glow,
+            Self::Sharpen => g.sharpen,
+            Self::WaterMirror => g.water_mirror,
+            Self::WaterReflections => g.water_reflections,
+            Self::WaterEffects => g.water_effects,
+            Self::TerrainHeightBlend => g.terrain_height_blend,
+            Self::TerrainAntiTiling => g.terrain_anti_tiling,
+            Self::TerrainParallax => g.terrain_parallax,
+        }
+    }
+
+    pub fn toggle(self, g: &mut Graphics) -> bool {
+        let next = !self.get(g);
+        match self {
+            Self::NightSkyDetail => g.night_sky_detail = next,
+            Self::PhysicalPbr => g.physical_pbr = next,
+            Self::VolumetricClouds => g.volumetric_clouds = next,
+            Self::CloudShadows => g.cloud_shadows = next,
+            Self::AerialPerspective => g.aerial_perspective = next,
+            Self::DesertHaze => g.desert_haze = next,
+            Self::HeatHaze => g.heat_haze = next,
+            Self::ScreenSpaceShadows => g.screen_space_shadows = next,
+            Self::TerrainShadows => g.terrain_shadows = next,
+            Self::FineShadows => g.fine_shadows = next,
+            Self::SubsurfaceScattering => g.subsurface_scattering = next,
+            Self::AmbientOcclusion => g.ambient_occlusion = next,
+            Self::Ssgi => g.ssgi = next,
+            Self::MeshTerrainBlend => g.mesh_terrain_blend = next,
+            Self::DistantLights => g.distant_lights = next,
+            Self::VolumetricLight => g.volumetric_light = next,
+            Self::LightShafts => g.light_shafts = next,
+            Self::Bloom => g.bloom = next,
+            Self::Glow => g.glow = next,
+            Self::EyeAdaptation => g.eye_adaptation = next,
+            Self::NeonGlow => g.neon_glow = next,
+            Self::Sharpen => g.sharpen = next,
+            Self::WaterMirror => g.water_mirror = next,
+            Self::WaterReflections => g.water_reflections = next,
+            Self::WaterEffects => g.water_effects = next,
+            Self::TerrainHeightBlend => g.terrain_height_blend = next,
+            Self::TerrainAntiTiling => g.terrain_anti_tiling = next,
+            Self::TerrainParallax => g.terrain_parallax = next,
+        }
+        next
+    }
+}

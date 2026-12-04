@@ -119,12 +119,27 @@ pub fn installed() -> bool {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FogWriters;
 
+/// Live outdoor fog tuning (default 1.0, 1.0 leaves every distance and curve untouched).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct FogTuning {
+    pub density_scale: f32,
+    pub power_scale: f32,
+}
+
+impl Default for FogTuning {
+    fn default() -> Self {
+        Self { density_scale: 1.0, power_scale: 1.0 }
+    }
+}
+
 pub struct FogPlugin;
 
 impl Plugin for FogPlugin {
     fn build(&self, app: &mut App) {
         let handle: Handle<Shader> = app.world().resource::<AssetServer>().load(PBR_FOG);
-        app.insert_resource(FogShader { handle, patched: false }).add_systems(PreUpdate, patch_fog);
+        app.init_resource::<FogTuning>()
+            .insert_resource(FogShader { handle, patched: false })
+            .add_systems(PreUpdate, patch_fog);
     }
 }
 

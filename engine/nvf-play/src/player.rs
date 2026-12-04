@@ -664,8 +664,11 @@ fn grab_cursor(
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     pad_pointer: Option<Res<crate::pad::pointer::PadPointer>>,
     glance: Option<Res<crate::pipboy::glance::Glance>>,
+    overlay: Option<Res<crate::bindings::OverlayCapture>>,
 ) {
     let Ok((window, mut cursor)) = windows.single_mut() else { return };
+    // A floating shader/debug overlay keeps the world running while freeing the pointer.
+    let overlay_open = overlay.is_some_and(|o| o.0);
     // The Pip-Boy glance has the pointer free while it is up (its screen is picked with it);
     // the view does not turn with the mouse then, the walk goes on.
     let glanced = glance.is_some_and(|g| g.open());
@@ -686,7 +689,7 @@ fn grab_cursor(
     // chosen with it [observed: the owner's screenshots of the original's VATS, 2026-11-10].
     let targeting = vats.is_some_and(|v| v.pointer_wanted());
     let sleeping = crate::pad::pointer::asleep(pad_pointer.as_deref());
-    let wanted = !sleeping && (creating || targeting || glanced || ((!playing || boxed) && !film && !scene));
+    let wanted = overlay_open || (!sleeping && (creating || targeting || glanced || ((!playing || boxed) && !film && !scene)));
     // Logged when it changes, and when a film starts or ends over a pointer already hidden.
     if *wanted_before != Some((wanted, film)) {
         let why = if sleeping {
@@ -705,7 +708,7 @@ fn grab_cursor(
         info!("pointer: {}{why}", if wanted { "shown" } else { "hidden" });
         *wanted_before = Some((wanted, film));
     }
-    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced;
+    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced && !overlay_open;
     // Windows cannot lock the cursor in place; confining it still gives raw motion.
     // NativeActivity has no desktop pointer-lock API. Touch supplies look deltas
     // directly; repeatedly requesting a lock makes winit retry/log every frame.
@@ -2682,5 +2685,41 @@ mod tests {
         assert!((phys.player.as_ref().unwrap().params.height - fnv_phys::character::HEIGHT).abs() < 1e-3);
         assert!(!intent.sneak, "clear headroom allows standing up");
         assert!(!control.sneak, "clear headroom clears PlayerControl::sneak");
+    }
+
+    #[test]
+    fn overlay_capture_frees_and_shows_cursor_while_playing() {
+        use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+        let mut app = App::new();
+        app.insert_resource(PlayWorld(crate::PlayData {
+            lo: Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap())),
+            schema: Box::leak(Box::default()),
+            index: Box::leak(Box::default()),
+            world: 1,
+            interior: None,
+            eye: [0.0; 3],
+            heading_deg: 0.0,
+            pitch_deg: 0.0,
+            auto_walk: 0.0,
+            start_at_cell_spot: false,
+            packages: false,
+        }))
+            .init_resource::<crate::bindings::OverlayCapture>()
+            .insert_resource(State::new(PlayState::Playing))
+            .add_systems(Update, grab_cursor);
+        let mut window = Window::default();
+        window.focused = true;
+        let win = app.world_mut().spawn((window, CursorOptions::default(), PrimaryWindow)).id();
+
+        app.update();
+        let cursor = app.world().get::<CursorOptions>(win).unwrap();
+        assert_ne!(cursor.grab_mode, CursorGrabMode::None);
+        assert!(!cursor.visible);
+
+        app.world_mut().resource_mut::<crate::bindings::OverlayCapture>().0 = true;
+        app.update();
+        let cursor = app.world().get::<CursorOptions>(win).unwrap();
+        assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+        assert!(cursor.visible);
     }
 }

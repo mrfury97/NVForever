@@ -283,11 +283,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr_input.material.base_color = alpha_discard(pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color);
     var c = pbr_input.material.base_color;
     let base_rgb = c.rgb;
+    let sky_gain = select(1.0, sky.disc.w, sky.disc.w > 0.0);
+    let clearness = sky.sun_dir.w;
     if sky.params.z > 0.5 {
-        c = vec4(c.rgb * sky.params.x + sky.glow.rgb, c.a);
+        let dome_gain = select(1.0, sky_gain, clearness <= 0.0 && sky.params.w > 1.5);
+        c = vec4(c.rgb * (sky.params.x * dome_gain) + sky.glow.rgb, c.a);
     }
     let dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let clearness = sky.sun_dir.w;
     if clearness > 0.0 {
         let sd = normalize(sky.sun_dir.xyz);
         let day_vis = smoothstep(-0.04, 0.25, sd.y);
@@ -309,7 +311,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let phys_sky = eval_physical_sky(dir, sd, clearness);
             let scaled_base = select(base_rgb, base_rgb * sky.params.x, sky.params.z > 0.5);
             let weather_sky = scaled_base * mix(0.45, 1.35, day_vis);
-            var sky_rad = mix(weather_sky, phys_sky, phys_weight) + sky.glow.rgb;
+            var sky_rad = (mix(weather_sky, phys_sky, phys_weight) + sky.glow.rgb) * sky_gain;
             let sun_tex = sun_texel(sun_texture, sun_sampler, dir, sky.sun.w, sky.disc.xyz);
             let glare_tex = sun_texel(glare_texture, glare_sampler, dir, sky.glare.w, vec3(0.0));
             let disc_core = smoothstep(0.99978, 0.99993, dot(dir, sd)) * 18.0;
