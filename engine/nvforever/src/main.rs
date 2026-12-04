@@ -281,6 +281,7 @@ mod terrain_lod;
 mod terrain_parallax_ab;
 mod terrain_shadows;
 mod bend_shadows;
+mod shader_overlay;
 mod terrain_wireframe;
 mod texture_swap;
 mod effect_particles;
@@ -2332,6 +2333,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // without the row.
     .add_plugins(physical_ibl::PhysicalIblPlugin)
     .add_plugins(tone_presets::TonePresetsPlugin)
+    .add_plugins(shader_overlay::ShaderOverlayPlugin)
     .add_plugins(sun_visibility::SunVisibilityPlugin)
     // The ambient occlusion's shader for the lighting (imported only under its def).
     .add_plugins(ssao_lighting::SsaoLightingPlugin)

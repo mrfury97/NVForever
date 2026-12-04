@@ -1724,6 +1724,12 @@ fn write(path: &Path, b: &Bindings) -> Result<(), String> {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardCapture(pub bool);
 
+/// A floating engine overlay (such as the shader overlay) owns pointer and keyboard focus
+/// while keeping the 3D world running live: gameplay controls read as released/suppressed and
+/// the cursor stays free without pausing the game.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayCapture(pub bool);
+
 /// Presses follow [`InputDevice`]; releases query both devices [design, #2200].
 /// While the console's free camera flies (`crate::free_cam`) its
 /// keys are the camera's: no control reads as pressed; while a text field has the keys
@@ -1746,6 +1752,8 @@ pub struct ControlInput<'w, 's> {
     pub hold: Option<Res<'w, ControlHold>>,
     /// A text field has the keyboard ([`KeyboardCapture`]).
     pub capture: Option<Res<'w, KeyboardCapture>>,
+    /// A floating engine overlay holds pointer and keyboard focus ([`OverlayCapture`]).
+    pub overlay: Option<Res<'w, OverlayCapture>>,
     pub platform_capture: Option<Res<'w, crate::pad::PlatformInputGate>>,
     pub touch_movement: Option<Res<'w, crate::touch_movement::TouchMovementInput>>,
     pub touch_switch: Option<Res<'w, crate::pad::TouchDeviceSwitch>>,
@@ -1840,9 +1848,11 @@ impl ControlInput<'_, '_> {
         c == Control::PipBoyGlance && self.free_cam.as_ref().is_some_and(|f| f.active) && !self.photo.as_ref().is_some_and(|p| p.on) && !self.captured()
     }
 
-    /// A text field has the keyboard ([`KeyboardCapture`]).
+    /// A text field or floating engine overlay holds input focus ([`KeyboardCapture`], [`OverlayCapture`]).
     pub fn captured(&self) -> bool {
-        self.capture.as_ref().is_some_and(|c| c.0) || self.platform_capture.as_ref().is_some_and(|p| !p.allows_actions())
+        self.capture.as_ref().is_some_and(|c| c.0)
+            || self.overlay.as_ref().is_some_and(|o| o.0)
+            || self.platform_capture.as_ref().is_some_and(|p| !p.allows_actions())
     }
 
     /// A playing kill camera holds `c`: every control but those that open a menu or
@@ -2527,6 +2537,25 @@ Rumble=1"), "{text}");
         assert!(!sys.get(app.world()).unwrap().just_released(Control::Forward));
         app.world_mut().resource_mut::<KeyboardCapture>().0 = false;
         assert!(sys.get(app.world()).unwrap().just_released(Control::Forward));
+    }
+
+    #[test]
+    fn an_open_overlay_captures_gameplay_controls() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Bindings>()
+            .init_resource::<KeyboardCapture>()
+            .init_resource::<OverlayCapture>();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        let mut sys = bevy::ecs::system::SystemState::<ControlInput>::new(app.world_mut());
+        assert!(sys.get(app.world()).unwrap().pressed(Control::Forward));
+        assert!(sys.get(app.world()).unwrap().pressed(Control::Use));
+        app.world_mut().resource_mut::<OverlayCapture>().0 = true;
+        let c = sys.get(app.world()).unwrap();
+        assert!(c.captured() && c.suppressed());
+        assert!(!c.pressed(Control::Forward) && !c.pressed(Control::Use));
     }
 
     #[test]

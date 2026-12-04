@@ -254,7 +254,7 @@ fn explicit_home(value: Option<std::ffi::OsString>) -> bool {
 
 /// Lay the active preset's grading on the world camera when it changes or a new world camera
 /// appears; logged once a change.
-fn apply_preset(state: Res<TonePresets>, mut cams: Query<(Ref<FlyCam>, &mut ColorGrading)>) {
+pub(crate) fn apply_preset(state: Res<TonePresets>, mut cams: Query<(Ref<FlyCam>, &mut ColorGrading)>) {
     let mut shown = false;
     for (cam, mut grading) in &mut cams {
         if !state.is_changed() && !cam.is_added() {

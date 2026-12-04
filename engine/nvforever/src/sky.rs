@@ -577,12 +577,24 @@ fn moon_material() -> SkyMaterial {
     m
 }
 
+/// Live sky brightness multiplier (default 1.0 leaves shipped sky luminance untouched).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct SkyTuning {
+    pub brightness: f32,
+}
+
+impl Default for SkyTuning {
+    fn default() -> Self {
+        Self { brightness: 1.0 }
+    }
+}
+
 pub struct SkyPlugin;
 
 impl Plugin for SkyPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "sky.wesl");
-        app.add_plugins(MaterialPlugin::<SkyMaterial>::default());
+        app.init_resource::<SkyTuning>().add_plugins(MaterialPlugin::<SkyMaterial>::default());
     }
 }
 
@@ -2965,10 +2977,15 @@ pub fn update_sky(
     mut dome_shown: Local<Option<DomeShown>>,
     mut last_interior_fog: Local<Option<(f32, f32, f32)>>,
     screen: Option<Res<crate::imagespace::ScreenModifiers>>,
-    tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
+    (tweaks, fog_tuning, sky_tuning): (
+        Option<Res<nvf_play::tweaks::TweakSettings>>,
+        Option<Res<crate::fog::FogTuning>>,
+        Option<Res<SkyTuning>>,
+    ),
     volume: (Option<Res<crate::volumetric_clouds::CloudVolumeShown>>, Option<Res<crate::cloud_shadows::CloudCoverPublished>>),
     mut last_fair_sun: Local<[f32; 2]>,
 ) {
+    let tuning_changed = fog_tuning.as_ref().is_some_and(|t| t.is_changed()) || sky_tuning.as_ref().is_some_and(|t| t.is_changed());
     let mut cam = cam;
     // What the image space modifiers on the screen do to the Sunlight Dimmer and the
     // Emissive Mult (image-modifiers.md §11), on top of the image space's.
@@ -2988,7 +3005,7 @@ pub fn update_sky(
         sky.advance_fade(dt);
         sky.set_hour(h, false);
     }
-    let changed = std::mem::take(&mut sky.changed);
+    let changed = std::mem::take(&mut sky.changed) || tuning_changed;
     if let Some(l) = sky.interior {
         if !changed {
             return;
@@ -3071,6 +3088,8 @@ pub fn update_sky(
 
     // Daylight on every sky part that takes it (see SkyLight).
     let mut light = sky.light(fair_sun, fair_disc);
+    let sky_gain = sky_tuning.as_deref().map_or(1.0, |t| t.brightness.clamp(0.2, 2.5));
+    light.disc.w = sky_gain;
     let flash = Vec3::from_array(sky.flash);
     light.glow += flash.extend(0.0);
     // Written only when the light moved noticeably: each write remakes the material's
@@ -3115,7 +3134,8 @@ pub fn update_sky(
         }
     }
     let physical = nvf_assets::authored::physical_pbr();
-    clear.0 = to_color(if physical { sky.physical_horizon_color() } else { lower });
+    let clear_rgb = if physical { sky.physical_horizon_color() } else { lower };
+    clear.0 = to_color(clear_rgb.map(|c| c * sky_gain));
 
     let sunlight = sky.color(ColorType::Sunlight);
     if let Ok((mut light, _)) = sun.single_mut() {
@@ -3133,6 +3153,22 @@ pub fn update_sky(
     let (near, far, strength) = range.unwrap_or((0.0, 0.0, 0.0));
     let power = sky.fog_power();
     apply_cell_fog(&sky, &mut fog, emissive_mod, false);
+    if let Some(ft) = fog_tuning.as_deref() {
+        let density_scale = ft.density_scale.clamp(0.0, 2.0);
+        let power_scale = ft.power_scale.clamp(0.25, 2.5);
+        if (density_scale - 1.0).abs() > 1e-4 {
+            let a = (fog.color.alpha() * density_scale).clamp(0.0, 1.0);
+            fog.color = fog.color.with_alpha(a);
+        }
+        if (power_scale - 1.0).abs() > 1e-4 {
+            let scaled_power = power * power_scale;
+            fog.falloff = if physical {
+                crate::fog::falloff_hdr(near.max(0.0), far, scaled_power, sky.emissive_scale() * emissive_mod)
+            } else {
+                crate::fog::falloff(near.max(0.0), far, scaled_power, true, sky.emissive_scale() * emissive_mod)
+            };
+        }
+    }
     // A lightning flash changes the light each frame it lasts: not worth a line each.
     let flashing = std::mem::replace(&mut *flashed, flash != Vec3::ZERO);
     if sky.time_scale <= 0.0 && flash == Vec3::ZERO && !flashing {

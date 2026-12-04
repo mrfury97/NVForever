@@ -88,19 +88,31 @@ pub(crate) fn hook_state() -> HookState {
     }
 }
 
-/// Live tuning parameters (overridable via `NVF_PLAY_DEBUG_BEND_*` env vars).
-#[derive(Clone, Copy, Debug)]
-struct Tuning {
-    sample_multiplier: u32,
-    surface_thickness: f32,
-    bilinear_threshold: f32,
-    shadow_contrast: f32,
-    debug_view: bool,
+/// Live tuning parameters for Bend SSS (overridable via `NVF_PLAY_DEBUG_BEND_*` env vars
+/// at startup and adjustable live via the shader overlay).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct BendTuning {
+    pub sample_multiplier: u32,
+    pub surface_thickness: f32,
+    pub bilinear_threshold: f32,
+    pub shadow_contrast: f32,
+    pub debug_view: bool,
 }
 
-fn tuning() -> Tuning {
-    static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
-    *TUNING.get_or_init(|| {
+impl Default for BendTuning {
+    fn default() -> Self {
+        Self {
+            sample_multiplier: DEFAULT_SAMPLE_MULTIPLIER,
+            surface_thickness: DEFAULT_SURFACE_THICKNESS,
+            bilinear_threshold: DEFAULT_BILINEAR_THRESHOLD,
+            shadow_contrast: DEFAULT_SHADOW_CONTRAST,
+            debug_view: false,
+        }
+    }
+}
+
+impl BendTuning {
+    pub fn from_env() -> Self {
         let sample_multiplier = std::env::var("NVF_PLAY_DEBUG_BEND_SAMPLES")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -127,8 +139,8 @@ fn tuning() -> Tuning {
         if debug_view {
             info!("bend screen-space shadows: NVF_PLAY_DEBUG_BEND_SHADOWS=1 (raw mask debug view)");
         }
-        Tuning { sample_multiplier, surface_thickness, bilinear_threshold, shadow_contrast, debug_view }
-    })
+        Self { sample_multiplier, surface_thickness, bilinear_threshold, shadow_contrast, debug_view }
+    }
 }
 
 /// Extracted outdoor sun state for the render world.
@@ -197,6 +209,7 @@ fn init_pipelines(mut commands: Commands, cache: Res<PipelineCache>) {
 fn extract_bend_shadows(
     mut commands: Commands,
     graphics: Extract<Option<Res<Graphics>>>,
+    tuning: Extract<Option<Res<BendTuning>>>,
     sky: Extract<Option<Res<SkyState>>>,
     streamer: Extract<Option<Res<crate::world::Streamer>>>,
     suns: Extract<Query<(&DirectionalLight, &GlobalTransform), With<Sun>>>,
@@ -204,6 +217,7 @@ fn extract_bend_shadows(
     bound: Query<Entity, With<NvfBendShadowsBindings>>,
     fallback: Res<FallbackImage>,
 ) {
+    commands.insert_resource(tuning.as_deref().copied().unwrap_or_default());
     let enabled = hook_state() == HookState::Installed && graphics.as_ref().is_some_and(|g| g.screen_space_shadows);
     let outdoors = sky.is_some() && !crate::sky::indoors(streamer.as_deref(), sky.as_deref());
     let to_sun = if enabled && outdoors {
@@ -373,6 +387,7 @@ fn bend_shadows_pass(
         Option<&ViewPrepassTextures>,
     )>,
     sun: Res<ExtractedBendSun>,
+    tuning: Res<BendTuning>,
     pipelines: Res<BendShadowsPipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
@@ -381,7 +396,7 @@ fn bend_shadows_pass(
     mut logged: Local<bool>,
 ) {
     let (extracted_view, bend, jitter, prepass) = view.into_inner();
-    let cfg = tuning();
+    let cfg = *tuning;
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_bend_shadows");
@@ -530,9 +545,12 @@ impl Plugin for BendShadowsPlugin {
             |s, _| Shader::from_wesl(s, "embedded://nvforever/bend_shadows_lighting.wesl")
         );
 
+        app.insert_resource(BendTuning::from_env());
+
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .init_resource::<ExtractedBendSun>()
+            .init_resource::<BendTuning>()
             .add_systems(RenderStartup, init_pipelines)
             .add_systems(ExtractSchedule, extract_bend_shadows)
             .add_systems(Render, prepare_bend_shadows.in_set(RenderSystems::PrepareResources))
