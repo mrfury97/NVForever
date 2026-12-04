@@ -183,12 +183,23 @@ pub fn falloff(near: f32, far: f32, power: f32, display: bool, emissive_scale: f
     }
 }
 
+/// Convert an FNV display-space fog power into an equivalent smooth linear-HDR exponent.
+/// FNV weathers store `power < 1` (e.g. 0.40, 0.51) authored for gamma-2.2 display-space
+/// blending, where dark surfaces scale linearly as `f^2.2 = t^(2.2 * power)`. In linear HDR
+/// blending, raw `t^p` with `p < 1` has infinite derivative at `distance = fog_near`, creating
+/// a hard curved fog wall across dark hillsides. Flooring at `1.35` guarantees C1-smooth onset
+/// at `fog_near` while matching display-space fog density at mid/far distances.
+pub fn linear_hdr_power(power: f32) -> f32 {
+    let p = if power.is_finite() && power > 0.0 { power } else { 1.0 };
+    (p * 2.2).clamp(1.35, p.max(1.8))
+}
+
 /// Outdoor fog falloff in linear HDR radiance (`bi.x = 2.0`), used under Physical lighting
-/// so distance fog, desert haze and aerial perspective blend in linear Beer-Lambert light
-/// instead of `pow(1/2.2)` display space.
+/// so distance fog, desert haze, aerial perspective and volumetric light blend in linear
+/// Beer-Lambert light with a smooth C1 onset at `near`.
 pub fn falloff_hdr(near: f32, far: f32, power: f32, emissive_scale: f32) -> FogFalloff {
     let far = far.max(near + 1.0);
-    let power = if power > 0.0 { power } else { 1.0 };
+    let power = linear_hdr_power(power);
     if INSTALLED.load(Ordering::Relaxed) {
         FogFalloff::Atmospheric { extinction: Vec3::new(near, far, power), inscattering: Vec3::new(2.0, emissive_scale.max(0.0), 0.0) }
     } else {
@@ -236,5 +247,21 @@ mod tests {
         assert!((share(1_000.0, 5_000.0, 1.0, 2_000.0) - 0.25).abs() < 1e-6);
         assert_eq!(share(350.0, 15_000.0, 0.21, 100.0), 0.0);
         assert_eq!(share(0.0, 100.0, 0.5, 1e6), 1.0);
+    }
+
+    #[test]
+    fn linear_hdr_power_eliminates_infinite_slope_at_fog_near() {
+        // Every FNV weather power maps to > 1.0 so d/dt (t^p) = 0 at distance == fog_near.
+        for p in [0.0, -1.0, f32::NAN, 0.21, 0.35, 0.40, 0.51, 0.60, 0.80, 1.0, 2.5] {
+            let lp = linear_hdr_power(p);
+            assert!(lp.is_finite() && lp >= 1.35, "power {p} -> {lp}");
+        }
+        assert!((linear_hdr_power(0.40) - 1.35).abs() < 1e-6);
+        assert!((linear_hdr_power(1.00) - 1.80).abs() < 1e-6);
+        assert!((linear_hdr_power(2.50) - 2.50).abs() < 1e-6);
+        // WastelandClear2 (3000..170000, p=0.40): smooth near fog_near instead of jumping to 5%+ in 100u.
+        let lp = linear_hdr_power(0.40);
+        assert!(share(3000.0, 170_000.0, lp, 3100.0) < 0.001);
+        assert!(share(3000.0, 170_000.0, lp, 3500.0) < 0.002);
     }
 }
