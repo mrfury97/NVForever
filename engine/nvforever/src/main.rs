@@ -280,6 +280,7 @@ mod mesh_terrain_blend;
 mod terrain_lod;
 mod terrain_parallax_ab;
 mod terrain_shadows;
+mod bend_shadows;
 mod terrain_wireframe;
 mod texture_swap;
 mod effect_particles;
@@ -499,6 +500,12 @@ struct Args {
     /// With --play: the sun casts no shadows (the settings page turns them on and off too).
     #[arg(long, conflicts_with = "sun_shadows")]
     no_sun_shadows: bool,
+    /// Enable Bend Studio wave-parallel screen-space shadows for the outdoor sun.
+    #[arg(long, conflicts_with = "no_screen_space_shadows")]
+    screen_space_shadows: bool,
+    /// Disable Bend Studio screen-space shadows (overrides `--graphics enhanced`).
+    #[arg(long, conflicts_with = "screen_space_shadows")]
+    no_screen_space_shadows: bool,
     /// Sun shadows reach this far from the camera (game units), with --sun-shadows or when
     /// turned on from the settings page; 0 keeps them off.
     #[arg(long, default_value_t = sky::DEFAULT_SHADOW_DISTANCE)]
@@ -2090,6 +2097,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         graphics.ambient_occlusion = true;
         graphics.ambient_occlusion_level = level;
     }
+    if args.screen_space_shadows {
+        graphics.screen_space_shadows = true;
+    } else if args.no_screen_space_shadows {
+        graphics.screen_space_shadows = false;
+    }
     let frame_times = match (args.log_frame_times, args.graphics_cycle.as_deref()) {
         (None, _) => None,
         (Some(every), cycle) => {
@@ -2453,6 +2465,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // (terrain_shadows::follow_graphics) or NVF_PLAY_DEBUG_TERRAIN_SHADOWS turns them on,
     // nothing allocated or dispatched while off (terrain_shadows.rs).
     .add_plugins(terrain_shadows::TerrainShadowsPlugin)
+    .add_plugins(bend_shadows::BendShadowsPlugin)
     .add_systems(Update, (cell_buffer::remember, cell_buffer::tell_game).chain().after(world::stream))
     .add_systems(Update, world::script_markers.before(world::stream))
     // The start's cells read ahead under its picture hold, before `stream` may run.

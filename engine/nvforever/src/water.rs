@@ -210,6 +210,7 @@ impl Material for WaterMaterial {
         // bed's (and within the lighting's distance tolerance of shallow water), so it does
         // not read them (ssao_lighting.rs).
         nvf_assets::ambient_occlusion_opt_out(descriptor);
+        nvf_assets::bend_shadows_opt_out(descriptor);
         Ok(())
     }
 }

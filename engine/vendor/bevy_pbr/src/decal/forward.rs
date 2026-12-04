@@ -166,6 +166,24 @@ impl MaterialExtension for ForwardDecalMaterialExt {
                 fragment.shader_defs.push(ao_def);
             }
         }
+        // NVForever Bend screen-space shadows: forward decals project onto the prepass depth
+        // surface, so opt them in just like ambient occlusion.
+        if key.mesh_key.contains(MeshPipelineKey::NVF_BEND_SHADOWS)
+            && !descriptor
+                .vertex
+                .shader_defs
+                .contains(&ShaderDefVal::from("PREPASS_PIPELINE"))
+        {
+            let bend_def = ShaderDefVal::from("NVF_BEND_SHADOWS");
+            if !descriptor.vertex.shader_defs.contains(&bend_def) {
+                descriptor.vertex.shader_defs.push(bend_def.clone());
+            }
+            if let Some(fragment) = &mut descriptor.fragment
+                && !fragment.shader_defs.contains(&bend_def)
+            {
+                fragment.shader_defs.push(bend_def);
+            }
+        }
 
         if let Some(label) = &mut descriptor.label {
             *label = format!("forward_decal_{label}").into();

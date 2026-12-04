@@ -15,6 +15,9 @@ pub mod production_display_shader;
 #[path = "../../../nvforever/src/ssao_lighting/hook.rs"]
 pub mod production_ambient_occlusion_hook;
 
+#[path = "../../../nvforever/src/bend_shadows/hook.rs"]
+pub mod production_bend_shadows_hook;
+
 #[path = "../../../nvforever/src/sss/hook.rs"]
 pub mod production_sss_hook;
 
@@ -41,43 +44,51 @@ pub struct Compiler {
     /// `pbr_functions` also takes the subsurface scattering hook (nvforever sss.rs), after the
     /// others but the reflection gate, as lights.rs makes it.
     sss: bool,
+    /// `pbr_functions` also takes the Bend screen-space shadows hook (nvforever bend_shadows.rs).
+    bend_shadows: bool,
 }
 
 impl Compiler {
     /// `remove_invariance` restores the unannotated producer in memory. This runs
     /// through WESL and Naga too; it is not a source-text assertion.
     pub fn new(remove_invariance: &[&str]) -> Self {
-        Self::build(remove_invariance, false, false, false, false)
+        Self::build(remove_invariance, false, false, false, false, false)
     }
 
     /// The production sources with the ambient occlusion's hook in `pbr_functions` as well,
     /// and nvf_assets' shaders (the NIF material) registered.
     pub fn with_ambient_occlusion_hook() -> Self {
-        Self::build(&[], true, false, false, false)
+        Self::build(&[], true, false, false, false, false)
     }
 
     /// As [`Self::with_ambient_occlusion_hook`], with the reflection gate after the hook.
     pub fn with_reflection_gate() -> Self {
-        Self::build(&[], true, true, false, false)
+        Self::build(&[], true, true, false, false, false)
     }
 
     /// The production sources with the physical PBR patches (`Fd_OrenNayar`, full
     /// Cook-Torrance Fresnel, linear diffuse/ambient) and the ambient occlusion's hook for
     /// them (#3828's split part 2).
     pub fn with_physical_pbr() -> Self {
-        Self::build(&[], true, false, true, false)
+        Self::build(&[], true, false, true, false, false)
     }
 
     /// The physical PBR patches with the reflection gate after them (Physical lighting in a
     /// run with authored reflections, nvforever lights.rs `gating`).
     pub fn with_physical_pbr_and_gate() -> Self {
-        Self::build(&[], true, true, true, false)
+        Self::build(&[], true, true, true, false, false)
     }
 
     /// The production sources with the subsurface scattering hook (nvforever sss.rs), on
     /// the display-value or the physical light loop.
     pub fn with_sss(physical_pbr: bool) -> Self {
-        Self::build(&[], true, false, physical_pbr, true)
+        Self::build(&[], true, false, physical_pbr, true, false)
+    }
+
+    /// The production sources with the Bend screen-space shadows hook (nvforever
+    /// bend_shadows.rs), on either the display-value or the physical light loop.
+    pub fn with_bend_shadows(physical_pbr: bool) -> Self {
+        Self::build(&[], true, false, physical_pbr, false, true)
     }
 
     fn build(
@@ -86,6 +97,7 @@ impl Compiler {
         reflection_gate: bool,
         physical_pbr: bool,
         sss: bool,
+        bend_shadows: bool,
     ) -> Self {
         let mut compiler = Self {
             cache: ShaderCache::new((), |_, source, _| {
@@ -108,6 +120,7 @@ impl Compiler {
             reflection_gate,
             physical_pbr,
             sss,
+            bend_shadows,
         };
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut packages = vec![
@@ -183,6 +196,10 @@ impl Compiler {
                             source = production_ambient_occlusion_hook::hook_patched(&source)
                                 .expect("the ambient occlusion hook's anchors match the selected shader");
                         }
+                    }
+                    if self.bend_shadows {
+                        source = production_bend_shadows_hook::hook_patched(&source, self.physical_pbr)
+                            .expect("the Bend screen-space shadows hook's anchors match the selected shader");
                     }
                     if self.sss {
                         source = production_sss_hook::hook_patched(&source, self.physical_pbr)

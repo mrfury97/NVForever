@@ -395,6 +395,8 @@ pub fn check_views_need_specialization(
             Has<NvfRtgiVolumeBindings>,
             // NVForever skin colour.
             Has<NvfSkinAlbedoBindings>,
+            // NVForever Bend screen-space shadows.
+            Has<NvfBendShadowsBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -423,6 +425,7 @@ pub fn check_views_need_specialization(
             nvf_ambient_occlusion,
             nvf_rtgi_volume,
             nvf_skin_albedo,
+            nvf_bend_shadows,
         ),
     ) in views.iter_mut()
     {
@@ -503,6 +506,10 @@ pub fn check_views_need_specialization(
         // NVForever skin colour: likewise.
         if nvf_skin_albedo {
             view_key |= MeshPipelineKey::NVF_SKIN_ALBEDO;
+        }
+        // NVForever Bend screen-space shadows: as ambient occlusion above.
+        if nvf_bend_shadows {
+            view_key |= MeshPipelineKey::NVF_BEND_SHADOWS;
         }
 
         if view.invert_culling {
@@ -3202,7 +3209,10 @@ bitflags::bitflags! {
         // NVForever skin colour (engine/vendor/README.md): the view has
         // `NvfSkinAlbedoBindings` (binding 51).
         const NVF_SKIN_ALBEDO                   = 1 << 31;
-        const LAST_FLAG                         = Self::NVF_SKIN_ALBEDO.bits();
+        // NVForever Bend screen-space shadows: the view has
+        // `NvfBendShadowsBindings` (binding 53).
+        const NVF_BEND_SHADOWS                  = 1 << 32;
+        const LAST_FLAG                         = Self::NVF_BEND_SHADOWS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3824,6 +3834,13 @@ impl SpecializedMeshPipeline for MeshPipeline {
         // NVForever skin colour (engine/vendor/README.md): bindings 51-52 are in the layout.
         if key.contains(MeshPipelineKey::NVF_SKIN_ALBEDO) {
             shader_defs.push("NVF_SKIN_ALBEDO".into());
+        }
+
+        // NVForever Bend screen-space shadows: as ambient occlusion above, only for pipelines
+        // that write depth (what is not in the depth prepass has no mask entry there); the
+        // layout keeps binding 53 either way.
+        if key.contains(MeshPipelineKey::NVF_BEND_SHADOWS) && depth_write_enabled {
+            shader_defs.push("NVF_BEND_SHADOWS".into());
         }
 
         if self.binding_arrays_are_usable {

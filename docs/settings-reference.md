@@ -1261,6 +1261,14 @@ below cover them all.
   shadows off too.
 - Command-line switches: `--graphics`, `--graphics-only`
 - More: docs/design/terrain-shadows.md, docs/design/sun-visibility.md
+
+### `screen-space-shadows`: Screen-space shadows (Bend)
+
+- On the page: On: wave-parallel Bend screen-space shadows for the sun add crisp contact shadows on grass, rocks, clutter and distant detail.
+- In full: Runs Bend Studio's wave-parallel screen-space shadow raymarch on the depth prepass (between the prepass and main pass, single-sampled or MSAA sample 0, ignoring squeezed first-person weapon depth) and multiplies the outdoor sun's direct shadow in both display-value and Physical PBR lighting. On in `--graphics enhanced`, off in `vanilla`.
+- Command-line switches: `--graphics`, `--graphics-only`, `--screen-space-shadows`
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `light-shadows`: ALCS (experimental)
 
 - On the page: ALCS (All Lights Cast Shadows): lamps, fires and spot lights cast shadows

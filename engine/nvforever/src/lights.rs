@@ -280,6 +280,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     let bevy::shader::Source::Wesl(source) = &shader.source else {
         error!("{PBR_FUNCTIONS}: not WESL; surfaces keep Bevy's linear lighting sum");
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
+        crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
         if gating {
             reflection_gate_failed();
@@ -290,6 +291,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     let Some(patched) = (if physical { physical_patched(&source) } else { display_patched(&source) }) else {
         error!("{PBR_FUNCTIONS}: apply_pbr_lighting not as expected (Bevy changed?); surfaces keep Bevy's linear lighting sum");
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
+        crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
         if gating {
             reflection_gate_failed();
@@ -315,6 +317,15 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         None => {
             error!("{PBR_FUNCTIONS}: the ambient occlusion hook's anchors not found (Bevy changed?); the occlusion stays on the picture");
             crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
+            (patched, false)
+        }
+    };
+    // Bend Studio screen-space shadows (bend_shadows.rs): acts only under NVF_BEND_SHADOWS.
+    let (patched, bend_hooked) = match crate::bend_shadows::hook_patched(&patched, physical) {
+        Some(hooked) => (hooked, true),
+        None => {
+            error!("{PBR_FUNCTIONS}: Bend screen-space shadows hook anchors not found; screen-space shadows stay off");
+            crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
             (patched, false)
         }
     };
@@ -369,6 +380,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     if let Err(e) = shaders.insert(&state.handle, patched) {
         error!("{PBR_FUNCTIONS}: the patched shader could not be stored ({e:?}); surfaces keep Bevy's lighting sum");
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
+        crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
         if gating {
             reflection_gate_failed();
@@ -383,6 +395,10 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     if ao_hooked {
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Installed);
         info!("lights: ambient occlusion hook installed");
+    }
+    if bend_hooked {
+        crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Installed);
+        info!("lights: Bend screen-space shadows hook installed");
     }
     if rtgi_hooked {
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Installed);
@@ -1468,7 +1484,8 @@ mod tests {
         let display = display_patched(&source).expect("display patch applies");
         let sun = crate::sun_visibility::hook_patched(&display).expect("sun hook applies");
         let ao = crate::ssao_lighting::hook::hook_patched(&sun).expect("ambient occlusion hook applies");
-        crate::rtgi_volume::hook_patched(&ao).expect("RTGI volume hook applies")
+        let bend = crate::bend_shadows::hook_patched(&ao, false).expect("bend shadows hook applies");
+        crate::rtgi_volume::hook_patched(&bend).expect("RTGI volume hook applies")
     }
 
     /// The installer itself: the whole chain in its order stored and the bounce light's hook

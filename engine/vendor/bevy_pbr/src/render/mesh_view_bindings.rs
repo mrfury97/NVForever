@@ -112,6 +112,8 @@ bitflags::bitflags! {
         const NVF_RTGI_VOLUME                  = 1 << 20;
         // NVForever skin colour: binding 51 ([`NvfSkinAlbedoBindings`]).
         const NVF_SKIN_ALBEDO                  = 1 << 21;
+        // NVForever Bend screen-space shadows: binding 53 ([`NvfBendShadowsBindings`]).
+        const NVF_BEND_SHADOWS                 = 1 << 22;
     }
 }
 
@@ -206,6 +208,19 @@ pub static NVF_RTGI_VIEW_BIND_GROUPS: AtomicU64 = AtomicU64::new(0);
 pub struct NvfSkinAlbedoBindings {
     pub texture: TextureView,
     pub spec: TextureView,
+}
+
+/// NVForever Bend screen-space shadows (nvforever `bend_shadows.rs`): what a view's mesh view
+/// bind group holds for the sun's wave-parallel screen-space shadow mask, at binding 53 (an
+/// unfilterable float 2D texture read with `textureLoad`, `.r` = 1 lit .. 0 shadowed, `.g` > 0.5
+/// for the debug view). A view with it gets [`MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS`] and
+/// binding 53, and its depth-writing pipelines `MeshPipelineKey::NVF_BEND_SHADOWS` with the
+/// shader def of the same name. As [`NvfAmbientOcclusionBindings`]: inserted or removed only
+/// during extraction; the texture view may change before `RenderSystems::PrepareBindGroups`.
+/// Bevy inserts none; without it views are as upstream's.
+#[derive(Component, Clone)]
+pub struct NvfBendShadowsBindings {
+    pub texture: TextureView,
 }
 
 impl MeshPipelineViewLayoutKey {
@@ -306,6 +321,10 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         // NVForever skin colour.
         if value.contains(MeshPipelineKey::NVF_SKIN_ALBEDO) {
             result |= MeshPipelineViewLayoutKey::NVF_SKIN_ALBEDO;
+        }
+        // NVForever Bend screen-space shadows.
+        if value.contains(MeshPipelineKey::NVF_BEND_SHADOWS) {
+            result |= MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS;
         }
 
         result
@@ -714,6 +733,13 @@ fn layout_entries(
             ),
         ));
     }
+    // NVForever Bend screen-space shadows ([`NvfBendShadowsBindings`]).
+    if layout_key.contains(MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS) {
+        entries = entries.extend_with_indices(((
+            53,
+            texture_2d(TextureSampleType::Float { filterable: false }),
+        ),));
+    }
 
     let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT);
     if layout_key.contains(MeshPipelineViewLayoutKey::ENVIRONMENT_MAP) {
@@ -889,6 +915,8 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&NvfRtgiVolumeBindings>,
             // NVForever skin colour.
             Option<&NvfSkinAlbedoBindings>,
+            // NVForever Bend screen-space shadows.
+            Option<&NvfBendShadowsBindings>,
         ),
         Has<ExtractedAtmosphere>,
         (
@@ -966,6 +994,7 @@ pub fn prepare_mesh_view_bind_groups(
                 nvf_ambient_occlusion,
                 nvf_rtgi_volume,
                 nvf_skin_albedo,
+                nvf_bend_shadows,
             ),
             has_atmosphere,
             (
@@ -1207,6 +1236,14 @@ pub fn prepare_mesh_view_bind_groups(
             if let Some(skin) = nvf_skin_albedo {
                 layout_key |= MeshPipelineViewLayoutKey::NVF_SKIN_ALBEDO;
                 entries = entries.extend_with_indices(((51, &skin.texture), (52, &skin.spec)));
+            }
+
+            // NVForever Bend screen-space shadows: present exactly when
+            // `check_views_need_specialization` gave the view's pipelines
+            // `MeshPipelineKey::NVF_BEND_SHADOWS`.
+            if let Some(bend) = nvf_bend_shadows {
+                layout_key |= MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS;
+                entries = entries.extend_with_indices(((53, &bend.texture),));
             }
 
             let environment_map_bind_group_entries =

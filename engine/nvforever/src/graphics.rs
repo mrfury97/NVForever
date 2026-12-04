@@ -231,6 +231,9 @@ pub struct Graphics {
     /// The landscape shades the sun beyond the cascades (terrain_shadows.rs; off in both
     /// presets) [design, #2671].
     pub terrain_shadows: bool,
+    /// Bend Studio wave-parallel screen-space shadows for the outdoor sun (bend_shadows.rs;
+    /// on in `enhanced`, off in `vanilla`).
+    pub screen_space_shadows: bool,
     /// Heat haze at distance (heat_haze.rs; a prototype, off in both presets) [design].
     pub heat_haze: bool,
     /// A dust haze in the weather's fog (haze.rs; off in every preset) [design, #2675].
@@ -294,7 +297,7 @@ pub const AUTHORED_REFLECTIONS_KEY: &str = "authored-reflections";
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
 /// shadow-filter, full-detail, distant-object and cloud-level choices that are not vanilla's, in the
 /// order of [`Graphics::describe`].
-pub const KEYS: [&str; 35] = [
+pub const KEYS: [&str; 36] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -314,6 +317,7 @@ pub const KEYS: [&str; 35] = [
     "terrain-parallax",
     "cloud-shadows",
     "terrain-shadows",
+    "screen-space-shadows",
     "heat-haze",
     "desert-haze",
     "full-detail-7x7",
@@ -386,6 +390,7 @@ impl Graphics {
             // The same for terrain shadows, whose softness and bias are still to tune
             // [design, #2671; the issue's "in enhanced" names a row the overhaul removed].
             terrain_shadows: false,
+            screen_space_shadows: on,
             // Off in both looks: a prototype of our own [design].
             heat_haze: false,
             // Off in every preset: an addition of our own [design, #2675].
@@ -439,6 +444,7 @@ impl Graphics {
             "terrain-parallax" => &mut self.terrain_parallax,
             "cloud-shadows" => &mut self.cloud_shadows,
             "terrain-shadows" => &mut self.terrain_shadows,
+            "screen-space-shadows" => &mut self.screen_space_shadows,
             "heat-haze" => &mut self.heat_haze,
             "desert-haze" => &mut self.desert_haze,
             "volumetric-clouds" => &mut self.volumetric_clouds,
@@ -522,6 +528,7 @@ impl Graphics {
             (self.terrain_parallax, "terrain parallax"),
             (self.cloud_shadows, "cloud shadows"),
             (self.terrain_shadows, "terrain shadows"),
+            (self.screen_space_shadows, "Bend screen-space shadows"),
             (self.heat_haze, "heat haze"),
             (self.desert_haze, "desert haze"),
             (!self.authored_materials, "no authored materials"),

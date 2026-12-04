@@ -1526,7 +1526,7 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         Setting { key: CLOUDS_KEY, group: GROUP_GRAPHICS, label: "Volumetric clouds (experimental)", note: CLOUDS_NOTE, switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None },
         ChoiceList { names: |_| CLOUD_CHOICES.iter().map(|c| (*c).to_string()).collect(), chosen: clouds_chosen, pick: take_clouds, save: clouds_chosen, load: take_clouds, ask_keep: false },
     );
-    let switches: [Switch; 28] = [
+    let switches: [Switch; 29] = [
         (
             "fine-shadows",
             "Longer sun shadows",
@@ -1550,6 +1550,14 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             "--graphics, --graphics-only",
             |w| w.resource::<Graphics>().terrain_shadows,
             |w, on| w.resource_mut::<Graphics>().terrain_shadows = on,
+        ),
+        (
+            "screen-space-shadows",
+            "Screen-space shadows (Bend)",
+            "On: wave-parallel Bend screen-space shadows for the sun add crisp contact shadows on grass, rocks, clutter and distant detail.",
+            "--graphics, --graphics-only, --screen-space-shadows",
+            |w| w.resource::<Graphics>().screen_space_shadows,
+            |w, on| w.resource_mut::<Graphics>().screen_space_shadows = on,
         ),
         (
             "bloom",
@@ -2023,7 +2031,7 @@ fn register_pipeline_waits(app: &mut App) {
         "anti-aliasing", "shadow-filter", "upscaler", "upscaler-quality", "ambient-occlusion",
         "fine-shadows", "bloom", "glow", "eye-adaptation", "neon-glow", "sharpen",
         "light-shafts", "water-reflections", "water-effects", "water-mirror", "sun-shadows", "grade",
-        "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "cloud-shadows", "terrain-shadows", "heat-haze", CLOUDS_KEY, VOLUMETRIC_LIGHT_KEY, MESH_BLEND_KEY, "distant-lights",
+        "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "cloud-shadows", "terrain-shadows", "screen-space-shadows", "heat-haze", CLOUDS_KEY, VOLUMETRIC_LIGHT_KEY, MESH_BLEND_KEY, "distant-lights",
         // ALC shadows' first point and spot light shadow views specialize their passes.
         "light-shadows",
     ] {
@@ -3635,6 +3643,7 @@ dlss-model=Preset K
             ("fine-shadows", &["--shadow-distance", "--graphics"]),
             ("cloud-shadows", &["--graphics", "--graphics-only"]),
             ("terrain-shadows", &["--graphics", "--graphics-only"]),
+            ("screen-space-shadows", &["--graphics", "--graphics-only", "--screen-space-shadows"]),
             ("bloom", &["--graphics"]),
             ("glow", &["--graphics-only"]),
             ("eye-adaptation", &["--graphics-only"]),

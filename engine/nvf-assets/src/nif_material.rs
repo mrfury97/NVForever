@@ -412,6 +412,11 @@ pub fn depth_equal(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipe
 /// views that have the occlusion's bindings: engine/vendor/README.md).
 pub const AMBIENT_OCCLUSION_DEF: &str = "NVF_AMBIENT_OCCLUSION";
 
+/// The shader def under which the lighting takes Bend screen-space shadows (nvforever
+/// `bend_shadows.rs`; bevy_pbr pushes it, for pipelines that write depth, on views carrying
+/// `NvfBendShadowsBindings`).
+pub const BEND_SHADOWS_DEF: &str = "NVF_BEND_SHADOWS";
+
 /// The main pass's shader def of the alpha-tested parallax switch (crate::authored
 /// `parallax_mask`, a development aid, off by default): nif_material.wesl then tests the cut of
 /// an alpha-tested shape with a depth map at the unshifted coordinates, where the depth-only
@@ -449,6 +454,33 @@ pub fn ambient_occlusion_opt_out(descriptor: &mut RenderPipelineDescriptor) {
     }
 }
 
+/// Opts a pipeline out of Bend screen-space shadows (water, refracting glass) because its
+/// surface is not what the depth prepass holds.
+pub fn bend_shadows_opt_out(descriptor: &mut RenderPipelineDescriptor) {
+    let def = ShaderDefVal::from(BEND_SHADOWS_DEF);
+    descriptor.vertex.shader_defs.retain(|d| *d != def);
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        fragment.shader_defs.retain(|d| *d != def);
+    }
+}
+
+/// Opts a main-pass pipeline into Bend screen-space shadows (landscape blended layers and
+/// surface decals projected onto the prepass surface).
+pub fn bend_shadows_opt_in(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipelineKey) {
+    if !mesh_key.contains(MeshPipelineKey::NVF_BEND_SHADOWS) || descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        return;
+    }
+    let def = ShaderDefVal::from(BEND_SHADOWS_DEF);
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        if !fragment.shader_defs.contains(&def) {
+            fragment.shader_defs.push(def.clone());
+        }
+    }
+    if !descriptor.vertex.shader_defs.contains(&def) {
+        descriptor.vertex.shader_defs.push(def);
+    }
+}
+
 /// A main-pass pipeline that takes the ambient occlusion although bevy_pbr's rule (depth
 /// written) leaves it out: a blended surface drawn on the surface the depth prepass holds
 /// (the landscape's blended texture layers and surface decals), whose crease would otherwise
@@ -480,8 +512,10 @@ fn apply_ambient_occlusion_policy(descriptor: &mut RenderPipelineDescriptor, key
     let multiply = mesh_key & MeshPipelineKey::BLEND_RESERVED_BITS == MeshPipelineKey::BLEND_MULTIPLY;
     if key.refract {
         ambient_occlusion_opt_out(descriptor);
+        bend_shadows_opt_out(descriptor);
     } else if (key.terrain_layer || key.decal) && !multiply {
         ambient_occlusion_opt_in(descriptor, mesh_key);
+        bend_shadows_opt_in(descriptor, mesh_key);
     }
 }
 
