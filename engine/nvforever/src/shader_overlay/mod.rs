@@ -5,6 +5,7 @@
 //! without touching `NVForever.ini`.
 
 pub mod config;
+pub mod skin;
 mod ui;
 
 use crate::bend_shadows::BendTuning;
@@ -24,6 +25,13 @@ use nvf_play::console::Console;
 use nvf_play::main_menu::MainMenu;
 use nvf_play::menu::ActiveMenu;
 use nvf_play::pause::Paused;
+use std::collections::HashMap;
+use ui::ToggleKey;
+
+pub(super) const FONT_BYTES: &[u8] = include_bytes!("ProggyClean.ttf");
+
+#[derive(Resource, Default, Clone)]
+pub struct ShaderOverlayFont(pub Option<Handle<Font>>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderId {
@@ -88,6 +96,62 @@ impl PageId {
             Self::Status => "Status / Overview",
         }
     }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            Self::Sky => "Controls outdoor sky brightness, night star detail, and physical PBR lighting mode.",
+            Self::Clouds => "Controls procedural volumetric clouds, quality level, and terrain/world cloud shadows.",
+            Self::Fog => "Tunes outdoor fog density/power scaling, aerial perspective, desert haze, and heat shimmer.",
+            Self::Shadows => "Configures Bend wave-parallel screen-space contact shadows, terrain shadows, and skin SSS.",
+            Self::Indirect => "Controls ambient occlusion, SSGI bounce lighting, mesh-terrain blending, and distant lights.",
+            Self::VolumetricLight => "Adjusts atmospheric air scattering strength, volumetric light, and sun shafts.",
+            Self::Tonemapping => "Selects color-grading presets and live exposure, contrast, highlight roll-off, and gamma overrides.",
+            Self::GlowBloom => "Configures HDR bloom, light glow, eye adaptation, neon glow, and CAS sharpening.",
+            Self::WaterMisc => "Controls planar/SSR water reflections, caustics, and terrain surface blending.",
+            Self::Status => "Live runtime diagnostics for authored PBR, Bend SSS hook state, weather, and config path.",
+        }
+    }
+
+    pub fn primary_switch(self) -> Option<GfxBoolKey> {
+        match self {
+            Self::Clouds => Some(GfxBoolKey::VolumetricClouds),
+            Self::Shadows => Some(GfxBoolKey::ScreenSpaceShadows),
+            Self::VolumetricLight => Some(GfxBoolKey::VolumetricLight),
+            _ => None,
+        }
+    }
+
+    pub fn from_env(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sky" => Some(Self::Sky),
+            "clouds" | "volumetric_clouds" => Some(Self::Clouds),
+            "fog" => Some(Self::Fog),
+            "shadows" | "bend" | "bend_sss" => Some(Self::Shadows),
+            "indirect" | "ao" => Some(Self::Indirect),
+            "volumetric" | "volumetric_light" | "air" => Some(Self::VolumetricLight),
+            "tonemap" | "tonemapping" => Some(Self::Tonemapping),
+            "bloom" | "glow" | "glow_bloom" => Some(Self::GlowBloom),
+            "water" | "water_misc" => Some(Self::WaterMisc),
+            "status" | "overview" => Some(Self::Status),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuDrop {
+    File,
+    View,
+    Help,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DragMode {
+    #[default]
+    None,
+    MoveWindow { grab_dx: f32, grab_dy: f32 },
+    ResizeWindow { start_w: f32, start_h: f32, start_cursor: Vec2 },
+    SplitSidebar { start_w: f32, start_cursor_x: f32 },
 }
 
 #[derive(Resource)]
@@ -110,6 +174,13 @@ pub struct ShaderOverlayState {
     pub fps_accum_secs: f32,
     pub fps_accum_frames: u32,
     pub was_tonemap_override: bool,
+    pub win_x: f32,
+    pub win_y: f32,
+    pub win_w: f32,
+    pub win_h: f32,
+    pub open_dropdown: Option<MenuDrop>,
+    pub drag: DragMode,
+    toggle_slides: HashMap<ToggleKey, f32>,
 }
 
 impl Default for ShaderOverlayState {
@@ -131,6 +202,13 @@ impl Default for ShaderOverlayState {
             fps_accum_secs: 0.0,
             fps_accum_frames: 0,
             was_tonemap_override: false,
+            win_x: 32.0,
+            win_y: 28.0,
+            win_w: 960.0,
+            win_h: 620.0,
+            open_dropdown: None,
+            drag: DragMode::None,
+            toggle_slides: HashMap::new(),
         }
     }
 }
@@ -140,14 +218,38 @@ impl ShaderOverlayState {
         self.config != self.saved_config
     }
 
+    pub fn active_skin(&self) -> &'static skin::SkinDef {
+        skin::skin_by_name(&self.config.style.skin)
+    }
+
+    pub fn palette(&self) -> skin::Palette {
+        skin::Palette::from_skin(self.active_skin())
+    }
+
+    pub fn page_dirty(&self, page: PageId) -> bool {
+        match page {
+            PageId::Sky => self.config.sky != self.saved_config.sky,
+            PageId::Fog => self.config.fog != self.saved_config.fog,
+            PageId::Shadows => self.config.bend_sss != self.saved_config.bend_sss,
+            PageId::Tonemapping => self.config.tonemapping != self.saved_config.tonemapping,
+            _ => false,
+        }
+    }
+
+    pub fn folder_dirty(&self, folder: FolderId) -> bool {
+        folder.pages().iter().any(|&p| self.page_dirty(p))
+    }
+
     pub fn set_open(&mut self, open: bool) {
         if open && !self.snapshot_taken {
-            self.session_snapshot = self.config;
+            self.session_snapshot = self.config.clone();
             self.snapshot_taken = true;
         }
         if !open && self.open {
             self.closed_this_frame = true;
             self.search_focused = false;
+            self.open_dropdown = None;
+            self.drag = DragMode::None;
         }
         self.open = open;
     }
@@ -168,6 +270,18 @@ impl ShaderOverlayState {
         }
         self.status_line = format!("Reset {} values to defaults", self.active_page.label());
     }
+
+    pub fn reset_all(&mut self, air_strength: Option<&mut AirStrengthSetting>) {
+        let def = ShaderConfig::default();
+        self.config.sky = def.sky;
+        self.config.fog = def.fog;
+        self.config.bend_sss = def.bend_sss;
+        self.config.tonemapping = def.tonemapping;
+        if let Some(air) = air_strength {
+            *air = AirStrengthSetting::default();
+        }
+        self.status_line = "Reset all shader overlay values to defaults".into();
+    }
 }
 
 pub struct ShaderOverlayPlugin;
@@ -181,16 +295,29 @@ impl Plugin for ShaderOverlayPlugin {
                 cfg.bend_sss = bend.into();
             }
         }
+        if let Ok(skin_env) = std::env::var("NVF_SHADER_OVERLAY_SKIN") {
+            let trimmed = skin_env.trim();
+            if !trimmed.is_empty() {
+                cfg.style.skin = skin::skin_by_name(trimmed).name.to_string();
+            }
+        }
+        cfg.clamp_all();
+
         let open_at_start = std::env::var("NVF_SHADER_OVERLAY_OPEN")
             .ok()
             .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+        let start_page = std::env::var("NVF_SHADER_OVERLAY_PAGE")
+            .ok()
+            .and_then(|v| PageId::from_env(&v))
+            .unwrap_or(PageId::Shadows);
 
         let mut state = ShaderOverlayState {
-            config: cfg,
-            saved_config: cfg,
+            config: cfg.clone(),
+            saved_config: cfg.clone(),
             session_snapshot: cfg,
             snapshot_taken: open_at_start,
             open: open_at_start,
+            active_page: start_page,
             ..default()
         };
         if let Some(err) = load_err {
@@ -206,10 +333,12 @@ impl Plugin for ShaderOverlayPlugin {
         let sky_tuning: SkyTuning = state.config.sky.into();
 
         app.init_resource::<OverlayCapture>()
+            .init_resource::<ShaderOverlayFont>()
             .insert_resource(state)
             .insert_resource(bend_tuning)
             .insert_resource(fog_tuning)
             .insert_resource(sky_tuning)
+            .add_systems(Startup, load_overlay_font)
             .add_systems(
                 PreUpdate,
                 handle_hotkeys
@@ -224,6 +353,17 @@ impl Plugin for ShaderOverlayPlugin {
                 PostUpdate,
                 apply_tonemap_override.after(crate::tone_presets::apply_preset),
             );
+    }
+}
+
+fn load_overlay_font(
+    fonts: Option<ResMut<Assets<Font>>>,
+    mut font_res: ResMut<ShaderOverlayFont>,
+) {
+    if font_res.0.is_none() {
+        if let Some(mut assets) = fonts {
+            font_res.0 = Some(assets.add(bevy::text::Font::from_bytes(FONT_BYTES.to_vec())));
+        }
     }
 }
 
@@ -306,7 +446,11 @@ fn handle_hotkeys(
             let next = !state.open;
             state.set_open(next);
         } else if state.open && keys.just_pressed(KeyCode::Escape) {
-            state.set_open(false);
+            if state.open_dropdown.is_some() {
+                state.open_dropdown = None;
+            } else {
+                state.set_open(false);
+            }
         }
     }
 
@@ -374,7 +518,7 @@ fn apply_tonemap_override(
 }
 
 /// Graphics switches accessible through the overlay UI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GfxBoolKey {
     NightSkyDetail,
     PhysicalPbr,
