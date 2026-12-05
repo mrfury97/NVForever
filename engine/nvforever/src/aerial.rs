@@ -616,9 +616,10 @@ struct AerialState {
 }
 
 /// What the derivation reads: the strength; the weather's fog, horizon, sky-lower, sky-upper
-/// and sun colours; the sky level, sun elevation, physical clearness and flash; sun side,
-/// physical-pbr and display-clip flags; and the dome mesh read.
-type DeriveKey = (f32, [[f32; 3]; 5], [f32; 3], [f32; 3], [bool; 3], Option<AssetId<Mesh>>);
+/// and sun colours; the sky level, sun elevation, physical clearness and flash; the visual
+/// preset's sky brightness and saturation multipliers; sun side, physical-pbr and display-clip
+/// flags; and the dome mesh read.
+type DeriveKey = (f32, [[f32; 3]; 5], [f32; 3], [f32; 3], [f32; 2], [bool; 3], Option<AssetId<Mesh>>);
 
 /// The figures for the log.
 fn describe(weather: Option<&str>, weight: f32, multiplier: f32, a: Option<&Aerial>) -> String {
@@ -635,9 +636,12 @@ fn describe(weather: Option<&str>, weight: f32, multiplier: f32, a: Option<&Aeri
 
 /// Every frame after the sky: with the switch on, outdoors, write the aerial terms into the
 /// camera's fog from the sky as it is now; otherwise the vectors stay zero.
+#[allow(clippy::too_many_arguments)]
 fn update_aerial(
     graphics: Option<Res<crate::graphics::Graphics>>,
     sky: Option<Res<SkyState>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     mut cams: Query<&mut DistanceFog, With<FlyCam>>,
     domes: Query<(&Mesh3d, &crate::sky::SkyDome)>,
     meshes: Res<Assets<Mesh>>,
@@ -693,11 +697,15 @@ fn update_aerial(
     let clip = crate::lights::display_clip();
     let clearness = if physical { sky.physical_sky_clearness() } else { 0.0 };
     let raw = [ColorType::Fog, ColorType::Horizon, ColorType::SkyLower, ColorType::SkyUpper, ColorType::Sun].map(|t| sky.color(t));
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let preset_vals = presets.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
+    let preset_sky = [preset_vals.lighting.resolve(false, sky.sun_elevation()).sky, preset_vals.atmosphere.sky_saturation];
     let key: DeriveKey = (
         weight * multiplier,
         raw,
         [sky.sky_scale(), sky.sun_elevation(), clearness],
         sky.flash,
+        preset_sky,
         [sky.sun_elevation_at(sky.sun_light_hour()) >= 0.0, physical, clip],
         state.dome.as_ref().map(|(id, _)| *id),
     );
@@ -705,31 +713,36 @@ fn update_aerial(
         Some((k, a)) if *k == key => *a,
         _ => {
             let [fog, horizon, lower, upper, sun] = raw;
-            let dome = |w: [f32; 3]| crate::sky::dome_color(w, lower, horizon, upper);
-            let (low, high) = match &state.dome {
-                Some((_, [l, h])) => (l.colour(dome), h.colour(dome)),
-                None => (dome(NO_DOME_WEIGHTS[0]), dome(NO_DOME_WEIGHTS[1])),
+            let [sky_scale, sky_sat] = preset_sky;
+            let preset_c = |rgb: [f32; 3]| crate::sky::apply_sky_color_preset(rgb, sky_scale, sky_sat);
+            let raw_dome = |w: [f32; 3]| crate::sky::dome_color(w, lower, horizon, upper);
+            let (raw_low, raw_high) = match &state.dome {
+                Some((_, [l, h])) => (l.colour(raw_dome), h.colour(raw_dome)),
+                None => (raw_dome(NO_DOME_WEIGHTS[0]), raw_dome(NO_DOME_WEIGHTS[1])),
             };
             let a = if physical {
                 let scale = key.2[0];
                 let flash = sky.flash;
                 let phys_ring = |weather: [f32; 3], sin_e: f32| -> [f32; 3] {
                     let d = sky.physical_dome_at(weather, sin_e);
-                    std::array::from_fn(|i| (d[i] * scale + flash[i]).max(0.0))
+                    preset_c(std::array::from_fn(|i| (d[i] * scale + flash[i]).max(0.0)))
                 };
                 let colours = SkyColours {
-                    fog: sky.physical_horizon_color(),
+                    fog: preset_c(sky.physical_horizon_color()),
                     // Sample the physical dome at 4° (matching `physical_horizon_color` and
                     // distant ridge heights without grazing-angle blue extinction) and 20°.
-                    horizon: phys_ring(low, 0.07),
-                    lower: phys_ring(high, LOWER_SIN),
-                    sun: sky.physical_horizon_sun_color(),
+                    horizon: phys_ring(raw_low, 0.07),
+                    lower: phys_ring(raw_high, LOWER_SIN),
+                    sun: preset_c(sky.physical_horizon_sun_color()),
                     sky_scale: 1.0,
                     sun_elevation: key.2[1],
-                    light_is_sun: key.4[0],
+                    light_is_sun: key.5[0],
                 };
                 aerial_linear(key.0, &colours)
             } else if !clip {
+                let fog = preset_c(fog);
+                let low = preset_c(raw_low);
+                let high = preset_c(raw_high);
                 let scale = key.2[0].max(0.0);
                 let inv = nvf_assets::tone_input::tony_inverse_rgb;
                 let colours = SkyColours {
@@ -739,11 +752,14 @@ fn update_aerial(
                     sun: inv(sun),
                     sky_scale: 1.0,
                     sun_elevation: key.2[1],
-                    light_is_sun: key.4[0],
+                    light_is_sun: key.5[0],
                 };
                 aerial(key.0, &colours)
             } else {
-                let colours = SkyColours { fog, horizon: low, lower: high, sun, sky_scale: key.2[0], sun_elevation: key.2[1], light_is_sun: key.4[0] };
+                let fog = preset_c(fog);
+                let low = preset_c(raw_low);
+                let high = preset_c(raw_high);
+                let colours = SkyColours { fog, horizon: low, lower: high, sun, sky_scale: key.2[0], sun_elevation: key.2[1], light_is_sun: key.5[0] };
                 aerial(key.0, &colours)
             };
             state.derived = Some((key, a));
