@@ -206,17 +206,21 @@ fn init_pipelines(mut commands: Commands, cache: Res<PipelineCache>) {
     commands.insert_resource(BendShadowsPipelines { layouts, pipelines });
 }
 
+#[allow(clippy::type_complexity)]
 fn extract_bend_shadows(
     mut commands: Commands,
-    graphics: Extract<Option<Res<Graphics>>>,
-    tuning: Extract<Option<Res<BendTuning>>>,
-    sky: Extract<Option<Res<SkyState>>>,
-    streamer: Extract<Option<Res<crate::world::Streamer>>>,
+    world_res: Extract<(
+        Option<Res<Graphics>>,
+        Option<Res<BendTuning>>,
+        Option<Res<SkyState>>,
+        Option<Res<crate::world::Streamer>>,
+    )>,
     suns: Extract<Query<(&DirectionalLight, &GlobalTransform), With<Sun>>>,
     cams: Extract<Query<RenderEntity, With<FlyCam>>>,
     bound: Query<Entity, With<NvfBendShadowsBindings>>,
     fallback: Res<FallbackImage>,
 ) {
+    let (graphics, tuning, sky, streamer) = &*world_res;
     commands.insert_resource(tuning.as_deref().copied().unwrap_or_default());
     let enabled = hook_state() == HookState::Installed && graphics.as_ref().is_some_and(|g| g.screen_space_shadows);
     let outdoors = sky.is_some() && !crate::sky::indoors(streamer.as_deref(), sky.as_deref());
