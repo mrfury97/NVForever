@@ -1419,6 +1419,12 @@ fn store_now(world: &World) {
     }
 }
 
+/// Write every registered setting's current state to `NVForever.ini` when a [`SettingsFile`]
+/// is configured (no-op in headless/unattended runs where `SettingsFile(None)`).
+pub fn save_if_present(world: &World) {
+    store_now(world);
+}
+
 fn write(path: &Path, states: &[(&str, String)]) -> Result<(), String> {
     guard_write(path, None).map_err(|e| e.to_string())?;
     let old = match std::fs::read_to_string(path) {

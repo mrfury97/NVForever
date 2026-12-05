@@ -2394,7 +2394,6 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(physical_ibl::PhysicalIblPlugin)
     .add_plugins(tone_presets::TonePresetsPlugin)
     .add_plugins(pbr_dof::PbrDofPlugin)
-    .add_plugins(shader_overlay::ShaderOverlayPlugin)
     .add_plugins(sun_visibility::SunVisibilityPlugin)
     // The ambient occlusion's shader for the lighting (imported only under its def).
     .add_plugins(ssao_lighting::SsaoLightingPlugin)
@@ -2529,6 +2528,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // nothing allocated or dispatched while off (terrain_shadows.rs).
     .add_plugins(terrain_shadows::TerrainShadowsPlugin)
     .add_plugins(bend_shadows::BendShadowsPlugin)
+    .add_plugins(shader_overlay::ShaderOverlayPlugin)
     .add_systems(Update, (cell_buffer::remember, cell_buffer::tell_game).chain().after(world::stream))
     .add_systems(Update, world::script_markers.before(world::stream))
     // The start's cells read ahead under its picture hold, before `stream` may run.

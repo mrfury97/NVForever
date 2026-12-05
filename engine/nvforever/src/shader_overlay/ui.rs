@@ -608,10 +608,68 @@ impl SliderKey {
             Self::DofPipBoyBlur => cfg.depth_of_field.pipboy_blur = clamped,
             Self::DofPipBoyFocus => cfg.depth_of_field.pipboy_focus = clamped,
             Self::DofDialogueAperture => cfg.depth_of_field.dialogue_aperture = clamped,
-            Self::DofDistantStart => cfg.depth_of_field.distant_blur_start = clamped,
-            Self::DofDistantEnd => cfg.depth_of_field.distant_blur_end = clamped,
+            Self::DofDistantStart => {
+                cfg.depth_of_field.distant_blur_start = clamped;
+                cfg.depth_of_field.distant_blur_end = cfg
+                    .depth_of_field
+                    .distant_blur_end
+                    .max(clamped + 1000.0)
+                    .min(DOF_DISTANT_END_RANGE.1);
+            }
+            Self::DofDistantEnd => {
+                cfg.depth_of_field.distant_blur_end = clamped;
+                if cfg.depth_of_field.distant_blur_start > clamped - 1000.0 {
+                    cfg.depth_of_field.distant_blur_start =
+                        (clamped - 1000.0).max(DOF_DISTANT_START_RANGE.0);
+                }
+            }
             Self::DofDistantStrength => cfg.depth_of_field.distant_blur_strength = clamped,
         }
+    }
+
+    fn step_value(self, cur: f32, dir: i8) -> f32 {
+        match self {
+            Self::DofBokehBlades => {
+                if dir > 0 && cur < 4.5 {
+                    5.0
+                } else if dir < 0 && cur <= 5.5 {
+                    0.0
+                } else {
+                    (cur + dir as f32).clamp(0.0, 9.0)
+                }
+            }
+            _ => {
+                let (_, _, step, _) = self.bounds();
+                cur + (dir as f32) * step
+            }
+        }
+    }
+
+    fn is_visual_preset(self) -> bool {
+        matches!(
+            self,
+            Self::SkySaturation
+                | Self::PresetFogDensity
+                | Self::DesertHazeScale
+                | Self::ShaftsScale
+                | Self::TonemapExposure
+                | Self::TonemapContrast
+                | Self::TonemapHighlights
+                | Self::TonemapTemperature
+                | Self::TonemapTint
+                | Self::TonemapSaturation
+                | Self::Section(_, _)
+                | Self::BloomIntensity
+                | Self::BloomThreshold
+                | Self::BloomHalation
+                | Self::PostSharpening
+                | Self::PostWarmth
+                | Self::PostVignette
+                | Self::PostFilmGrain
+                | Self::AdaptEvBias
+                | Self::AdaptSpeed
+                | Self::Lighting(_, _)
+        )
     }
 
     fn is_dirty(self, cfg: &config::ShaderConfig, snap: &config::ShaderConfig) -> bool {
@@ -902,7 +960,13 @@ pub(super) fn update_overlay_ui(
             TopAction::Save => match config::save_to_disk(&state.config) {
                 Ok(_) => {
                     state.saved_config = state.config.clone();
-                    state.status_line = "Saved ShaderSettings.toml".into();
+                    if state.ini_dirty {
+                        commands.queue(|w: &mut World| nvf_play::settings::save_if_present(w));
+                        state.ini_dirty = false;
+                        state.status_line = "Saved ShaderSettings.toml & NVForever.ini".into();
+                    } else {
+                        state.status_line = "Saved ShaderSettings.toml".into();
+                    }
                     state.open_dropdown = None;
                 }
                 Err(e) => state.status_line = format!("Save failed: {e}"),
@@ -914,6 +978,7 @@ pub(super) fn update_overlay_ui(
                 } else {
                     state.config = cfg.clone();
                     state.saved_config = cfg;
+                    state.synced_initial_preset = false;
                     state.status_line = if found {
                         "Reloaded ShaderSettings.toml".into()
                     } else {
@@ -928,6 +993,8 @@ pub(super) fn update_overlay_ui(
                     match tp.save_preset_file(&preset) {
                         Ok(path) => {
                             state.config.visual_preset.enabled = false;
+                            state.config.tonemapping.enabled = false;
+                            state.ini_dirty = true;
                             state.status_line = format!("Exported {}", path.display());
                         }
                         Err(e) => state.status_line = format!("Export failed: {e}"),
@@ -1027,7 +1094,12 @@ pub(super) fn update_overlay_ui(
             ToggleKey::Gfx(gk) => {
                 if let Some(ref mut g) = game_res.0 {
                     let next = gk.toggle(g);
-                    state.status_line = format!("Toggled {:?} -> {}", gk, if next { "ON" } else { "OFF" });
+                    state.ini_dirty = true;
+                    state.status_line = if matches!(gk, GfxBoolKey::PhysicalPbr | GfxBoolKey::SubsurfaceScattering) {
+                        format!("Toggled {:?} -> {} (click Save & restart to apply)", gk, if next { "ON" } else { "OFF" })
+                    } else {
+                        format!("Toggled {:?} -> {}", gk, if next { "ON" } else { "OFF" })
+                    };
                 }
             }
             ToggleKey::PresetBypass => {
@@ -1048,6 +1120,7 @@ pub(super) fn update_overlay_ui(
             ToggleKey::TonemapEnable => {
                 let next = !state.config.visual_preset.enabled;
                 state.config.visual_preset.enabled = next;
+                state.config.tonemapping.enabled = false;
                 if next {
                     if let Some(ref mut tp) = game_res.2 {
                         tp.set_bypass(false);
@@ -1080,11 +1153,13 @@ pub(super) fn update_overlay_ui(
             ChoiceKey::CloudLevel => {
                 if let Some(ref mut g) = game_res.0 {
                     g.volumetric_clouds_level = cycle_cloud_level(g.volumetric_clouds_level, *dir);
+                    state.ini_dirty = true;
                 }
             }
             ChoiceKey::AoLevel => {
                 if let Some(ref mut g) = game_res.0 {
                     g.ambient_occlusion_level = cycle_ao_level(g.ambient_occlusion_level, *dir);
+                    state.ini_dirty = true;
                 }
             }
             ChoiceKey::TonemapPreset => {
@@ -1101,6 +1176,7 @@ pub(super) fn update_overlay_ui(
                         let picked = tp.selected_preset_ref().clone();
                         state.config.visual_preset = VisualPresetConfig::from_tone_preset(&picked);
                         state.config.tonemapping.enabled = false;
+                        state.ini_dirty = true;
                         state.status_line = format!("Preset: {}", picked.name);
                     }
                 }
@@ -1134,9 +1210,17 @@ pub(super) fn update_overlay_ui(
         if *p != PointerState::Pressed {
             continue;
         }
-        let (_, _, step, _) = key.bounds();
         let cur = key.read(&state.config, game_res.1.as_deref());
-        key.write(&mut state.config, game_res.1.as_deref_mut(), cur + (*dir as f32) * step);
+        let next = key.step_value(cur, *dir);
+        key.write(&mut state.config, game_res.1.as_deref_mut(), next);
+        if *key == SliderKey::AirStrength {
+            state.ini_dirty = true;
+        }
+        if key.is_visual_preset() {
+            if let Some(ref mut tp) = game_res.2 {
+                tp.set_bypass(false);
+            }
+        }
     }
 
     for (p, SliderRevert(key)) in &interactions.7 {
@@ -1156,6 +1240,14 @@ pub(super) fn update_overlay_ui(
             let (lo, hi, _, _) = key.bounds();
             let v = lo + t * (hi - lo);
             key.write(&mut state.config, game_res.1.as_deref_mut(), v);
+            if *key == SliderKey::AirStrength {
+                state.ini_dirty = true;
+            }
+            if key.is_visual_preset() {
+                if let Some(ref mut tp) = game_res.2 {
+                    tp.set_bypass(false);
+                }
+            }
         }
     }
 
@@ -2310,6 +2402,7 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::FogPower),
             slider_row(SliderKey::PresetFogDensity),
             slider_row(SliderKey::DesertHazeScale),
+            RowSpec::Note("Fog density scale thins fade alpha (<1); Preset fog density pulls/pushes fog distance."),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::AerialPerspective)), key: ToggleKey::Gfx(GfxBoolKey::AerialPerspective), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::DesertHaze)), key: ToggleKey::Gfx(GfxBoolKey::DesertHaze), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::HeatHaze)), key: ToggleKey::Gfx(GfxBoolKey::HeatHaze), restart: false },
@@ -2805,6 +2898,21 @@ fn build_content(
                 )
             });
             let tp_name = presets.map_or("Default".into(), |p| p.active_preset().name);
+            let dof_status = if state.config.depth_of_field.enabled {
+                let q = match state.config.depth_of_field.quality {
+                    0 => "Performance",
+                    2 => "Cinematic",
+                    _ => "High",
+                };
+                let focus_desc = if state.config.depth_of_field.manual_focus < 0.05 {
+                    "Auto".to_string()
+                } else {
+                    format!("{:.1} m", state.config.depth_of_field.manual_focus)
+                };
+                format!("ON ({q}, f/{:.1}, {focus_desc})", state.config.depth_of_field.aperture)
+            } else {
+                "OFF".to_string()
+            };
             let cfg_loc = config::config_path()
                 .map_or_else(|| "Unavailable".into(), |p| p.display().to_string());
             for (k, v) in [
@@ -2812,6 +2920,7 @@ fn build_content(
                 ("Physical PBR", pbr.to_string()),
                 ("Subsurface Scattering", sss.to_string()),
                 ("Bend SSS Shader Hook", bend_hook.to_string()),
+                ("Modern PBR DoF", dof_status),
                 ("Active Weather & Time", weather),
                 ("Tonemapping Preset", tp_name),
                 ("Shader Config File", cfg_loc),
@@ -2977,7 +3086,7 @@ mod tests {
             .expect("content host populated after scale change");
         assert!(!ct_children.is_empty());
 
-        // Switching across new Stage 1+2 pages (Tonemapping, TimeOfDay, GlowBloom) populates cleanly.
+        // Switching across new Stage 1+2 pages (Tonemapping, TimeOfDay, GlowBloom, DepthOfField) renders cleanly.
         app.world_mut().insert_resource(TonePresets::default());
         for pid in [PageId::Tonemapping, PageId::TimeOfDay, PageId::GlowBloom, PageId::DepthOfField] {
             app.world_mut().resource_mut::<ShaderOverlayState>().active_page = pid;
@@ -2989,5 +3098,40 @@ mod tests {
                 .expect("content host populated after page switch");
             assert!(!children.is_empty(), "{pid:?} page should render rows");
         }
+    }
+
+    #[test]
+    fn slider_audit_invariants_hold() {
+        let mut cfg = config::ShaderConfig::default();
+        // 1. Bokeh blades steps 0 (Circle) -> 5 -> 6 and back down 5 -> 0 cleanly.
+        let s1 = SliderKey::DofBokehBlades.step_value(0.0, 1);
+        assert_eq!(s1, 5.0);
+        SliderKey::DofBokehBlades.write(&mut cfg, None, s1);
+        assert_eq!(cfg.depth_of_field.bokeh_blades, 5);
+        let s2 = SliderKey::DofBokehBlades.step_value(5.0, 1);
+        SliderKey::DofBokehBlades.write(&mut cfg, None, s2);
+        assert_eq!(cfg.depth_of_field.bokeh_blades, 6);
+        let back = SliderKey::DofBokehBlades.step_value(5.0, -1);
+        SliderKey::DofBokehBlades.write(&mut cfg, None, back);
+        assert_eq!(cfg.depth_of_field.bokeh_blades, 0);
+
+        // 2. Distant blur start/end preserve the >= 1000 unit separation in both directions.
+        SliderKey::DofDistantStart.write(&mut cfg, None, 75_000.0);
+        assert!(cfg.depth_of_field.distant_blur_end >= 76_000.0);
+        SliderKey::DofDistantEnd.write(&mut cfg, None, 12_000.0);
+        assert!(cfg.depth_of_field.distant_blur_start <= 11_000.0);
+
+        // 3. Visual preset slider classification covers all preset sliders and excludes independent ones.
+        assert!(SliderKey::TonemapExposure.is_visual_preset());
+        assert!(SliderKey::BloomIntensity.is_visual_preset());
+        assert!(SliderKey::PostVignette.is_visual_preset());
+        assert!(SliderKey::AdaptEvBias.is_visual_preset());
+        assert!(SliderKey::Lighting(LightingPeriod::Day, LightingField::Sun).is_visual_preset());
+        assert!(SliderKey::SkySaturation.is_visual_preset());
+        assert!(!SliderKey::SkyBrightness.is_visual_preset());
+        assert!(!SliderKey::FogDensity.is_visual_preset());
+        assert!(!SliderKey::BendSamples.is_visual_preset());
+        assert!(!SliderKey::AirStrength.is_visual_preset());
+        assert!(!SliderKey::DofAperture.is_visual_preset());
     }
 }

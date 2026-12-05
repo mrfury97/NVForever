@@ -18,7 +18,7 @@ use crate::tone_presets::{TonePreset, TonePresets};
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use config::ShaderConfig;
+use config::{ShaderConfig, VisualPresetConfig};
 use nvf_play::bindings::{KeyboardCapture, OverlayCapture};
 use nvf_play::console::Console;
 use nvf_play::main_menu::MainMenu;
@@ -175,6 +175,8 @@ pub struct ShaderOverlayState {
     pub saved_config: ShaderConfig,
     pub session_snapshot: ShaderConfig,
     pub snapshot_taken: bool,
+    pub ini_dirty: bool,
+    pub synced_initial_preset: bool,
     pub status_line: String,
     pub fps: f32,
     pub frame_ms: f32,
@@ -202,6 +204,8 @@ impl Default for ShaderOverlayState {
             saved_config: ShaderConfig::default(),
             session_snapshot: ShaderConfig::default(),
             snapshot_taken: false,
+            ini_dirty: false,
+            synced_initial_preset: false,
             status_line: "Ready - O toggle | Esc close | ShaderSettings.toml".into(),
             fps: 0.0,
             frame_ms: 0.0,
@@ -220,7 +224,7 @@ impl Default for ShaderOverlayState {
 
 impl ShaderOverlayState {
     pub fn dirty(&self) -> bool {
-        self.config != self.saved_config
+        self.config != self.saved_config || self.ini_dirty
     }
 
     pub fn active_skin(&self) -> &'static skin::SkinDef {
@@ -244,7 +248,7 @@ impl ShaderOverlayState {
             PageId::Shadows => self.config.bend_sss != self.saved_config.bend_sss,
             PageId::TimeOfDay => vp.lighting != svp.lighting,
             PageId::VolumetricLight => (vp.shafts_strength - svp.shafts_strength).abs() > 1e-4,
-            PageId::Tonemapping => vp != svp,
+            PageId::Tonemapping => vp.is_tonemapping_dirty(svp),
             PageId::GlowBloom => vp.is_stage2_post_dirty(svp),
             PageId::DepthOfField => self.config.depth_of_field != self.saved_config.depth_of_field,
             _ => false,
@@ -314,6 +318,9 @@ impl ShaderOverlayState {
             }
             PageId::VolumetricLight => {
                 if let Some(air) = air_strength {
+                    if *air != AirStrengthSetting::default() {
+                        self.ini_dirty = true;
+                    }
                     *air = AirStrengthSetting::default();
                 }
                 self.config.visual_preset.shafts_strength = def.visual_preset.shafts_strength;
@@ -333,6 +340,9 @@ impl ShaderOverlayState {
         self.config.visual_preset = def.visual_preset;
         self.config.depth_of_field = def.depth_of_field;
         if let Some(air) = air_strength {
+            if *air != AirStrengthSetting::default() {
+                self.ini_dirty = true;
+            }
             *air = AirStrengthSetting::default();
         }
         self.status_line = "Reset all shader overlay values to defaults".into();
@@ -346,9 +356,12 @@ impl Plugin for ShaderOverlayPlugin {
         let (mut cfg, found_file, load_err) = config::load_from_disk();
         // If no ShaderSettings.toml exists yet, preserve any NVF_PLAY_DEBUG_BEND_* env overrides.
         if !found_file {
-            if let Some(bend) = app.world().get_resource::<BendTuning>().copied() {
-                cfg.bend_sss = bend.into();
-            }
+            let bend = app
+                .world()
+                .get_resource::<BendTuning>()
+                .copied()
+                .unwrap_or_else(BendTuning::from_env);
+            cfg.bend_sss = bend.into();
         }
         if let Ok(skin_env) = std::env::var("NVF_SHADER_OVERLAY_SKIN") {
             let trimmed = skin_env.trim();
@@ -533,13 +546,26 @@ fn update_fps_stats(time: Res<Time<Real>>, mut state: ResMut<ShaderOverlayState>
 }
 
 fn sync_live_tuning(
-    state: Res<ShaderOverlayState>,
+    mut state: ResMut<ShaderOverlayState>,
     mut bend: ResMut<BendTuning>,
     mut fog: ResMut<FogTuning>,
     mut sky: ResMut<SkyTuning>,
     mut dof: ResMut<PbrDofTuning>,
     mut presets: Option<ResMut<TonePresets>>,
 ) {
+    if !state.synced_initial_preset {
+        if let Some(ref tp) = presets {
+            state.synced_initial_preset = true;
+            if !state.config.visual_preset.enabled
+                && state.config.visual_preset == VisualPresetConfig::default()
+            {
+                let base = VisualPresetConfig::from_tone_preset(tp.selected_preset_ref());
+                state.config.visual_preset = base.clone();
+                state.saved_config.visual_preset = base.clone();
+                state.session_snapshot.visual_preset = base;
+            }
+        }
+    }
     bend.set_if_neq(state.config.bend_sss.into());
     fog.set_if_neq(state.config.fog.into());
     sky.set_if_neq(state.config.sky.into());

@@ -445,6 +445,20 @@ impl VisualPresetConfig {
         self.shafts_strength = sanitize_f32(self.shafts_strength, d.shafts_strength, SHAFTS_SCALE_RANGE);
     }
 
+    pub fn is_tonemapping_dirty(&self, other: &Self) -> bool {
+        self.enabled != other.enabled
+            || self.curve != other.curve
+            || (self.exposure - other.exposure).abs() > 1e-4
+            || (self.contrast - other.contrast).abs() > 1e-4
+            || (self.highlights - other.highlights).abs() > 1e-4
+            || (self.temperature - other.temperature).abs() > 1e-4
+            || (self.tint - other.tint).abs() > 1e-4
+            || (self.post_saturation - other.post_saturation).abs() > 1e-4
+            || self.shadows != other.shadows
+            || self.midtones != other.midtones
+            || self.highlights_section != other.highlights_section
+    }
+
     pub fn is_stage2_post_dirty(&self, other: &Self) -> bool {
         (self.bloom_intensity - other.bloom_intensity).abs() > 1e-4
             || (self.bloom_threshold - other.bloom_threshold).abs() > 1e-4
@@ -703,7 +717,8 @@ impl ShaderConfig {
     pub fn from_toml(text: &str) -> Result<Self, String> {
         let mut cfg: Self = toml::from_str(text).map_err(|e| e.message().to_string())?;
         // Migrate legacy [tonemapping] overrides from pre-stage2 ShaderSettings.toml files
-        // when [visual_preset] was not explicitly enabled yet.
+        // when [visual_preset] was not explicitly enabled yet, then clear the legacy block
+        // so disabling `visual_preset.enabled` and saving later stays disabled on reload.
         if !cfg.visual_preset.enabled && cfg.tonemapping.enabled && cfg.visual_preset == VisualPresetConfig::default() {
             cfg.visual_preset.enabled = true;
             cfg.visual_preset.exposure = cfg.tonemapping.exposure;
@@ -713,6 +728,7 @@ impl ShaderConfig {
             cfg.visual_preset.shadows.gamma = cfg.tonemapping.gamma;
             cfg.visual_preset.midtones.gamma = cfg.tonemapping.gamma;
             cfg.visual_preset.highlights_section.gamma = cfg.tonemapping.gamma;
+            cfg.tonemapping = TonemappingConfig::default();
         }
         cfg.clamp_all();
         Ok(cfg)
@@ -955,8 +971,10 @@ mod tests {
         assert_eq!(reparsed.style.skin, "Pip-Boy");
         assert!((reparsed.style.text_scale - 1.1).abs() < 1e-3);
         assert!((reparsed.style.sidebar_width - 280.0).abs() < 1e-2);
-        assert!((reparsed.tonemapping.exposure - cfg.tonemapping.exposure).abs() < 1e-4);
-        assert!(reparsed.tonemapping.enabled);
+        // Legacy enabled [tonemapping] migrates into [visual_preset] and clears the legacy flag.
+        assert!((reparsed.visual_preset.exposure - cfg.tonemapping.exposure).abs() < 1e-4);
+        assert!(reparsed.visual_preset.enabled);
+        assert!(!reparsed.tonemapping.enabled);
         assert_eq!(reparsed.bend_sss.sample_multiplier, 2);
         assert!(reparsed.bend_sss.debug_view);
         assert!((reparsed.fog.density_scale - 0.85).abs() < 1e-4);
@@ -1045,12 +1063,28 @@ highlights = 0.25
 saturation = 1.2
 gamma = 0.92
 ";
-        let migrated = ShaderConfig::from_toml(legacy).expect("legacy toml");
+        let mut migrated = ShaderConfig::from_toml(legacy).expect("legacy toml");
         assert!(migrated.visual_preset.enabled);
+        assert!(!migrated.tonemapping.enabled);
         assert!((migrated.visual_preset.exposure - 0.6).abs() < 1e-4);
         assert!((migrated.visual_preset.contrast - 1.1).abs() < 1e-4);
         assert!((migrated.visual_preset.highlights - 0.25).abs() < 1e-4);
         assert!((migrated.visual_preset.post_saturation - 1.2).abs() < 1e-4);
         assert!((migrated.visual_preset.midtones.gamma - 0.92).abs() < 1e-4);
+
+        // Disabling visual_preset and round-tripping must NOT re-trigger legacy migration.
+        migrated.visual_preset.enabled = false;
+        let disabled_roundtrip = ShaderConfig::from_toml(&migrated.to_toml()).expect("disabled roundtrip");
+        assert!(!disabled_roundtrip.visual_preset.enabled);
+
+        // Tonemapping dirty check ignores Stage 2 TimeOfDay/GlowBloom/Atmosphere fields.
+        let base_vp = VisualPresetConfig::default();
+        let mut tod_only = base_vp.clone();
+        tod_only.lighting.day.sun = 1.5;
+        tod_only.bloom_intensity = 1.6;
+        tod_only.fog_density = 1.4;
+        assert!(!tod_only.is_tonemapping_dirty(&base_vp));
+        tod_only.exposure = 0.2;
+        assert!(tod_only.is_tonemapping_dirty(&base_vp));
     }
 }
