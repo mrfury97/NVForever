@@ -462,14 +462,15 @@ fn push_rgba16f(out: &mut Vec<u8>, c: Vec3) {
 }
 
 fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Image {
-    let mut img = Image::new(
+    debug_assert_eq!(data.len(), cubemap_total_bytes(size, mips));
+    let mut img = Image::new_uninit(
         Extent3d { width: size, height: size, depth_or_array_layers: 6 },
         TextureDimension::D2,
-        data,
         TextureFormat::Rgba16Float,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     img.texture_descriptor.mip_level_count = mips;
+    img.data = Some(data);
     img.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
     img.texture_descriptor.label = Some(label);
     img.data_order = TextureDataOrder::LayerMajor;

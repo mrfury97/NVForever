@@ -2,9 +2,9 @@
 //! (`MenuSkin.cpp`, `MenuWidgets.cpp`, `ImGuiManager.cpp`, `ImGuiSidebarAndTools.inl`).
 
 use super::config::{
-    self, BEND_BILINEAR_RANGE, BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE, BEND_THICKNESS_RANGE,
-    FOG_DENSITY_RANGE, FOG_POWER_RANGE, GAMMA_RANGE, SATURATION_RANGE, SIDEBAR_WIDTH_RANGE,
-    SKY_BRIGHTNESS_RANGE, TEXT_SCALE_RANGE,
+    self, LightingSlotConfig, SectionGradeConfig, VisualPresetConfig, BEND_BILINEAR_RANGE,
+    BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE, BEND_THICKNESS_RANGE, FOG_DENSITY_RANGE,
+    FOG_POWER_RANGE, SIDEBAR_WIDTH_RANGE, SKY_BRIGHTNESS_RANGE, TEXT_SCALE_RANGE,
 };
 use super::skin::{Palette, BUILT_IN_SKINS};
 use super::{
@@ -12,10 +12,19 @@ use super::{
 };
 use crate::bend_shadows::{hook_state, HookState};
 use crate::graphics::Graphics;
+use crate::lights::linear_tonemap_active;
 use crate::medium_air_demand::{AirStrengthSetting, STRENGTH_MOST};
 use crate::sky::SkyState;
 use crate::ssao::AoLevel;
-use crate::tone_presets::{TonePresets, CONTRAST_RANGE, EXPOSURE_RANGE, HIGHLIGHTS_RANGE};
+use crate::tone_presets::{
+    PresetCurve, TonePresets, ADAPT_EV_BIAS_RANGE, ADAPT_SPEED_RANGE, AO_SCALE_RANGE,
+    BLOOM_HALATION_RANGE, BLOOM_INTENSITY_RANGE, BLOOM_THRESHOLD_RANGE, CONTRAST_RANGE,
+    EXPOSURE_RANGE, FILM_GRAIN_RANGE, FOG_DENSITY_RANGE as PRESET_FOG_DENSITY_RANGE,
+    HAZE_SCALE_RANGE, HIGHLIGHTS_RANGE, LIGHTING_SCALE_RANGE, POST_SATURATION_RANGE,
+    SECTION_GAIN_RANGE, SECTION_GAMMA_RANGE, SECTION_LIFT_RANGE, SECTION_SATURATION_RANGE,
+    SHAFTS_SCALE_RANGE, SHARPENING_RANGE, SKY_SATURATION_RANGE, TEMPERATURE_RANGE, TINT_RANGE,
+    VIGNETTE_RANGE, WARMTH_RANGE,
+};
 use crate::volumetric_clouds::CloudLevel;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
@@ -86,6 +95,7 @@ pub(super) enum OverlayScroll {
 pub(super) enum TopAction {
     Save,
     Reload,
+    ExportPreset,
     ResetPage,
     ResetAll,
     Close,
@@ -121,6 +131,7 @@ pub(super) struct PageSelect(PageId);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ToggleKey {
     Gfx(GfxBoolKey),
+    PresetBypass,
     TonemapEnable,
     BendDebug,
 }
@@ -133,6 +144,7 @@ pub(super) enum ChoiceKey {
     CloudLevel,
     AoLevel,
     TonemapPreset,
+    TonemapCurve,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -142,62 +154,197 @@ pub(super) struct ChoiceStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SectionSlot {
+    Shadows,
+    Midtones,
+    Highlights,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SectionField {
+    Saturation,
+    Gamma,
+    Gain,
+    Lift,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LightingPeriod {
+    Day,
+    Sunset,
+    Night,
+    Interior,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LightingField {
+    Sun,
+    Sky,
+    Ambient,
+    Ao,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliderKey {
     SkyBrightness,
+    SkySaturation,
     FogDensity,
     FogPower,
+    PresetFogDensity,
+    DesertHazeScale,
     BendSamples,
     BendThickness,
     BendBilinear,
     BendContrast,
     AirStrength,
+    ShaftsScale,
     TonemapExposure,
     TonemapContrast,
     TonemapHighlights,
+    TonemapTemperature,
+    TonemapTint,
     TonemapSaturation,
-    TonemapGamma,
+    Section(SectionSlot, SectionField),
+    BloomIntensity,
+    BloomThreshold,
+    BloomHalation,
+    PostSharpening,
+    PostWarmth,
+    PostVignette,
+    PostFilmGrain,
+    AdaptEvBias,
+    AdaptSpeed,
+    Lighting(LightingPeriod, LightingField),
+}
+
+fn section_ref(cfg: &VisualPresetConfig, slot: SectionSlot) -> &SectionGradeConfig {
+    match slot {
+        SectionSlot::Shadows => &cfg.shadows,
+        SectionSlot::Midtones => &cfg.midtones,
+        SectionSlot::Highlights => &cfg.highlights_section,
+    }
+}
+
+fn section_mut(cfg: &mut VisualPresetConfig, slot: SectionSlot) -> &mut SectionGradeConfig {
+    match slot {
+        SectionSlot::Shadows => &mut cfg.shadows,
+        SectionSlot::Midtones => &mut cfg.midtones,
+        SectionSlot::Highlights => &mut cfg.highlights_section,
+    }
+}
+
+fn lighting_slot_ref(cfg: &VisualPresetConfig, period: LightingPeriod) -> &LightingSlotConfig {
+    match period {
+        LightingPeriod::Day => &cfg.lighting.day,
+        LightingPeriod::Sunset => &cfg.lighting.sunset,
+        LightingPeriod::Night => &cfg.lighting.night,
+        LightingPeriod::Interior => &cfg.lighting.interior,
+    }
+}
+
+fn lighting_slot_mut(cfg: &mut VisualPresetConfig, period: LightingPeriod) -> &mut LightingSlotConfig {
+    match period {
+        LightingPeriod::Day => &mut cfg.lighting.day,
+        LightingPeriod::Sunset => &mut cfg.lighting.sunset,
+        LightingPeriod::Night => &mut cfg.lighting.night,
+        LightingPeriod::Interior => &mut cfg.lighting.interior,
+    }
 }
 
 impl SliderKey {
     fn bounds(self) -> (f32, f32, f32, bool) {
         match self {
             Self::SkyBrightness => (SKY_BRIGHTNESS_RANGE.0, SKY_BRIGHTNESS_RANGE.1, 0.05, false),
+            Self::SkySaturation => (SKY_SATURATION_RANGE.0, SKY_SATURATION_RANGE.1, 0.05, false),
             Self::FogDensity => (FOG_DENSITY_RANGE.0, FOG_DENSITY_RANGE.1, 0.05, false),
             Self::FogPower => (FOG_POWER_RANGE.0, FOG_POWER_RANGE.1, 0.05, false),
+            Self::PresetFogDensity => (PRESET_FOG_DENSITY_RANGE.0, PRESET_FOG_DENSITY_RANGE.1, 0.05, false),
+            Self::DesertHazeScale => (HAZE_SCALE_RANGE.0, HAZE_SCALE_RANGE.1, 0.05, false),
             Self::BendSamples => (BEND_SAMPLES_RANGE.0 as f32, BEND_SAMPLES_RANGE.1 as f32, 1.0, true),
             Self::BendThickness => (BEND_THICKNESS_RANGE.0, BEND_THICKNESS_RANGE.1, 0.002, false),
             Self::BendBilinear => (BEND_BILINEAR_RANGE.0, BEND_BILINEAR_RANGE.1, 0.02, false),
             Self::BendContrast => (BEND_CONTRAST_RANGE.0, BEND_CONTRAST_RANGE.1, 0.05, false),
             Self::AirStrength => (0.0, STRENGTH_MOST, 0.05, false),
+            Self::ShaftsScale => (SHAFTS_SCALE_RANGE.0, SHAFTS_SCALE_RANGE.1, 0.05, false),
             Self::TonemapExposure => (EXPOSURE_RANGE.0, EXPOSURE_RANGE.1, 0.05, false),
             Self::TonemapContrast => (CONTRAST_RANGE.0, CONTRAST_RANGE.1, 0.05, false),
             Self::TonemapHighlights => (HIGHLIGHTS_RANGE.0, HIGHLIGHTS_RANGE.1, 0.05, false),
-            Self::TonemapSaturation => (SATURATION_RANGE.0, SATURATION_RANGE.1, 0.05, false),
-            Self::TonemapGamma => (GAMMA_RANGE.0, GAMMA_RANGE.1, 0.02, false),
+            Self::TonemapTemperature => (TEMPERATURE_RANGE.0, TEMPERATURE_RANGE.1, 0.01, false),
+            Self::TonemapTint => (TINT_RANGE.0, TINT_RANGE.1, 0.01, false),
+            Self::TonemapSaturation => (POST_SATURATION_RANGE.0, POST_SATURATION_RANGE.1, 0.05, false),
+            Self::Section(_, SectionField::Saturation) => (SECTION_SATURATION_RANGE.0, SECTION_SATURATION_RANGE.1, 0.05, false),
+            Self::Section(_, SectionField::Gamma) => (SECTION_GAMMA_RANGE.0, SECTION_GAMMA_RANGE.1, 0.02, false),
+            Self::Section(_, SectionField::Gain) => (SECTION_GAIN_RANGE.0, SECTION_GAIN_RANGE.1, 0.05, false),
+            Self::Section(_, SectionField::Lift) => (SECTION_LIFT_RANGE.0, SECTION_LIFT_RANGE.1, 0.005, false),
+            Self::BloomIntensity => (BLOOM_INTENSITY_RANGE.0, BLOOM_INTENSITY_RANGE.1, 0.05, false),
+            Self::BloomThreshold => (BLOOM_THRESHOLD_RANGE.0, BLOOM_THRESHOLD_RANGE.1, 0.05, false),
+            Self::BloomHalation => (BLOOM_HALATION_RANGE.0, BLOOM_HALATION_RANGE.1, 0.02, false),
+            Self::PostSharpening => (SHARPENING_RANGE.0, SHARPENING_RANGE.1, 0.05, false),
+            Self::PostWarmth => (WARMTH_RANGE.0, WARMTH_RANGE.1, 0.05, false),
+            Self::PostVignette => (VIGNETTE_RANGE.0, VIGNETTE_RANGE.1, 0.02, false),
+            Self::PostFilmGrain => (FILM_GRAIN_RANGE.0, FILM_GRAIN_RANGE.1, 0.02, false),
+            Self::AdaptEvBias => (ADAPT_EV_BIAS_RANGE.0, ADAPT_EV_BIAS_RANGE.1, 0.05, false),
+            Self::AdaptSpeed => (ADAPT_SPEED_RANGE.0, ADAPT_SPEED_RANGE.1, 0.05, false),
+            Self::Lighting(_, LightingField::Ao) => (AO_SCALE_RANGE.0, AO_SCALE_RANGE.1, 0.05, false),
+            Self::Lighting(_, _) => (LIGHTING_SCALE_RANGE.0, LIGHTING_SCALE_RANGE.1, 0.05, false),
         }
     }
 
     fn read(self, cfg: &config::ShaderConfig, air: Option<&AirStrengthSetting>) -> f32 {
+        let vp = &cfg.visual_preset;
         match self {
             Self::SkyBrightness => cfg.sky.brightness,
+            Self::SkySaturation => vp.sky_saturation,
             Self::FogDensity => cfg.fog.density_scale,
             Self::FogPower => cfg.fog.power_scale,
+            Self::PresetFogDensity => vp.fog_density,
+            Self::DesertHazeScale => vp.haze_density,
             Self::BendSamples => cfg.bend_sss.sample_multiplier as f32,
             Self::BendThickness => cfg.bend_sss.surface_thickness,
             Self::BendBilinear => cfg.bend_sss.bilinear_threshold,
             Self::BendContrast => cfg.bend_sss.shadow_contrast,
             Self::AirStrength => air.map_or(1.0, |a| a.0),
-            Self::TonemapExposure => cfg.tonemapping.exposure,
-            Self::TonemapContrast => cfg.tonemapping.contrast,
-            Self::TonemapHighlights => cfg.tonemapping.highlights,
-            Self::TonemapSaturation => cfg.tonemapping.saturation,
-            Self::TonemapGamma => cfg.tonemapping.gamma,
+            Self::ShaftsScale => vp.shafts_strength,
+            Self::TonemapExposure => vp.exposure,
+            Self::TonemapContrast => vp.contrast,
+            Self::TonemapHighlights => vp.highlights,
+            Self::TonemapTemperature => vp.temperature,
+            Self::TonemapTint => vp.tint,
+            Self::TonemapSaturation => vp.post_saturation,
+            Self::Section(slot, field) => {
+                let s = section_ref(vp, slot);
+                match field {
+                    SectionField::Saturation => s.saturation,
+                    SectionField::Gamma => s.gamma,
+                    SectionField::Gain => s.gain,
+                    SectionField::Lift => s.lift,
+                }
+            }
+            Self::BloomIntensity => vp.bloom_intensity,
+            Self::BloomThreshold => vp.bloom_threshold,
+            Self::BloomHalation => vp.bloom_halation,
+            Self::PostSharpening => vp.sharpening,
+            Self::PostWarmth => vp.warmth,
+            Self::PostVignette => vp.vignette,
+            Self::PostFilmGrain => vp.film_grain,
+            Self::AdaptEvBias => vp.adapt_ev_bias,
+            Self::AdaptSpeed => vp.adapt_speed,
+            Self::Lighting(period, field) => {
+                let l = lighting_slot_ref(vp, period);
+                match field {
+                    LightingField::Sun => l.sun,
+                    LightingField::Sky => l.sky,
+                    LightingField::Ambient => l.ambient,
+                    LightingField::Ao => l.ao,
+                }
+            }
         }
     }
 
     fn write(self, cfg: &mut config::ShaderConfig, air: Option<&mut AirStrengthSetting>, val: f32) {
         let (lo, hi, _, int_only) = self.bounds();
         let clamped = if int_only { val.round().clamp(lo, hi) } else { val.clamp(lo, hi) };
+        let vp = &mut cfg.visual_preset;
         match self {
             Self::SkyBrightness => cfg.sky.brightness = clamped,
             Self::FogDensity => cfg.fog.density_scale = clamped,
@@ -211,71 +358,132 @@ impl SliderKey {
                     a.0 = clamped;
                 }
             }
+            Self::SkySaturation => {
+                vp.enabled = true;
+                vp.sky_saturation = clamped;
+            }
+            Self::PresetFogDensity => {
+                vp.enabled = true;
+                vp.fog_density = clamped;
+            }
+            Self::DesertHazeScale => {
+                vp.enabled = true;
+                vp.haze_density = clamped;
+            }
+            Self::ShaftsScale => {
+                vp.enabled = true;
+                vp.shafts_strength = clamped;
+            }
             Self::TonemapExposure => {
-                cfg.tonemapping.enabled = true;
-                cfg.tonemapping.exposure = clamped;
+                vp.enabled = true;
+                vp.exposure = clamped;
             }
             Self::TonemapContrast => {
-                cfg.tonemapping.enabled = true;
-                cfg.tonemapping.contrast = clamped;
+                vp.enabled = true;
+                vp.contrast = clamped;
             }
             Self::TonemapHighlights => {
-                cfg.tonemapping.enabled = true;
-                cfg.tonemapping.highlights = clamped;
+                vp.enabled = true;
+                vp.highlights = clamped;
+            }
+            Self::TonemapTemperature => {
+                vp.enabled = true;
+                vp.temperature = clamped;
+            }
+            Self::TonemapTint => {
+                vp.enabled = true;
+                vp.tint = clamped;
             }
             Self::TonemapSaturation => {
-                cfg.tonemapping.enabled = true;
-                cfg.tonemapping.saturation = clamped;
+                vp.enabled = true;
+                vp.post_saturation = clamped;
             }
-            Self::TonemapGamma => {
-                cfg.tonemapping.enabled = true;
-                cfg.tonemapping.gamma = clamped;
+            Self::Section(slot, field) => {
+                vp.enabled = true;
+                let s = section_mut(vp, slot);
+                match field {
+                    SectionField::Saturation => s.saturation = clamped,
+                    SectionField::Gamma => s.gamma = clamped,
+                    SectionField::Gain => s.gain = clamped,
+                    SectionField::Lift => s.lift = clamped,
+                }
+            }
+            Self::BloomIntensity => {
+                vp.enabled = true;
+                vp.bloom_intensity = clamped;
+            }
+            Self::BloomThreshold => {
+                vp.enabled = true;
+                vp.bloom_threshold = clamped;
+            }
+            Self::BloomHalation => {
+                vp.enabled = true;
+                vp.bloom_halation = clamped;
+            }
+            Self::PostSharpening => {
+                vp.enabled = true;
+                vp.sharpening = clamped;
+            }
+            Self::PostWarmth => {
+                vp.enabled = true;
+                vp.warmth = clamped;
+            }
+            Self::PostVignette => {
+                vp.enabled = true;
+                vp.vignette = clamped;
+            }
+            Self::PostFilmGrain => {
+                vp.enabled = true;
+                vp.film_grain = clamped;
+            }
+            Self::AdaptEvBias => {
+                vp.enabled = true;
+                vp.adapt_ev_bias = clamped;
+            }
+            Self::AdaptSpeed => {
+                vp.enabled = true;
+                vp.adapt_speed = clamped;
+            }
+            Self::Lighting(period, field) => {
+                vp.enabled = true;
+                let l = lighting_slot_mut(vp, period);
+                match field {
+                    LightingField::Sun => l.sun = clamped,
+                    LightingField::Sky => l.sky = clamped,
+                    LightingField::Ambient => l.ambient = clamped,
+                    LightingField::Ao => l.ao = clamped,
+                }
             }
         }
     }
 
     fn is_dirty(self, cfg: &config::ShaderConfig, snap: &config::ShaderConfig) -> bool {
-        match self {
-            Self::SkyBrightness => (cfg.sky.brightness - snap.sky.brightness).abs() > 1e-4,
-            Self::FogDensity => (cfg.fog.density_scale - snap.fog.density_scale).abs() > 1e-4,
-            Self::FogPower => (cfg.fog.power_scale - snap.fog.power_scale).abs() > 1e-4,
-            Self::BendSamples => cfg.bend_sss.sample_multiplier != snap.bend_sss.sample_multiplier,
-            Self::BendThickness => (cfg.bend_sss.surface_thickness - snap.bend_sss.surface_thickness).abs() > 1e-4,
-            Self::BendBilinear => (cfg.bend_sss.bilinear_threshold - snap.bend_sss.bilinear_threshold).abs() > 1e-4,
-            Self::BendContrast => (cfg.bend_sss.shadow_contrast - snap.bend_sss.shadow_contrast).abs() > 1e-4,
-            Self::AirStrength => false,
-            Self::TonemapExposure => (cfg.tonemapping.exposure - snap.tonemapping.exposure).abs() > 1e-4,
-            Self::TonemapContrast => (cfg.tonemapping.contrast - snap.tonemapping.contrast).abs() > 1e-4,
-            Self::TonemapHighlights => (cfg.tonemapping.highlights - snap.tonemapping.highlights).abs() > 1e-4,
-            Self::TonemapSaturation => (cfg.tonemapping.saturation - snap.tonemapping.saturation).abs() > 1e-4,
-            Self::TonemapGamma => (cfg.tonemapping.gamma - snap.tonemapping.gamma).abs() > 1e-4,
+        if matches!(self, Self::AirStrength) {
+            return false;
         }
+        (self.read(cfg, None) - self.read(snap, None)).abs() > 1e-4
     }
 
     fn revert_from(self, cfg: &mut config::ShaderConfig, snap: &config::ShaderConfig) {
-        match self {
-            Self::SkyBrightness => cfg.sky.brightness = snap.sky.brightness,
-            Self::FogDensity => cfg.fog.density_scale = snap.fog.density_scale,
-            Self::FogPower => cfg.fog.power_scale = snap.fog.power_scale,
-            Self::BendSamples => cfg.bend_sss.sample_multiplier = snap.bend_sss.sample_multiplier,
-            Self::BendThickness => cfg.bend_sss.surface_thickness = snap.bend_sss.surface_thickness,
-            Self::BendBilinear => cfg.bend_sss.bilinear_threshold = snap.bend_sss.bilinear_threshold,
-            Self::BendContrast => cfg.bend_sss.shadow_contrast = snap.bend_sss.shadow_contrast,
-            Self::AirStrength => {}
-            Self::TonemapExposure => cfg.tonemapping.exposure = snap.tonemapping.exposure,
-            Self::TonemapContrast => cfg.tonemapping.contrast = snap.tonemapping.contrast,
-            Self::TonemapHighlights => cfg.tonemapping.highlights = snap.tonemapping.highlights,
-            Self::TonemapSaturation => cfg.tonemapping.saturation = snap.tonemapping.saturation,
-            Self::TonemapGamma => cfg.tonemapping.gamma = snap.tonemapping.gamma,
+        if matches!(self, Self::AirStrength) {
+            return;
         }
+        let prev = self.read(snap, None);
+        let was_enabled = cfg.visual_preset.enabled;
+        self.write(cfg, None, prev);
+        cfg.visual_preset.enabled = was_enabled;
     }
 
     fn format(self, v: f32) -> String {
         match self {
             Self::BendSamples => format!("{:.0}x", v.round()),
-            Self::BendThickness => format!("{v:.3}"),
+            Self::BendThickness
+            | Self::TonemapTemperature
+            | Self::TonemapTint
+            | Self::Section(_, SectionField::Lift) => format!("{v:+.3}"),
             Self::AirStrength => format!("{:.0}%", v * 100.0),
-            Self::TonemapExposure => format!("{v:+.2} EV"),
+            Self::TonemapExposure | Self::AdaptEvBias => format!("{v:+.2} EV"),
+            Self::BloomThreshold | Self::PostWarmth => format!("{v:+.2}"),
             _ => format!("{v:.2}"),
         }
     }
@@ -301,7 +509,7 @@ pub(super) struct UiStructure {
     last_skin: String,
     last_scale: f32,
     last_dropdown: Option<MenuDrop>,
-    last_dirty_mask: u8,
+    last_dirty_mask: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -544,6 +752,21 @@ pub(super) fn update_overlay_ui(
                 }
                 state.open_dropdown = None;
             }
+            TopAction::ExportPreset => {
+                if let Some(ref mut tp) = game_res.2 {
+                    let preset = state.config.visual_preset.to_tone_preset();
+                    match tp.save_preset_file(&preset) {
+                        Ok(path) => {
+                            state.config.visual_preset.enabled = false;
+                            state.status_line = format!("Exported {}", path.display());
+                        }
+                        Err(e) => state.status_line = format!("Export failed: {e}"),
+                    }
+                } else {
+                    state.status_line = "Export unavailable in headless test".into();
+                }
+                state.open_dropdown = None;
+            }
             TopAction::ResetPage => {
                 state.reset_page(game_res.1.as_deref_mut());
                 state.open_dropdown = None;
@@ -637,8 +860,29 @@ pub(super) fn update_overlay_ui(
                     state.status_line = format!("Toggled {:?} -> {}", gk, if next { "ON" } else { "OFF" });
                 }
             }
+            ToggleKey::PresetBypass => {
+                if let Some(ref mut tp) = game_res.2 {
+                    if tp.can_toggle_bypass() {
+                        let next = !tp.is_bypassed();
+                        tp.set_bypass(next);
+                        state.status_line = if next {
+                            "A/B bypass: showing Default".into()
+                        } else {
+                            "A/B bypass: restored preset".into()
+                        };
+                    } else {
+                        state.status_line = "Nothing to bypass (Default is active)".into();
+                    }
+                }
+            }
             ToggleKey::TonemapEnable => {
-                state.config.tonemapping.enabled = !state.config.tonemapping.enabled;
+                let next = !state.config.visual_preset.enabled;
+                state.config.visual_preset.enabled = next;
+                if next {
+                    if let Some(ref mut tp) = game_res.2 {
+                        tp.set_bypass(false);
+                    }
+                }
             }
             ToggleKey::BendDebug => {
                 state.config.bend_sss.debug_view = !state.config.bend_sss.debug_view;
@@ -666,13 +910,28 @@ pub(super) fn update_overlay_ui(
                 if let Some(ref mut tp) = game_res.2 {
                     let names = tp.names();
                     if !names.is_empty() {
-                        let cur = names.iter().position(|n| n.eq_ignore_ascii_case(&tp.active)).unwrap_or(0);
+                        let cur = names
+                            .iter()
+                            .position(|n| n.eq_ignore_ascii_case(&tp.selected_preset_ref().name))
+                            .unwrap_or(0);
                         let next = (cur as isize + (*dir as isize)).rem_euclid(names.len() as isize) as usize;
-                        tp.active = names[next].clone();
+                        let pick_name = names[next].clone();
+                        tp.pick(&pick_name);
+                        let picked = tp.selected_preset_ref().clone();
+                        state.config.visual_preset = VisualPresetConfig::from_tone_preset(&picked);
                         state.config.tonemapping.enabled = false;
-                        state.status_line = format!("Preset: {}", tp.active);
+                        state.status_line = format!("Preset: {}", picked.name);
                     }
                 }
+            }
+            ChoiceKey::TonemapCurve => {
+                let next_curve = cycle_preset_curve(state.config.visual_preset.parsed_curve(), *dir);
+                state.config.visual_preset.curve = next_curve.as_str().to_string();
+                state.config.visual_preset.enabled = true;
+                if let Some(ref mut tp) = game_res.2 {
+                    tp.set_bypass(false);
+                }
+                state.status_line = format!("Curve: {}", curve_display_name(next_curve));
             }
         }
     }
@@ -735,7 +994,8 @@ pub(super) fn update_overlay_ui(
     // 6. Advance smooth toggle knob slides (MenuWidgets.cpp: DeltaTime * 10.0).
     let is_on = |tk: ToggleKey, cfg: &config::ShaderConfig| match tk {
         ToggleKey::Gfx(gk) => game_res.0.as_deref().is_some_and(|g| gk.get(g)),
-        ToggleKey::TonemapEnable => cfg.tonemapping.enabled,
+        ToggleKey::PresetBypass => game_res.2.as_deref().is_some_and(TonePresets::is_bypassed),
+        ToggleKey::TonemapEnable => cfg.visual_preset.enabled,
         ToggleKey::BendDebug => cfg.bend_sss.debug_view,
     };
     let all_toggle_keys = [
@@ -767,6 +1027,7 @@ pub(super) fn update_overlay_ui(
         ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend),
         ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling),
         ToggleKey::Gfx(GfxBoolKey::TerrainParallax),
+        ToggleKey::PresetBypass,
         ToggleKey::TonemapEnable,
         ToggleKey::BendDebug,
     ];
@@ -779,10 +1040,13 @@ pub(super) fn update_overlay_ui(
     }
 
     // Compute coarse dirty bitmask for sidebar folder/page ` *` marks.
-    let dirty_mask = ((state.page_dirty(PageId::Sky) as u8) << 0)
-        | ((state.page_dirty(PageId::Fog) as u8) << 1)
-        | ((state.page_dirty(PageId::Shadows) as u8) << 2)
-        | ((state.page_dirty(PageId::Tonemapping) as u8) << 3);
+    let dirty_mask = (state.page_dirty(PageId::Sky) as u16)
+        | ((state.page_dirty(PageId::Fog) as u16) << 1)
+        | ((state.page_dirty(PageId::Shadows) as u16) << 2)
+        | ((state.page_dirty(PageId::TimeOfDay) as u16) << 3)
+        | ((state.page_dirty(PageId::VolumetricLight) as u16) << 4)
+        | ((state.page_dirty(PageId::Tonemapping) as u16) << 5)
+        | ((state.page_dirty(PageId::GlowBloom) as u16) << 6);
 
     // 7. Structural rebuild ONLY when hosts exist and page/search/folders/dirty/open changed.
     let structure_dirty = !cache.last_open
@@ -887,9 +1151,13 @@ pub(super) fn update_overlay_ui(
             OverlayText::RowLabelToggle(tk) => {
                 let base = toggle_label(tk);
                 let dirty = match tk {
-                    ToggleKey::TonemapEnable => state.config.tonemapping.enabled != state.saved_config.tonemapping.enabled,
-                    ToggleKey::BendDebug => state.config.bend_sss.debug_view != state.saved_config.bend_sss.debug_view,
-                    ToggleKey::Gfx(_) => false,
+                    ToggleKey::TonemapEnable => {
+                        state.config.visual_preset.enabled != state.saved_config.visual_preset.enabled
+                    }
+                    ToggleKey::BendDebug => {
+                        state.config.bend_sss.debug_view != state.saved_config.bend_sss.debug_view
+                    }
+                    ToggleKey::PresetBypass | ToggleKey::Gfx(_) => false,
                 };
                 (if dirty { format!("{base} *") } else { base.to_string() }, pal.text)
             }
@@ -899,9 +1167,26 @@ pub(super) fn update_overlay_ui(
             ),
             OverlayText::ChoiceValue(ck) => (
                 match ck {
-                    ChoiceKey::CloudLevel => game_res.0.as_deref().map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string(),
-                    ChoiceKey::AoLevel => game_res.0.as_deref().map_or("Quality", |g| g.ambient_occlusion_level.name()).to_string(),
-                    ChoiceKey::TonemapPreset => game_res.2.as_deref().map_or("Default".into(), |p| p.active_preset().name),
+                    ChoiceKey::CloudLevel => {
+                        game_res.0.as_deref().map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string()
+                    }
+                    ChoiceKey::AoLevel => {
+                        game_res.0.as_deref().map_or("Quality", |g| g.ambient_occlusion_level.name()).to_string()
+                    }
+                    ChoiceKey::TonemapPreset => {
+                        let base = game_res
+                            .2
+                            .as_deref()
+                            .map_or_else(|| "Default".to_string(), |p| p.selected_preset_ref().name.clone());
+                        if state.config.visual_preset.enabled {
+                            format!("{base} (Live)")
+                        } else {
+                            base
+                        }
+                    }
+                    ChoiceKey::TonemapCurve => {
+                        curve_display_name(state.config.visual_preset.parsed_curve()).to_string()
+                    }
                 },
                 pal.text,
             ),
@@ -974,6 +1259,7 @@ fn txt(s: impl Into<String>, px: f32, col: Color, font: Option<&Handle<Font>>) -
     (Text::new(s), tf, TextColor(col))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_btn(
     p: &mut ChildSpawnerCommands,
     label: &str,
@@ -1467,6 +1753,7 @@ fn build_dropdown(
             MenuDrop::File => {
                 dropdown_item(dd, "Save (ShaderSettings.toml)", TopAction::Save, pal, metrics, font);
                 dropdown_item(dd, "Reload from disk", TopAction::Reload, pal, metrics, font);
+                dropdown_item(dd, "Export preset (.toml)", TopAction::ExportPreset, pal, metrics, font);
                 dropdown_item(dd, "Reset current page", TopAction::ResetPage, pal, metrics, font);
                 dropdown_sep(dd, pal);
                 dropdown_item(dd, "Close [Esc]", TopAction::Close, pal, metrics, font);
@@ -1623,6 +1910,7 @@ enum RowSpec {
     Toggle { label: &'static str, key: ToggleKey, restart: bool },
     Slider { label: &'static str, key: SliderKey, revertable: bool },
     Choice { label: &'static str, key: ChoiceKey },
+    Action { label: &'static str, button: &'static str, action: TopAction },
     SubHeader(&'static str),
     Note(&'static str),
 }
@@ -1630,18 +1918,60 @@ enum RowSpec {
 fn slider_label(skey: SliderKey) -> &'static str {
     match skey {
         SliderKey::SkyBrightness => "Sky brightness",
+        SliderKey::SkySaturation => "Sky saturation",
         SliderKey::FogDensity => "Fog density scale",
         SliderKey::FogPower => "Fog power scale",
+        SliderKey::PresetFogDensity => "Preset fog density",
+        SliderKey::DesertHazeScale => "Desert haze scale",
         SliderKey::BendSamples => "Sample multiplier",
         SliderKey::BendThickness => "Surface thickness",
         SliderKey::BendBilinear => "Bilinear threshold",
         SliderKey::BendContrast => "Shadow contrast",
         SliderKey::AirStrength => "Volumetric light strength",
+        SliderKey::ShaftsScale => "Light shafts / air scale",
         SliderKey::TonemapExposure => "Exposure (EV)",
         SliderKey::TonemapContrast => "Contrast",
         SliderKey::TonemapHighlights => "Highlight roll-off",
+        SliderKey::TonemapTemperature => "Temperature (white balance)",
+        SliderKey::TonemapTint => "Tint (green / magenta)",
         SliderKey::TonemapSaturation => "Post saturation",
-        SliderKey::TonemapGamma => "Gamma",
+        SliderKey::Section(SectionSlot::Shadows, SectionField::Saturation) => "Shadows saturation",
+        SliderKey::Section(SectionSlot::Shadows, SectionField::Gamma) => "Shadows gamma",
+        SliderKey::Section(SectionSlot::Shadows, SectionField::Gain) => "Shadows gain",
+        SliderKey::Section(SectionSlot::Shadows, SectionField::Lift) => "Shadows lift",
+        SliderKey::Section(SectionSlot::Midtones, SectionField::Saturation) => "Midtones saturation",
+        SliderKey::Section(SectionSlot::Midtones, SectionField::Gamma) => "Midtones gamma",
+        SliderKey::Section(SectionSlot::Midtones, SectionField::Gain) => "Midtones gain",
+        SliderKey::Section(SectionSlot::Midtones, SectionField::Lift) => "Midtones lift",
+        SliderKey::Section(SectionSlot::Highlights, SectionField::Saturation) => "Highlights saturation",
+        SliderKey::Section(SectionSlot::Highlights, SectionField::Gamma) => "Highlights gamma",
+        SliderKey::Section(SectionSlot::Highlights, SectionField::Gain) => "Highlights gain",
+        SliderKey::Section(SectionSlot::Highlights, SectionField::Lift) => "Highlights lift",
+        SliderKey::BloomIntensity => "Bloom intensity",
+        SliderKey::BloomThreshold => "Bloom threshold offset",
+        SliderKey::BloomHalation => "Halation (low-freq)",
+        SliderKey::PostSharpening => "Sharpening scale",
+        SliderKey::PostWarmth => "Warmth",
+        SliderKey::PostVignette => "Vignette",
+        SliderKey::PostFilmGrain => "Film grain",
+        SliderKey::AdaptEvBias => "Adaptation EV bias",
+        SliderKey::AdaptSpeed => "Adaptation speed",
+        SliderKey::Lighting(LightingPeriod::Day, LightingField::Sun) => "Day direct light",
+        SliderKey::Lighting(LightingPeriod::Day, LightingField::Sky) => "Day sky / IBL",
+        SliderKey::Lighting(LightingPeriod::Day, LightingField::Ambient) => "Day ambient",
+        SliderKey::Lighting(LightingPeriod::Day, LightingField::Ao) => "Day AO strength",
+        SliderKey::Lighting(LightingPeriod::Sunset, LightingField::Sun) => "Sunset direct light",
+        SliderKey::Lighting(LightingPeriod::Sunset, LightingField::Sky) => "Sunset sky / IBL",
+        SliderKey::Lighting(LightingPeriod::Sunset, LightingField::Ambient) => "Sunset ambient",
+        SliderKey::Lighting(LightingPeriod::Sunset, LightingField::Ao) => "Sunset AO strength",
+        SliderKey::Lighting(LightingPeriod::Night, LightingField::Sun) => "Night direct light",
+        SliderKey::Lighting(LightingPeriod::Night, LightingField::Sky) => "Night sky / IBL",
+        SliderKey::Lighting(LightingPeriod::Night, LightingField::Ambient) => "Night ambient",
+        SliderKey::Lighting(LightingPeriod::Night, LightingField::Ao) => "Night AO strength",
+        SliderKey::Lighting(LightingPeriod::Interior, LightingField::Sun) => "Interior direct light",
+        SliderKey::Lighting(LightingPeriod::Interior, LightingField::Sky) => "Interior sky / IBL",
+        SliderKey::Lighting(LightingPeriod::Interior, LightingField::Ambient) => "Interior ambient",
+        SliderKey::Lighting(LightingPeriod::Interior, LightingField::Ao) => "Interior AO strength",
     }
 }
 
@@ -1675,8 +2005,27 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend) => "Terrain height blend",
         ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling) => "Terrain anti-tiling",
         ToggleKey::Gfx(GfxBoolKey::TerrainParallax) => "Terrain parallax",
-        ToggleKey::TonemapEnable => "Override color grading",
+        ToggleKey::PresetBypass => "A/B bypass (compare Default)",
+        ToggleKey::TonemapEnable => "Live preset override",
         ToggleKey::BendDebug => "Bend mask debug view",
+    }
+}
+
+fn slider_row(key: SliderKey) -> RowSpec {
+    RowSpec::Slider { label: slider_label(key), key, revertable: true }
+}
+
+fn section_rows(heading: &'static str, slot: SectionSlot, out: &mut Vec<RowSpec>) {
+    out.push(RowSpec::SubHeader(heading));
+    for field in [SectionField::Saturation, SectionField::Gamma, SectionField::Gain, SectionField::Lift] {
+        out.push(slider_row(SliderKey::Section(slot, field)));
+    }
+}
+
+fn lighting_period_rows(heading: &'static str, period: LightingPeriod, out: &mut Vec<RowSpec>) {
+    out.push(RowSpec::SubHeader(heading));
+    for field in [LightingField::Sun, LightingField::Sky, LightingField::Ambient, LightingField::Ao] {
+        out.push(slider_row(SliderKey::Lighting(period, field)));
     }
 }
 
@@ -1684,22 +2033,23 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
     match page {
         PageId::Sky => vec![
             RowSpec::SubHeader("Sky & Atmosphere"),
-            RowSpec::Slider { label: slider_label(SliderKey::SkyBrightness), key: SliderKey::SkyBrightness, revertable: true },
+            slider_row(SliderKey::SkyBrightness),
+            slider_row(SliderKey::SkySaturation),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::NightSkyDetail)), key: ToggleKey::Gfx(GfxBoolKey::NightSkyDetail), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::PhysicalPbr)), key: ToggleKey::Gfx(GfxBoolKey::PhysicalPbr), restart: true },
-            RowSpec::Note("VS Physical Sky (SkyTrans / SkyMS / SkyView) slot ready to mount here."),
         ],
         PageId::Clouds => vec![
             RowSpec::SubHeader("Clouds"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::VolumetricClouds)), key: ToggleKey::Gfx(GfxBoolKey::VolumetricClouds), restart: false },
             RowSpec::Choice { label: "Cloud quality level", key: ChoiceKey::CloudLevel },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::CloudShadows)), key: ToggleKey::Gfx(GfxBoolKey::CloudShadows), restart: false },
-            RowSpec::Note("VS Volumetric Clouds & 3D Shadow Map slot ready to mount here."),
         ],
         PageId::Fog => vec![
             RowSpec::SubHeader("Outdoor Fog & Haze"),
-            RowSpec::Slider { label: slider_label(SliderKey::FogDensity), key: SliderKey::FogDensity, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::FogPower), key: SliderKey::FogPower, revertable: true },
+            slider_row(SliderKey::FogDensity),
+            slider_row(SliderKey::FogPower),
+            slider_row(SliderKey::PresetFogDensity),
+            slider_row(SliderKey::DesertHazeScale),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::AerialPerspective)), key: ToggleKey::Gfx(GfxBoolKey::AerialPerspective), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::DesertHaze)), key: ToggleKey::Gfx(GfxBoolKey::DesertHaze), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::HeatHaze)), key: ToggleKey::Gfx(GfxBoolKey::HeatHaze), restart: false },
@@ -1708,10 +2058,10 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::SubHeader("Bend Studio Contact Shadows"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::ScreenSpaceShadows)), key: ToggleKey::Gfx(GfxBoolKey::ScreenSpaceShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::BendDebug), key: ToggleKey::BendDebug, restart: false },
-            RowSpec::Slider { label: slider_label(SliderKey::BendSamples), key: SliderKey::BendSamples, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::BendThickness), key: SliderKey::BendThickness, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::BendBilinear), key: SliderKey::BendBilinear, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::BendContrast), key: SliderKey::BendContrast, revertable: true },
+            slider_row(SliderKey::BendSamples),
+            slider_row(SliderKey::BendThickness),
+            slider_row(SliderKey::BendBilinear),
+            slider_row(SliderKey::BendContrast),
             RowSpec::SubHeader("Cascades & Skin"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainShadows)), key: ToggleKey::Gfx(GfxBoolKey::TerrainShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::FineShadows)), key: ToggleKey::Gfx(GfxBoolKey::FineShadows), restart: false },
@@ -1725,30 +2075,62 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::MeshTerrainBlend)), key: ToggleKey::Gfx(GfxBoolKey::MeshTerrainBlend), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::DistantLights)), key: ToggleKey::Gfx(GfxBoolKey::DistantLights), restart: false },
         ],
+        PageId::TimeOfDay => {
+            let mut rows = Vec::new();
+            lighting_period_rows("Day", LightingPeriod::Day, &mut rows);
+            lighting_period_rows("Sunrise / Sunset", LightingPeriod::Sunset, &mut rows);
+            lighting_period_rows("Night", LightingPeriod::Night, &mut rows);
+            lighting_period_rows("Interiors", LightingPeriod::Interior, &mut rows);
+            rows
+        }
         PageId::VolumetricLight => vec![
             RowSpec::SubHeader("Volumetric Scattering"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::VolumetricLight)), key: ToggleKey::Gfx(GfxBoolKey::VolumetricLight), restart: false },
             RowSpec::Slider { label: slider_label(SliderKey::AirStrength), key: SliderKey::AirStrength, revertable: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::LightShafts)), key: ToggleKey::Gfx(GfxBoolKey::LightShafts), restart: false },
+            slider_row(SliderKey::ShaftsScale),
         ],
-        PageId::Tonemapping => vec![
-            RowSpec::SubHeader("Color Grading"),
-            RowSpec::Choice { label: "Tonemapping preset", key: ChoiceKey::TonemapPreset },
-            RowSpec::Toggle { label: toggle_label(ToggleKey::TonemapEnable), key: ToggleKey::TonemapEnable, restart: false },
-            RowSpec::Slider { label: slider_label(SliderKey::TonemapExposure), key: SliderKey::TonemapExposure, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::TonemapContrast), key: SliderKey::TonemapContrast, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::TonemapHighlights), key: SliderKey::TonemapHighlights, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::TonemapSaturation), key: SliderKey::TonemapSaturation, revertable: true },
-            RowSpec::Slider { label: slider_label(SliderKey::TonemapGamma), key: SliderKey::TonemapGamma, revertable: true },
-            RowSpec::Note("Adjusting any slider turns Override color grading ON automatically."),
-        ],
+        PageId::Tonemapping => {
+            let mut rows = vec![
+                RowSpec::SubHeader("Preset & Curve"),
+                RowSpec::Choice { label: "Visual preset", key: ChoiceKey::TonemapPreset },
+                RowSpec::Toggle { label: toggle_label(ToggleKey::PresetBypass), key: ToggleKey::PresetBypass, restart: false },
+                RowSpec::Toggle { label: toggle_label(ToggleKey::TonemapEnable), key: ToggleKey::TonemapEnable, restart: false },
+                RowSpec::Choice { label: "Tonemapper curve", key: ChoiceKey::TonemapCurve },
+                RowSpec::Action { label: "Share preset file", button: "Export Preset (.toml)", action: TopAction::ExportPreset },
+                RowSpec::Note("Adjusting any preset slider or curve enables Live preset override."),
+                RowSpec::SubHeader("Global Color Grading"),
+                slider_row(SliderKey::TonemapExposure),
+                slider_row(SliderKey::TonemapContrast),
+                slider_row(SliderKey::TonemapHighlights),
+                slider_row(SliderKey::TonemapTemperature),
+                slider_row(SliderKey::TonemapTint),
+                slider_row(SliderKey::TonemapSaturation),
+            ];
+            section_rows("Shadows", SectionSlot::Shadows, &mut rows);
+            section_rows("Midtones", SectionSlot::Midtones, &mut rows);
+            section_rows("Highlights", SectionSlot::Highlights, &mut rows);
+            rows
+        }
         PageId::GlowBloom => vec![
-            RowSpec::SubHeader("Bloom & Sharpening"),
+            RowSpec::SubHeader("Graphics Switches"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::Bloom)), key: ToggleKey::Gfx(GfxBoolKey::Bloom), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::Glow)), key: ToggleKey::Gfx(GfxBoolKey::Glow), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::EyeAdaptation)), key: ToggleKey::Gfx(GfxBoolKey::EyeAdaptation), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::NeonGlow)), key: ToggleKey::Gfx(GfxBoolKey::NeonGlow), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::Sharpen)), key: ToggleKey::Gfx(GfxBoolKey::Sharpen), restart: false },
+            RowSpec::SubHeader("Bloom & Halation"),
+            slider_row(SliderKey::BloomIntensity),
+            slider_row(SliderKey::BloomThreshold),
+            slider_row(SliderKey::BloomHalation),
+            RowSpec::SubHeader("Lens & Post"),
+            slider_row(SliderKey::PostSharpening),
+            slider_row(SliderKey::PostWarmth),
+            slider_row(SliderKey::PostVignette),
+            slider_row(SliderKey::PostFilmGrain),
+            RowSpec::SubHeader("Eye Adaptation"),
+            slider_row(SliderKey::AdaptEvBias),
+            slider_row(SliderKey::AdaptSpeed),
         ],
         PageId::WaterMisc => vec![
             RowSpec::SubHeader("Water & Terrain Surfaces"),
@@ -1763,6 +2145,7 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_row(
     p: &mut ChildSpawnerCommands,
     row: &RowSpec,
@@ -1809,10 +2192,34 @@ fn spawn_row(
                 n.spawn(txt(*msg, metrics.font_px * 0.92, pal.text_disabled, font));
             });
         }
+        RowSpec::Action { label, button, action } => {
+            p.spawn(Node {
+                width: Val::Percent(100.0),
+                min_height: row_h,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
+                ..default()
+            })
+            .with_children(|r| {
+                r.spawn(Node { width: label_col_w, ..default() })
+                    .with_children(|l| { l.spawn(txt(*label, metrics.font_px, pal.text, font)); });
+                r.spawn(Node {
+                    flex_grow: 1.0,
+                    align_items: AlignItems::FlexStart,
+                    ..default()
+                })
+                .with_children(|ctrl| {
+                    spawn_btn(ctrl, button, TopButton(*action), None, 21.0 * metrics.scale, pal, metrics, font);
+                });
+                r.spawn(Node { width: Val::Px(22.0), ..default() });
+            });
+        }
         RowSpec::Toggle { label, key, restart } => {
             let on = match key {
                 ToggleKey::Gfx(gk) => graphics.is_some_and(|g| gk.get(g)),
-                ToggleKey::TonemapEnable => state.config.tonemapping.enabled,
+                ToggleKey::PresetBypass => presets.is_some_and(TonePresets::is_bypassed),
+                ToggleKey::TonemapEnable => state.config.visual_preset.enabled,
                 ToggleKey::BendDebug => state.config.bend_sss.debug_view,
             };
             p.spawn(Node {
@@ -1852,7 +2259,15 @@ fn spawn_row(
             let val = match key {
                 ChoiceKey::CloudLevel => graphics.map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string(),
                 ChoiceKey::AoLevel => graphics.map_or("Quality", |g| g.ambient_occlusion_level.name()).to_string(),
-                ChoiceKey::TonemapPreset => presets.map_or("Default".into(), |tp| tp.active_preset().name),
+                ChoiceKey::TonemapPreset => {
+                    let base = presets.map_or_else(|| "Default".to_string(), |tp| tp.selected_preset_ref().name.clone());
+                    if state.config.visual_preset.enabled {
+                        format!("{base} (Live)")
+                    } else {
+                        base
+                    }
+                }
+                ChoiceKey::TonemapCurve => curve_display_name(state.config.visual_preset.parsed_curve()).to_string(),
             };
             p.spawn(Node {
                 width: Val::Percent(100.0),
@@ -2019,7 +2434,8 @@ fn build_content(
                         .filter(|r| match r {
                             RowSpec::Toggle { label, .. }
                             | RowSpec::Slider { label, .. }
-                            | RowSpec::Choice { label, .. } => label.to_ascii_lowercase().contains(&q),
+                            | RowSpec::Choice { label, .. }
+                            | RowSpec::Action { label, .. } => label.to_ascii_lowercase().contains(&q),
                             RowSpec::SubHeader(_) | RowSpec::Note(_) => false,
                         })
                         .collect();
@@ -2097,10 +2513,47 @@ fn build_content(
             return;
         }
 
+        if state.active_page == PageId::Tonemapping && !linear_tonemap_active() {
+            ct.spawn(Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            })
+            .with_children(|n| {
+                n.spawn(txt(
+                    "Note: Curve switch needs Physical lighting (display clip keeps active here).",
+                    metrics.font_px * 0.92,
+                    pal.restart_orange,
+                    font,
+                ));
+            });
+        }
+
         for r in page_rows(state.active_page) {
             spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets);
         }
     });
+}
+
+fn cycle_preset_curve(cur: PresetCurve, dir: i8) -> PresetCurve {
+    const ALL: [PresetCurve; 4] = [
+        PresetCurve::Default,
+        PresetCurve::TonyMcMapface,
+        PresetCurve::AgX,
+        PresetCurve::BlenderFilmic,
+    ];
+    let idx = ALL.iter().position(|&x| x == cur).unwrap_or(0);
+    let next = (idx as isize + (dir as isize)).rem_euclid(ALL.len() as isize) as usize;
+    ALL[next]
+}
+
+fn curve_display_name(curve: PresetCurve) -> &'static str {
+    match curve {
+        PresetCurve::Default => "Default (Mode)",
+        PresetCurve::TonyMcMapface => "Tony McMapface",
+        PresetCurve::AgX => "AgX",
+        PresetCurve::BlenderFilmic => "Blender Filmic",
+    }
 }
 
 fn cycle_cloud_level(cur: CloudLevel, dir: i8) -> CloudLevel {
@@ -2185,5 +2638,18 @@ mod tests {
             .single(app.world())
             .expect("content host populated after scale change");
         assert!(!ct_children.is_empty());
+
+        // Switching across new Stage 1+2 pages (Tonemapping, TimeOfDay, GlowBloom) populates cleanly.
+        app.world_mut().insert_resource(TonePresets::default());
+        for pid in [PageId::Tonemapping, PageId::TimeOfDay, PageId::GlowBloom] {
+            app.world_mut().resource_mut::<ShaderOverlayState>().active_page = pid;
+            app.update();
+            let children = app
+                .world_mut()
+                .query_filtered::<&Children, With<ContentHost>>()
+                .single(app.world())
+                .expect("content host populated after page switch");
+            assert!(!children.is_empty(), "{pid:?} page should render rows");
+        }
     }
 }

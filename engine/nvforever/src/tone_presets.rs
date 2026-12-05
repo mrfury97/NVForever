@@ -1117,13 +1117,16 @@ pub struct TonePresets {
     /// Session-only A/B comparison bypass: when true, [`Self::effective_preset`] returns
     /// `Default` while keeping [`Self::active`] intact for toggling back and INI saving.
     pub bypassed: bool,
+    /// Optional live preset override driven by the shader overlay (`shader_overlay`),
+    /// taking effect without touching `NVForever.ini` or disk presets.
+    pub live_override: Option<TonePreset>,
     /// Disk paths and file stamps keyed by lowercased preset name for live reload.
     pub sources: HashMap<String, PresetSource>,
 }
 
 impl Default for TonePresets {
     fn default() -> Self {
-        Self { presets: Vec::new(), active: DEFAULT_NAME.into(), bypassed: false, sources: HashMap::new() }
+        Self { presets: Vec::new(), active: DEFAULT_NAME.into(), bypassed: false, live_override: None, sources: HashMap::new() }
     }
 }
 
@@ -1153,12 +1156,20 @@ impl TonePresets {
         self.find_ref(name).cloned()
     }
 
-    /// [`Self::active_preset`], borrowed.
-    pub fn active_preset_ref(&self) -> &TonePreset {
+    /// The selected preset in `NVForever.ini`, ignoring [`Self::live_override`], borrowed.
+    pub fn selected_preset_ref(&self) -> &TonePreset {
         match self.find_ref(&self.active) {
             Some(p) => p,
             None => TonePreset::default_static(),
         }
+    }
+
+    /// [`Self::active_preset`], borrowed. Returns [`Self::live_override`] when set.
+    pub fn active_preset_ref(&self) -> &TonePreset {
+        if let Some(ref ov) = self.live_override {
+            return ov;
+        }
+        self.selected_preset_ref()
     }
 
     /// The selected preset (Default when its name is gone). Ignores [`Self::bypassed`].
@@ -1214,17 +1225,75 @@ impl TonePresets {
         self.effective_values(in_studio).lighting.resolve(interior, sun_elevation_deg)
     }
 
-    /// Whether a non-Default preset is active and can be toggled for A/B comparison.
+    /// Whether a non-Default preset (or live overlay override) is active and can be toggled for A/B comparison.
     pub fn can_toggle_bypass(&self) -> bool {
-        !self.active_preset_ref().name.eq_ignore_ascii_case(DEFAULT_NAME)
+        self.live_override.is_some() || !self.active_preset_ref().name.eq_ignore_ascii_case(DEFAULT_NAME)
     }
 
-    /// Make the preset of this name active and clear any A/B bypass; false: no such preset.
+    pub fn is_bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    pub fn set_bypass(&mut self, bypassed: bool) {
+        self.bypassed = bypassed && self.can_toggle_bypass();
+    }
+
+    pub fn set_live_override(&mut self, preset: Option<TonePreset>) {
+        self.live_override = preset;
+        if self.bypassed && !self.can_toggle_bypass() {
+            self.bypassed = false;
+        }
+    }
+
+    /// Write `preset` to `<EngineHome>\Tonemapping\<stem>.toml`, register/update it in
+    /// [`Self::presets`] & [`Self::sources`], select it, and clear any live override or bypass.
+    pub fn save_preset_file(&mut self, preset: &TonePreset) -> Result<PathBuf, String> {
+        let home = fnv_install::EngineHome::default_root().ok_or_else(|| "no NVForever home folder found".to_string())?;
+        self.save_preset_file_in(&presets_dir(&home), preset)
+    }
+
+    pub fn save_preset_file_in(&mut self, dir: &Path, preset: &TonePreset) -> Result<PathBuf, String> {
+        let mut clean = preset.clone();
+        clean.name = clean.name.trim().to_string();
+        if clean.name.is_empty() || TonePreset::is_builtin_name(&clean.name) {
+            clean.name = "Overlay Custom".to_string();
+        }
+        let stem: String = clean
+            .name
+            .chars()
+            .map(|c| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' => c.to_ascii_lowercase(),
+                '-' | '_' | ' ' => '-',
+                _ => '-',
+            })
+            .collect();
+        let stem = stem.trim_matches('-');
+        let file_stem = if stem.is_empty() { "overlay-custom" } else { stem };
+        let path = dir.join(format!("{file_stem}.toml"));
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::write(&path, clean.to_toml()).map_err(|e| format!("{}: {e}", path.display()))?;
+        let key = clean.name.to_ascii_lowercase();
+        let stamp = file_stamp(&path);
+        self.sources.insert(key.clone(), PresetSource { path: path.clone(), stamp, unread_stamp: None });
+        if let Some(existing) = self.presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&clean.name)) {
+            *existing = clean.clone();
+        } else {
+            self.presets.push(clean.clone());
+            self.presets.sort_by_key(|p| p.name.to_ascii_lowercase());
+        }
+        self.active = clean.name;
+        self.live_override = None;
+        self.bypassed = false;
+        Ok(path)
+    }
+
+    /// Make the preset of this name active and clear any A/B bypass or live override; false: no such preset.
     pub fn pick(&mut self, name: &str) -> bool {
         match self.find_ref(name) {
             Some(p) => {
                 self.active = p.name.clone();
                 self.bypassed = false;
+                self.live_override = None;
                 true
             }
             None => false,
@@ -1238,7 +1307,8 @@ impl TonePresets {
             return None;
         }
         self.bypassed = !self.bypassed;
-        Some((&self.active, self.bypassed))
+        let name = self.live_override.as_ref().map_or(self.active.as_str(), |p| p.name.as_str());
+        Some((name, self.bypassed))
     }
 
     /// Check the active file preset's metadata and reload it live if it changed on disk.
@@ -1358,9 +1428,9 @@ impl Plugin for TonePresetsPlugin {
             },
             ChoiceList {
                 names: |w| w.get_resource::<TonePresets>().map_or_else(|| TonePreset::builtins().into_iter().map(|p| p.name).collect(), TonePresets::names),
-                chosen: |w| w.get_resource::<TonePresets>().map_or_else(|| DEFAULT_NAME.to_string(), |s| s.active_preset().name),
+                chosen: |w| w.get_resource::<TonePresets>().map_or_else(|| DEFAULT_NAME.to_string(), |s| s.selected_preset_ref().name.clone()),
                 pick: |w, name| w.get_resource_mut::<TonePresets>().is_some_and(|mut s| s.pick(name)),
-                save: |w| w.get_resource::<TonePresets>().map_or_else(|| DEFAULT_NAME.to_string(), |s| s.active_preset().name),
+                save: |w| w.get_resource::<TonePresets>().map_or_else(|| DEFAULT_NAME.to_string(), |s| s.selected_preset_ref().name.clone()),
                 load: |w, text| {
                     let Some(mut s) = w.get_resource_mut::<TonePresets>() else { return false };
                     if !s.pick(text.trim()) {
@@ -1472,7 +1542,7 @@ fn watch_active_preset(
     mut messages: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
     let cur = state.as_ref();
-    if cur.bypassed || cur.sources.is_empty() || TonePreset::is_builtin_name(&cur.active) {
+    if cur.bypassed || cur.live_override.is_some() || cur.sources.is_empty() || TonePreset::is_builtin_name(&cur.active) {
         *elapsed = 0.0;
         return;
     }
@@ -2028,5 +2098,39 @@ mod tests {
         app.update();
         assert_eq!(*app.world().get::<ColorGrading>(cam).unwrap(), ColorGrading::default());
         assert_eq!(*app.world().get::<Tonemapping>(cam).unwrap(), Tonemapping::TonyMcMapface);
+    }
+
+    #[test]
+    fn live_override_bypass_and_save_preset_file_behave_cleanly() {
+        let mut s = TonePresets::default();
+        let mut custom = TonePreset {
+            name: "Overlay Custom".into(),
+            exposure: 0.4,
+            curve: PresetCurve::AgX,
+            ..TonePreset::default_preset()
+        };
+        custom.post.vignette = 0.25;
+        s.set_live_override(Some(custom.clone()));
+        assert_eq!(s.selected_preset_ref().name, DEFAULT_NAME);
+        assert_eq!(s.active_preset_ref().name, "Overlay Custom");
+        assert!(s.can_toggle_bypass());
+        assert_eq!(s.toggle_bypass(), Some(("Overlay Custom", true)));
+        assert_eq!(s.effective_preset(), TonePreset::default_preset());
+        s.set_bypass(false);
+        assert!(!s.is_bypassed());
+        assert_eq!(s.effective_preset().exposure, 0.4);
+
+        let dir = std::env::temp_dir().join(format!("nvf-tone-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let written = s.save_preset_file_in(&dir, &custom).expect("save preset file");
+        assert!(written.exists());
+        assert!(s.live_override.is_none());
+        assert_eq!(s.active, "Overlay Custom");
+        assert_eq!(s.selected_preset_ref().exposure, 0.4);
+        assert!(s.presets.iter().any(|p| p.name == "Overlay Custom"));
+        let reloaded = TonePreset::from_toml(&std::fs::read_to_string(&written).unwrap(), "overlay-custom").unwrap();
+        assert_eq!(reloaded.exposure, 0.4);
+        assert_eq!(reloaded.post.vignette, 0.25);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,16 +9,14 @@ pub mod skin;
 mod ui;
 
 use crate::bend_shadows::BendTuning;
-use crate::fly::FlyCam;
 use crate::fog::FogTuning;
 use crate::graphics::Graphics;
 use crate::medium_air_demand::AirStrengthSetting;
 use crate::sky::SkyTuning;
-use crate::tone_presets::{TonePresets, HIGHLIGHTS_GAIN_DROP};
+use crate::tone_presets::{TonePreset, TonePresets};
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use bevy::render::view::ColorGrading;
 use config::ShaderConfig;
 use nvf_play::bindings::{KeyboardCapture, OverlayCapture};
 use nvf_play::console::Console;
@@ -60,7 +58,7 @@ impl FolderId {
     pub fn pages(self) -> &'static [PageId] {
         match self {
             Self::Atmosphere => &[PageId::Sky, PageId::Clouds, PageId::Fog],
-            Self::Lighting => &[PageId::Shadows, PageId::Indirect, PageId::VolumetricLight],
+            Self::Lighting => &[PageId::Shadows, PageId::Indirect, PageId::TimeOfDay, PageId::VolumetricLight],
             Self::Post => &[PageId::Tonemapping, PageId::GlowBloom, PageId::WaterMisc],
             Self::Tools => &[PageId::Status],
         }
@@ -74,6 +72,7 @@ pub enum PageId {
     Fog,
     Shadows,
     Indirect,
+    TimeOfDay,
     VolumetricLight,
     Tonemapping,
     GlowBloom,
@@ -89,9 +88,10 @@ impl PageId {
             Self::Fog => "Fog & Haze",
             Self::Shadows => "Shadows & SSS",
             Self::Indirect => "Indirect & AO",
+            Self::TimeOfDay => "Time of Day",
             Self::VolumetricLight => "Volumetric Light",
             Self::Tonemapping => "Tonemapping",
-            Self::GlowBloom => "Glow & Bloom",
+            Self::GlowBloom => "Bloom & Post",
             Self::WaterMisc => "Water & Misc",
             Self::Status => "Status / Overview",
         }
@@ -99,14 +99,15 @@ impl PageId {
 
     pub fn help(self) -> &'static str {
         match self {
-            Self::Sky => "Controls outdoor sky brightness, night star detail, and physical PBR lighting mode.",
+            Self::Sky => "Controls outdoor sky brightness, sky saturation, night star detail, and physical PBR lighting mode.",
             Self::Clouds => "Controls procedural volumetric clouds, quality level, and terrain/world cloud shadows.",
-            Self::Fog => "Tunes outdoor fog density/power scaling, aerial perspective, desert haze, and heat shimmer.",
+            Self::Fog => "Tunes outdoor fog density/power scaling, preset fog density, aerial perspective, desert haze, and heat shimmer.",
             Self::Shadows => "Configures Bend wave-parallel screen-space contact shadows, terrain shadows, and skin SSS.",
             Self::Indirect => "Controls ambient occlusion, SSGI bounce lighting, mesh-terrain blending, and distant lights.",
+            Self::TimeOfDay => "Day, sunrise/sunset, night, and interior multipliers for direct light, sky IBL, ambient, and AO.",
             Self::VolumetricLight => "Adjusts atmospheric air scattering strength, volumetric light, and sun shafts.",
-            Self::Tonemapping => "Selects color-grading presets and live exposure, contrast, highlight roll-off, and gamma overrides.",
-            Self::GlowBloom => "Configures HDR bloom, light glow, eye adaptation, neon glow, and CAS sharpening.",
+            Self::Tonemapping => "Selects visual presets, A/B compare, live tonemapper curve, global grading, and Shadows/Midtones/Highlights.",
+            Self::GlowBloom => "Configures HDR bloom, halation, warmth, vignette, film grain, eye adaptation, and CAS sharpening.",
             Self::WaterMisc => "Controls planar/SSR water reflections, caustics, and terrain surface blending.",
             Self::Status => "Live runtime diagnostics for authored PBR, Bend SSS hook state, weather, and config path.",
         }
@@ -128,9 +129,10 @@ impl PageId {
             "fog" => Some(Self::Fog),
             "shadows" | "bend" | "bend_sss" => Some(Self::Shadows),
             "indirect" | "ao" => Some(Self::Indirect),
+            "tod" | "time_of_day" | "lighting" => Some(Self::TimeOfDay),
             "volumetric" | "volumetric_light" | "air" => Some(Self::VolumetricLight),
             "tonemap" | "tonemapping" => Some(Self::Tonemapping),
-            "bloom" | "glow" | "glow_bloom" => Some(Self::GlowBloom),
+            "bloom" | "glow" | "glow_bloom" | "post" => Some(Self::GlowBloom),
             "water" | "water_misc" => Some(Self::WaterMisc),
             "status" | "overview" => Some(Self::Status),
             _ => None,
@@ -173,7 +175,6 @@ pub struct ShaderOverlayState {
     pub frame_ms: f32,
     pub fps_accum_secs: f32,
     pub fps_accum_frames: u32,
-    pub was_tonemap_override: bool,
     pub win_x: f32,
     pub win_y: f32,
     pub win_w: f32,
@@ -201,7 +202,6 @@ impl Default for ShaderOverlayState {
             frame_ms: 0.0,
             fps_accum_secs: 0.0,
             fps_accum_frames: 0,
-            was_tonemap_override: false,
             win_x: 32.0,
             win_y: 28.0,
             win_w: 960.0,
@@ -227,11 +227,20 @@ impl ShaderOverlayState {
     }
 
     pub fn page_dirty(&self, page: PageId) -> bool {
+        let vp = &self.config.visual_preset;
+        let svp = &self.saved_config.visual_preset;
         match page {
-            PageId::Sky => self.config.sky != self.saved_config.sky,
-            PageId::Fog => self.config.fog != self.saved_config.fog,
+            PageId::Sky => self.config.sky != self.saved_config.sky || (vp.sky_saturation - svp.sky_saturation).abs() > 1e-4,
+            PageId::Fog => {
+                self.config.fog != self.saved_config.fog
+                    || (vp.fog_density - svp.fog_density).abs() > 1e-4
+                    || (vp.haze_density - svp.haze_density).abs() > 1e-4
+            }
             PageId::Shadows => self.config.bend_sss != self.saved_config.bend_sss,
-            PageId::Tonemapping => self.config.tonemapping != self.saved_config.tonemapping,
+            PageId::TimeOfDay => vp.lighting != svp.lighting,
+            PageId::VolumetricLight => (vp.shafts_strength - svp.shafts_strength).abs() > 1e-4,
+            PageId::Tonemapping => vp != svp,
+            PageId::GlowBloom => vp.is_stage2_post_dirty(svp),
             _ => false,
         }
     }
@@ -257,14 +266,51 @@ impl ShaderOverlayState {
     pub fn reset_page(&mut self, air_strength: Option<&mut AirStrengthSetting>) {
         let def = ShaderConfig::default();
         match self.active_page {
-            PageId::Sky => self.config.sky = def.sky,
-            PageId::Fog => self.config.fog = def.fog,
+            PageId::Sky => {
+                self.config.sky = def.sky;
+                self.config.visual_preset.sky_saturation = def.visual_preset.sky_saturation;
+            }
+            PageId::Fog => {
+                self.config.fog = def.fog;
+                self.config.visual_preset.fog_density = def.visual_preset.fog_density;
+                self.config.visual_preset.haze_density = def.visual_preset.haze_density;
+            }
             PageId::Shadows => self.config.bend_sss = def.bend_sss,
-            PageId::Tonemapping => self.config.tonemapping = def.tonemapping,
+            PageId::TimeOfDay => self.config.visual_preset.lighting = def.visual_preset.lighting,
+            PageId::Tonemapping => {
+                self.config.tonemapping = def.tonemapping;
+                let vp = &mut self.config.visual_preset;
+                let dvp = &def.visual_preset;
+                vp.enabled = dvp.enabled;
+                vp.curve = dvp.curve.clone();
+                vp.exposure = dvp.exposure;
+                vp.contrast = dvp.contrast;
+                vp.highlights = dvp.highlights;
+                vp.temperature = dvp.temperature;
+                vp.tint = dvp.tint;
+                vp.post_saturation = dvp.post_saturation;
+                vp.shadows = dvp.shadows;
+                vp.midtones = dvp.midtones;
+                vp.highlights_section = dvp.highlights_section;
+            }
+            PageId::GlowBloom => {
+                let vp = &mut self.config.visual_preset;
+                let dvp = &def.visual_preset;
+                vp.bloom_intensity = dvp.bloom_intensity;
+                vp.bloom_threshold = dvp.bloom_threshold;
+                vp.bloom_halation = dvp.bloom_halation;
+                vp.sharpening = dvp.sharpening;
+                vp.warmth = dvp.warmth;
+                vp.vignette = dvp.vignette;
+                vp.film_grain = dvp.film_grain;
+                vp.adapt_ev_bias = dvp.adapt_ev_bias;
+                vp.adapt_speed = dvp.adapt_speed;
+            }
             PageId::VolumetricLight => {
                 if let Some(air) = air_strength {
                     *air = AirStrengthSetting::default();
                 }
+                self.config.visual_preset.shafts_strength = def.visual_preset.shafts_strength;
             }
             _ => {}
         }
@@ -277,6 +323,7 @@ impl ShaderOverlayState {
         self.config.fog = def.fog;
         self.config.bend_sss = def.bend_sss;
         self.config.tonemapping = def.tonemapping;
+        self.config.visual_preset = def.visual_preset;
         if let Some(air) = air_strength {
             *air = AirStrengthSetting::default();
         }
@@ -347,11 +394,10 @@ impl Plugin for ShaderOverlayPlugin {
             )
             .add_systems(
                 Update,
-                (update_fps_stats, ui::update_overlay_ui, sync_live_tuning).chain(),
-            )
-            .add_systems(
-                PostUpdate,
-                apply_tonemap_override.after(crate::tone_presets::apply_preset),
+                (update_fps_stats, ui::update_overlay_ui, sync_live_tuning)
+                    .chain()
+                    .before(crate::imagespace::update_grade)
+                    .before(crate::sky::update_sky),
             );
     }
 }
@@ -367,19 +413,21 @@ fn load_overlay_font(
     }
 }
 
+type OverlayMenuFlags<'w> = (
+    Option<Res<'w, MainMenu>>,
+    Option<Res<'w, Console>>,
+    Option<Res<'w, Paused>>,
+    Option<Res<'w, ActiveMenu>>,
+    Option<Res<'w, KeyboardCapture>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn handle_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     mut typed: MessageReader<KeyboardInput>,
     mut state: ResMut<ShaderOverlayState>,
     mut capture: ResMut<OverlayCapture>,
-    menu_flags: (
-        Option<Res<MainMenu>>,
-        Option<Res<Console>>,
-        Option<Res<Paused>>,
-        Option<Res<ActiveMenu>>,
-        Option<Res<KeyboardCapture>>,
-    ),
+    menu_flags: OverlayMenuFlags<'_>,
 ) {
     state.closed_this_frame = false;
     let (main_menu, console, paused, active_menu, external_kb) = menu_flags;
@@ -479,41 +527,20 @@ fn sync_live_tuning(
     mut bend: ResMut<BendTuning>,
     mut fog: ResMut<FogTuning>,
     mut sky: ResMut<SkyTuning>,
+    mut presets: Option<ResMut<TonePresets>>,
 ) {
     bend.set_if_neq(state.config.bend_sss.into());
     fog.set_if_neq(state.config.fog.into());
     sky.set_if_neq(state.config.sky.into());
-}
-
-fn apply_tonemap_override(
-    mut state: ResMut<ShaderOverlayState>,
-    presets: Res<TonePresets>,
-    mut cams: Query<&mut ColorGrading, With<FlyCam>>,
-) {
-    let tm = state.config.tonemapping;
-    if tm.enabled {
-        let mut want = presets.active_preset().grading();
-        want.global.exposure = tm.exposure;
-        want.global.post_saturation = tm.saturation;
-        for section in [&mut want.shadows, &mut want.midtones, &mut want.highlights] {
-            section.contrast = tm.contrast;
-            section.gamma = tm.gamma;
+    if let Some(ref mut tp) = presets {
+        let want: Option<TonePreset> = if state.config.visual_preset.enabled {
+            Some(state.config.visual_preset.to_tone_preset())
+        } else {
+            None
+        };
+        if tp.as_ref().live_override != want {
+            tp.set_live_override(want);
         }
-        want.highlights.gain = 1.0 - HIGHLIGHTS_GAIN_DROP * tm.highlights;
-        for mut grading in &mut cams {
-            if *grading != want {
-                *grading = want.clone();
-            }
-        }
-        state.was_tonemap_override = true;
-    } else if state.was_tonemap_override {
-        let base = presets.active_preset().grading();
-        for mut grading in &mut cams {
-            if *grading != base {
-                *grading = base.clone();
-            }
-        }
-        state.was_tonemap_override = false;
     }
 }
 
