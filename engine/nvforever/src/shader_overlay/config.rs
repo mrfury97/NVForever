@@ -20,6 +20,39 @@ pub const BEND_CONTRAST_RANGE: (f32, f32) = (0.0, 4.0);
 pub const FOG_DENSITY_RANGE: (f32, f32) = (0.0, 2.0);
 pub const FOG_POWER_RANGE: (f32, f32) = (0.25, 2.5);
 pub const SKY_BRIGHTNESS_RANGE: (f32, f32) = (0.2, 2.5);
+pub const TEXT_SCALE_RANGE: (f32, f32) = (0.75, 1.5);
+pub const SIDEBAR_WIDTH_RANGE: (f32, f32) = (160.0, 420.0);
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct StyleConfig {
+    pub skin: String,
+    pub text_scale: f32,
+    pub sidebar_width: f32,
+}
+
+impl Default for StyleConfig {
+    fn default() -> Self {
+        Self {
+            skin: "Default".to_string(),
+            text_scale: 1.0,
+            sidebar_width: 260.0,
+        }
+    }
+}
+
+fn sanitize_skin_name(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|&c| c >= ' ' && c != '"' && c != '\\' && c != '\n' && c != '\r')
+        .take(48)
+        .collect();
+    if clean.trim().is_empty() {
+        "Default".to_string()
+    } else {
+        clean.trim().to_string()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default)]
@@ -128,9 +161,10 @@ impl From<SkyConfig> for SkyTuning {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ShaderConfig {
+    pub style: StyleConfig,
     pub tonemapping: TonemappingConfig,
     pub bend_sss: BendSssConfig,
     pub fog: FogConfig,
@@ -162,6 +196,11 @@ impl ShaderConfig {
 
         let ds = SkyConfig::default();
         self.sky.brightness = sanitize_f32(self.sky.brightness, ds.brightness, SKY_BRIGHTNESS_RANGE);
+
+        let st = StyleConfig::default();
+        self.style.skin = sanitize_skin_name(&self.style.skin);
+        self.style.text_scale = sanitize_f32(self.style.text_scale, st.text_scale, TEXT_SCALE_RANGE);
+        self.style.sidebar_width = sanitize_f32(self.style.sidebar_width, st.sidebar_width, SIDEBAR_WIDTH_RANGE);
     }
 
     pub fn from_toml(text: &str) -> Result<Self, String> {
@@ -171,11 +210,15 @@ impl ShaderConfig {
     }
 
     pub fn to_toml(&self) -> String {
-        let mut c = *self;
+        let mut c = self.clone();
         c.clamp_all();
         format!(
             "# NVForever live shader overlay settings (toggle overlay with O in game)\n\
              # Safe to edit or delete; missing keys fall back to defaults.\n\n\
+             [style]\n\
+             skin = \"{}\"\n\
+             text_scale = {:.2}\n\
+             sidebar_width = {:.1}\n\n\
              [tonemapping]\n\
              enabled = {}\n\
              exposure = {:.4}\n\
@@ -194,6 +237,9 @@ impl ShaderConfig {
              power_scale = {:.4}\n\n\
              [sky]\n\
              brightness = {:.4}\n",
+            c.style.skin,
+            c.style.text_scale,
+            c.style.sidebar_width,
             c.tonemapping.enabled,
             c.tonemapping.exposure,
             c.tonemapping.contrast,
@@ -248,6 +294,9 @@ mod tests {
     #[test]
     fn round_trip_preserves_values_within_bounds() {
         let mut cfg = ShaderConfig::default();
+        cfg.style.skin = "Pip-Boy".to_string();
+        cfg.style.text_scale = 1.1;
+        cfg.style.sidebar_width = 280.0;
         cfg.tonemapping.enabled = true;
         cfg.tonemapping.exposure = 0.75;
         cfg.tonemapping.contrast = 1.15;
@@ -264,6 +313,9 @@ mod tests {
         cfg.sky.brightness = 1.35;
 
         let reparsed = ShaderConfig::from_toml(&cfg.to_toml()).expect("valid toml");
+        assert_eq!(reparsed.style.skin, "Pip-Boy");
+        assert!((reparsed.style.text_scale - 1.1).abs() < 1e-3);
+        assert!((reparsed.style.sidebar_width - 280.0).abs() < 1e-2);
         assert!((reparsed.tonemapping.exposure - cfg.tonemapping.exposure).abs() < 1e-4);
         assert_eq!(reparsed.tonemapping.enabled, true);
         assert_eq!(reparsed.bend_sss.sample_multiplier, 2);
