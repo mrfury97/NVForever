@@ -39,6 +39,7 @@ pub(super) struct DropdownHost;
 pub(super) enum OverlayNode {
     Root,
     SidebarPanel,
+    Dropdown,
     SliderThumb(SliderKey),
     ToggleKnob(ToggleKey),
 }
@@ -407,6 +408,8 @@ pub(super) fn update_overlay_ui(
         cache.last_search.clear();
         cache.last_open = false;
         cache.last_dropdown = None;
+        // Deferred commands flush at frame end: wait one frame before populating child hosts.
+        return;
     }
 
     // Show overlay root (dropdown visibility handled below).
@@ -836,6 +839,13 @@ pub(super) fn update_overlay_ui(
             OverlayNode::SidebarPanel => {
                 node.width = Val::Px(state.config.style.sidebar_width);
             }
+            OverlayNode::Dropdown => {
+                node.left = Val::Px(match state.open_dropdown {
+                    Some(MenuDrop::View) => 46.0 * metrics.scale,
+                    Some(MenuDrop::Help) => 88.0 * metrics.scale,
+                    _ => 8.0,
+                });
+            }
             OverlayNode::SliderThumb(skey) => {
                 let (lo, hi, _, _) = skey.bounds();
                 let v = skey.read(&state.config, game_res.1.as_deref());
@@ -1151,6 +1161,7 @@ fn spawn_overlay_shell(
                             column_gap: Val::Px(5.0),
                             ..default()
                         },
+                        if state.dirty() { Visibility::Inherited } else { Visibility::Hidden },
                     ))
                     .with_children(|u| {
                         u.spawn((
@@ -1252,6 +1263,7 @@ fn spawn_overlay_shell(
                                 ..default()
                             },
                             BackgroundColor(pal.button),
+                            if state.search.is_empty() { Visibility::Hidden } else { Visibility::Inherited },
                             children![txt("x", metrics.font_px, pal.text, fref)],
                         ));
                     });
@@ -1359,6 +1371,7 @@ fn spawn_overlay_shell(
                     .with_children(|right| {
                         right.spawn((
                             OverlayVis::UnsavedStatus,
+                            if state.dirty() { Visibility::Inherited } else { Visibility::Hidden },
                             txt("/!\\ Unsaved changes", metrics.font_px * 0.92, pal.warn_amber, fref),
                         ));
                         right.spawn((
@@ -1381,6 +1394,7 @@ fn spawn_overlay_shell(
             // 5. Floating Dropdown Popup Anchor
             root.spawn((
                 DropdownHost,
+                OverlayNode::Dropdown,
                 OverlayVis::Dropdown,
                 GlobalZIndex(Z_POPUP),
                 FocusPolicy::Block,
@@ -2132,11 +2146,44 @@ mod tests {
             .expect("content host populated");
         assert!(!ct_children.is_empty());
 
-        // Switching skin at runtime rebuilds cleanly without ECS conflicts.
+        // Switching skin at runtime respawns the shell and repopulates both hosts cleanly.
         app.world_mut().resource_mut::<ShaderOverlayState>().config.style.skin = "Pip-Boy".into();
         app.update();
         app.update();
+        assert_eq!(app.world_mut().query::<&OverlayRoot>().iter(app.world()).count(), 1);
+        let sb_children = app
+            .world_mut()
+            .query_filtered::<&Children, With<SidebarHost>>()
+            .single(app.world())
+            .expect("sidebar host populated after skin switch");
+        assert!(!sb_children.is_empty());
+        let ct_children = app
+            .world_mut()
+            .query_filtered::<&Children, With<ContentHost>>()
+            .single(app.world())
+            .expect("content host populated after skin switch");
+        assert!(!ct_children.is_empty());
+
+        // Scaling text while a dropdown is open also repopulates sidebar, content, and dropdown cleanly.
+        {
+            let mut st = app.world_mut().resource_mut::<ShaderOverlayState>();
+            st.config.style.text_scale = 1.2;
+            st.open_dropdown = Some(MenuDrop::View);
+        }
+        app.update();
         app.update();
         assert_eq!(app.world_mut().query::<&OverlayRoot>().iter(app.world()).count(), 1);
+        let dd_children = app
+            .world_mut()
+            .query_filtered::<&Children, With<DropdownHost>>()
+            .single(app.world())
+            .expect("dropdown host populated after scale change");
+        assert!(!dd_children.is_empty());
+        let ct_children = app
+            .world_mut()
+            .query_filtered::<&Children, With<ContentHost>>()
+            .single(app.world())
+            .expect("content host populated after scale change");
+        assert!(!ct_children.is_empty());
     }
 }
