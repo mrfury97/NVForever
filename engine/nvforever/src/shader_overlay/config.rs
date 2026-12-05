@@ -6,6 +6,7 @@ use crate::bend_shadows::{
     DEFAULT_SURFACE_THICKNESS,
 };
 use crate::fog::FogTuning;
+use crate::pbr_dof::PbrDofTuning;
 use crate::sky::SkyTuning;
 use crate::tone_presets::{
     AdaptationPreset, AtmospherePreset, BloomPreset, LightingPreset, LightingSlot, PostPreset,
@@ -29,6 +30,30 @@ pub const BEND_CONTRAST_RANGE: (f32, f32) = (0.0, 4.0);
 pub const FOG_DENSITY_RANGE: (f32, f32) = (0.0, 2.0);
 pub const FOG_POWER_RANGE: (f32, f32) = (0.25, 2.5);
 pub const SKY_BRIGHTNESS_RANGE: (f32, f32) = (0.2, 2.5);
+pub const DOF_APERTURE_RANGE: (f32, f32) = (1.0, 16.0);
+pub const DOF_FOCAL_LENGTH_RANGE: (f32, f32) = (18.0, 200.0);
+pub const DOF_SENSOR_SIZE_RANGE: (f32, f32) = (8.0, 70.0);
+pub const DOF_CROP_FACTOR_RANGE: (f32, f32) = (0.5, 3.0);
+pub const DOF_MAX_BLUR_RANGE: (f32, f32) = (4.0, 40.0);
+pub const DOF_BLUR_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
+pub const DOF_MANUAL_FOCUS_RANGE: (f32, f32) = (0.0, 200.0);
+pub const DOF_FOCUS_SPEED_RANGE: (f32, f32) = (0.02, 2.0);
+pub const DOF_FOCUS_DEADBAND_RANGE: (f32, f32) = (0.0, 0.15);
+pub const DOF_ROTATION_RANGE: (f32, f32) = (-180.0, 180.0);
+pub const DOF_ANAMORPHIC_RANGE: (f32, f32) = (1.0, 2.0);
+pub const DOF_DISTORTION_RANGE: (f32, f32) = (-0.5, 0.5);
+pub const DOF_SPHERICAL_RANGE: (f32, f32) = (-1.0, 1.0);
+pub const DOF_HIGHLIGHT_RANGE: (f32, f32) = (0.0, 2.0);
+pub const DOF_SCATTER_THRESH_RANGE: (f32, f32) = (0.4, 4.0);
+pub const DOF_SCATTER_INTENS_RANGE: (f32, f32) = (0.0, 3.0);
+pub const DOF_SPRITES_RANGE: (u32, u32) = (256, 16_384);
+pub const DOF_TEMPORAL_RANGE: (f32, f32) = (0.0, 0.95);
+pub const DOF_ADS_APERTURE_RANGE: (f32, f32) = (0.35, 2.0);
+pub const DOF_ADS_CLEAR_RANGE: (f32, f32) = (0.05, 0.35);
+pub const DOF_PIPBOY_FOCUS_RANGE: (f32, f32) = (0.25, 2.0);
+pub const DOF_DISTANT_START_RANGE: (f32, f32) = (2000.0, 80_000.0);
+pub const DOF_DISTANT_END_RANGE: (f32, f32) = (10_000.0, 250_000.0);
+pub const DOF_DISTANT_STRENGTH_RANGE: (f32, f32) = (0.0, 4.0);
 pub const TEXT_SCALE_RANGE: (f32, f32) = (0.75, 1.5);
 pub const SIDEBAR_WIDTH_RANGE: (f32, f32) = (160.0, 420.0);
 
@@ -433,6 +458,201 @@ impl VisualPresetConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PbrDofConfig {
+    pub enabled: bool,
+    pub quality: u32,
+    pub aperture: f32,
+    pub focal_length: f32,
+    pub sensor_size: f32,
+    pub crop_factor: f32,
+    pub lens_breathing: f32,
+    pub max_blur: f32,
+    pub near_blur: f32,
+    pub far_blur: f32,
+    pub manual_focus: f32,
+    pub focus_speed: f32,
+    pub focus_deadband: f32,
+    pub bokeh_blades: u32,
+    pub blade_curvature: f32,
+    pub aperture_rotation: f32,
+    pub anamorphic_squeeze: f32,
+    pub cat_eye: f32,
+    pub pupil_clipping: f32,
+    pub optical_vignetting: f32,
+    pub bokeh_distortion: f32,
+    pub spherical_aberration: f32,
+    pub chromatic_aberration: f32,
+    pub onion_ring: f32,
+    pub bokeh_highlight: f32,
+    pub scatter_enabled: bool,
+    pub scatter_threshold: f32,
+    pub scatter_intensity: f32,
+    pub scatter_max_sprites: u32,
+    pub diffraction: f32,
+    pub temporal_stability: f32,
+    pub weapon_blur: f32,
+    pub ads_aperture_scale: f32,
+    pub ads_weapon_blur: f32,
+    pub ads_clear_radius: f32,
+    pub pipboy_blur: f32,
+    pub pipboy_focus: f32,
+    pub dialogue_aperture: f32,
+    pub distant_blur: bool,
+    pub distant_blur_start: f32,
+    pub distant_blur_end: f32,
+    pub distant_blur_strength: f32,
+    pub debug_view: u32,
+}
+
+impl Default for PbrDofConfig {
+    fn default() -> Self {
+        let d = PbrDofTuning::default();
+        Self {
+            enabled: d.enabled,
+            quality: d.quality,
+            aperture: d.aperture,
+            focal_length: d.focal_length,
+            sensor_size: d.sensor_size,
+            crop_factor: d.crop_factor,
+            lens_breathing: d.lens_breathing,
+            max_blur: d.max_blur,
+            near_blur: d.near_blur,
+            far_blur: d.far_blur,
+            manual_focus: d.manual_focus,
+            focus_speed: d.focus_speed,
+            focus_deadband: d.focus_deadband,
+            bokeh_blades: d.bokeh_blades,
+            blade_curvature: d.blade_curvature,
+            aperture_rotation: d.aperture_rotation,
+            anamorphic_squeeze: d.anamorphic_squeeze,
+            cat_eye: d.cat_eye,
+            pupil_clipping: d.pupil_clipping,
+            optical_vignetting: d.optical_vignetting,
+            bokeh_distortion: d.bokeh_distortion,
+            spherical_aberration: d.spherical_aberration,
+            chromatic_aberration: d.chromatic_aberration,
+            onion_ring: d.onion_ring,
+            bokeh_highlight: d.bokeh_highlight,
+            scatter_enabled: d.scatter_enabled,
+            scatter_threshold: d.scatter_threshold,
+            scatter_intensity: d.scatter_intensity,
+            scatter_max_sprites: d.scatter_max_sprites,
+            diffraction: d.diffraction,
+            temporal_stability: d.temporal_stability,
+            weapon_blur: d.weapon_blur,
+            ads_aperture_scale: d.ads_aperture_scale,
+            ads_weapon_blur: d.ads_weapon_blur,
+            ads_clear_radius: d.ads_clear_radius,
+            pipboy_blur: d.pipboy_blur,
+            pipboy_focus: d.pipboy_focus,
+            dialogue_aperture: d.dialogue_aperture,
+            distant_blur: d.distant_blur,
+            distant_blur_start: d.distant_blur_start,
+            distant_blur_end: d.distant_blur_end,
+            distant_blur_strength: d.distant_blur_strength,
+            debug_view: d.debug_view,
+        }
+    }
+}
+
+impl From<PbrDofConfig> for PbrDofTuning {
+    fn from(c: PbrDofConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            quality: c.quality,
+            aperture: c.aperture,
+            focal_length: c.focal_length,
+            sensor_size: c.sensor_size,
+            crop_factor: c.crop_factor,
+            lens_breathing: c.lens_breathing,
+            max_blur: c.max_blur,
+            near_blur: c.near_blur,
+            far_blur: c.far_blur,
+            manual_focus: c.manual_focus,
+            focus_speed: c.focus_speed,
+            focus_deadband: c.focus_deadband,
+            bokeh_blades: c.bokeh_blades,
+            blade_curvature: c.blade_curvature,
+            aperture_rotation: c.aperture_rotation,
+            anamorphic_squeeze: c.anamorphic_squeeze,
+            cat_eye: c.cat_eye,
+            pupil_clipping: c.pupil_clipping,
+            optical_vignetting: c.optical_vignetting,
+            bokeh_distortion: c.bokeh_distortion,
+            spherical_aberration: c.spherical_aberration,
+            chromatic_aberration: c.chromatic_aberration,
+            onion_ring: c.onion_ring,
+            bokeh_highlight: c.bokeh_highlight,
+            scatter_enabled: c.scatter_enabled,
+            scatter_threshold: c.scatter_threshold,
+            scatter_intensity: c.scatter_intensity,
+            scatter_max_sprites: c.scatter_max_sprites,
+            diffraction: c.diffraction,
+            temporal_stability: c.temporal_stability,
+            weapon_blur: c.weapon_blur,
+            ads_aperture_scale: c.ads_aperture_scale,
+            ads_weapon_blur: c.ads_weapon_blur,
+            ads_clear_radius: c.ads_clear_radius,
+            pipboy_blur: c.pipboy_blur,
+            pipboy_focus: c.pipboy_focus,
+            dialogue_aperture: c.dialogue_aperture,
+            distant_blur: c.distant_blur,
+            distant_blur_start: c.distant_blur_start,
+            distant_blur_end: c.distant_blur_end,
+            distant_blur_strength: c.distant_blur_strength,
+            debug_view: c.debug_view,
+        }
+    }
+}
+
+impl PbrDofConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.quality = self.quality.min(2);
+        self.aperture = sanitize_f32(self.aperture, d.aperture, DOF_APERTURE_RANGE);
+        self.focal_length = sanitize_f32(self.focal_length, d.focal_length, DOF_FOCAL_LENGTH_RANGE);
+        self.sensor_size = sanitize_f32(self.sensor_size, d.sensor_size, DOF_SENSOR_SIZE_RANGE);
+        self.crop_factor = sanitize_f32(self.crop_factor, d.crop_factor, DOF_CROP_FACTOR_RANGE);
+        self.lens_breathing = sanitize_f32(self.lens_breathing, d.lens_breathing, (0.0, 1.0));
+        self.max_blur = sanitize_f32(self.max_blur, d.max_blur, DOF_MAX_BLUR_RANGE);
+        self.near_blur = sanitize_f32(self.near_blur, d.near_blur, DOF_BLUR_SCALE_RANGE);
+        self.far_blur = sanitize_f32(self.far_blur, d.far_blur, DOF_BLUR_SCALE_RANGE);
+        self.manual_focus = sanitize_f32(self.manual_focus, d.manual_focus, DOF_MANUAL_FOCUS_RANGE);
+        self.focus_speed = sanitize_f32(self.focus_speed, d.focus_speed, DOF_FOCUS_SPEED_RANGE);
+        self.focus_deadband = sanitize_f32(self.focus_deadband, d.focus_deadband, DOF_FOCUS_DEADBAND_RANGE);
+        self.bokeh_blades = if self.bokeh_blades < 5 { 0 } else { self.bokeh_blades.min(9) };
+        self.blade_curvature = sanitize_f32(self.blade_curvature, d.blade_curvature, (0.0, 1.0));
+        self.aperture_rotation = sanitize_f32(self.aperture_rotation, d.aperture_rotation, DOF_ROTATION_RANGE);
+        self.anamorphic_squeeze = sanitize_f32(self.anamorphic_squeeze, d.anamorphic_squeeze, DOF_ANAMORPHIC_RANGE);
+        self.cat_eye = sanitize_f32(self.cat_eye, d.cat_eye, (0.0, 1.0));
+        self.pupil_clipping = sanitize_f32(self.pupil_clipping, d.pupil_clipping, (0.0, 1.0));
+        self.optical_vignetting = sanitize_f32(self.optical_vignetting, d.optical_vignetting, (0.0, 1.0));
+        self.bokeh_distortion = sanitize_f32(self.bokeh_distortion, d.bokeh_distortion, DOF_DISTORTION_RANGE);
+        self.spherical_aberration = sanitize_f32(self.spherical_aberration, d.spherical_aberration, DOF_SPHERICAL_RANGE);
+        self.chromatic_aberration = sanitize_f32(self.chromatic_aberration, d.chromatic_aberration, (0.0, 1.0));
+        self.onion_ring = sanitize_f32(self.onion_ring, d.onion_ring, (0.0, 1.0));
+        self.bokeh_highlight = sanitize_f32(self.bokeh_highlight, d.bokeh_highlight, DOF_HIGHLIGHT_RANGE);
+        self.scatter_threshold = sanitize_f32(self.scatter_threshold, d.scatter_threshold, DOF_SCATTER_THRESH_RANGE);
+        self.scatter_intensity = sanitize_f32(self.scatter_intensity, d.scatter_intensity, DOF_SCATTER_INTENS_RANGE);
+        self.scatter_max_sprites = self.scatter_max_sprites.clamp(DOF_SPRITES_RANGE.0, DOF_SPRITES_RANGE.1);
+        self.diffraction = sanitize_f32(self.diffraction, d.diffraction, (0.0, 1.0));
+        self.temporal_stability = sanitize_f32(self.temporal_stability, d.temporal_stability, DOF_TEMPORAL_RANGE);
+        self.weapon_blur = sanitize_f32(self.weapon_blur, d.weapon_blur, (0.0, 1.0));
+        self.ads_aperture_scale = sanitize_f32(self.ads_aperture_scale, d.ads_aperture_scale, DOF_ADS_APERTURE_RANGE);
+        self.ads_weapon_blur = sanitize_f32(self.ads_weapon_blur, d.ads_weapon_blur, (0.0, 1.0));
+        self.ads_clear_radius = sanitize_f32(self.ads_clear_radius, d.ads_clear_radius, DOF_ADS_CLEAR_RANGE);
+        self.pipboy_blur = sanitize_f32(self.pipboy_blur, d.pipboy_blur, DOF_BLUR_SCALE_RANGE);
+        self.pipboy_focus = sanitize_f32(self.pipboy_focus, d.pipboy_focus, DOF_PIPBOY_FOCUS_RANGE);
+        self.dialogue_aperture = sanitize_f32(self.dialogue_aperture, d.dialogue_aperture, DOF_APERTURE_RANGE);
+        self.distant_blur_start = sanitize_f32(self.distant_blur_start, d.distant_blur_start, DOF_DISTANT_START_RANGE);
+        self.distant_blur_end = sanitize_f32(self.distant_blur_end, d.distant_blur_end, DOF_DISTANT_END_RANGE).max(self.distant_blur_start + 1000.0);
+        self.distant_blur_strength = sanitize_f32(self.distant_blur_strength, d.distant_blur_strength, DOF_DISTANT_STRENGTH_RANGE);
+        self.debug_view = self.debug_view.min(12);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ShaderConfig {
@@ -442,6 +662,7 @@ pub struct ShaderConfig {
     pub bend_sss: BendSssConfig,
     pub fog: FogConfig,
     pub sky: SkyConfig,
+    pub depth_of_field: PbrDofConfig,
 }
 
 fn sanitize_f32(v: f32, default: f32, (lo, hi): (f32, f32)) -> f32 {
@@ -471,6 +692,7 @@ impl ShaderConfig {
         self.sky.brightness = sanitize_f32(self.sky.brightness, ds.brightness, SKY_BRIGHTNESS_RANGE);
 
         self.visual_preset.clamp_all();
+        self.depth_of_field.clamp_all();
 
         let st = StyleConfig::default();
         self.style.skin = sanitize_skin_name(&self.style.skin);
@@ -520,6 +742,63 @@ impl ShaderConfig {
                 s.saturation, s.gamma, s.gain, s.lift
             )
         };
+        let d = &c.depth_of_field;
+        let dof_toml = format!(
+            "\n[depth_of_field]\n\
+             enabled = {}\n\
+             quality = {}\n\
+             aperture = {:.4}\n\
+             focal_length = {:.2}\n\
+             sensor_size = {:.2}\n\
+             crop_factor = {:.4}\n\
+             lens_breathing = {:.4}\n\
+             max_blur = {:.2}\n\
+             near_blur = {:.4}\n\
+             far_blur = {:.4}\n\
+             manual_focus = {:.2}\n\
+             focus_speed = {:.4}\n\
+             focus_deadband = {:.4}\n\
+             bokeh_blades = {}\n\
+             blade_curvature = {:.4}\n\
+             aperture_rotation = {:.2}\n\
+             anamorphic_squeeze = {:.4}\n\
+             cat_eye = {:.4}\n\
+             pupil_clipping = {:.4}\n\
+             optical_vignetting = {:.4}\n\
+             bokeh_distortion = {:.4}\n\
+             spherical_aberration = {:.4}\n\
+             chromatic_aberration = {:.4}\n\
+             onion_ring = {:.4}\n\
+             bokeh_highlight = {:.4}\n\
+             scatter_enabled = {}\n\
+             scatter_threshold = {:.4}\n\
+             scatter_intensity = {:.4}\n\
+             scatter_max_sprites = {}\n\
+             diffraction = {:.4}\n\
+             temporal_stability = {:.4}\n\
+             weapon_blur = {:.4}\n\
+             ads_aperture_scale = {:.4}\n\
+             ads_weapon_blur = {:.4}\n\
+             ads_clear_radius = {:.4}\n\
+             pipboy_blur = {:.4}\n\
+             pipboy_focus = {:.4}\n\
+             dialogue_aperture = {:.4}\n\
+             distant_blur = {}\n\
+             distant_blur_start = {:.1}\n\
+             distant_blur_end = {:.1}\n\
+             distant_blur_strength = {:.4}\n\
+             debug_view = {}\n",
+            d.enabled, d.quality, d.aperture, d.focal_length, d.sensor_size, d.crop_factor,
+            d.lens_breathing, d.max_blur, d.near_blur, d.far_blur, d.manual_focus, d.focus_speed,
+            d.focus_deadband, d.bokeh_blades, d.blade_curvature, d.aperture_rotation,
+            d.anamorphic_squeeze, d.cat_eye, d.pupil_clipping, d.optical_vignetting,
+            d.bokeh_distortion, d.spherical_aberration, d.chromatic_aberration, d.onion_ring,
+            d.bokeh_highlight, d.scatter_enabled, d.scatter_threshold, d.scatter_intensity,
+            d.scatter_max_sprites, d.diffraction, d.temporal_stability, d.weapon_blur,
+            d.ads_aperture_scale, d.ads_weapon_blur, d.ads_clear_radius, d.pipboy_blur,
+            d.pipboy_focus, d.dialogue_aperture, d.distant_blur, d.distant_blur_start,
+            d.distant_blur_end, d.distant_blur_strength, d.debug_view,
+        );
         format!(
             "# NVForever live shader overlay settings (toggle overlay with O in game)\n\
              # Safe to edit or delete; missing keys fall back to defaults.\n\n\
@@ -567,7 +846,7 @@ impl ShaderConfig {
              density_scale = {:.4}\n\
              power_scale = {:.4}\n\n\
              [sky]\n\
-             brightness = {:.4}\n",
+             brightness = {:.4}\n{}",
             c.style.skin,
             c.style.text_scale,
             c.style.sidebar_width,
@@ -613,6 +892,7 @@ impl ShaderConfig {
             c.fog.density_scale,
             c.fog.power_scale,
             c.sky.brightness,
+            dof_toml,
         )
     }
 }
@@ -733,6 +1013,21 @@ brightness = 0.01
         assert!((reparsed.visual_preset.bloom_halation - 0.3).abs() < 1e-4);
         assert!((reparsed.visual_preset.vignette - 0.2).abs() < 1e-4);
         assert!((reparsed.visual_preset.adapt_ev_bias + 0.25).abs() < 1e-4);
+
+        let mut dof_cfg = ShaderConfig::default();
+        dof_cfg.depth_of_field.enabled = true;
+        dof_cfg.depth_of_field.quality = 2;
+        dof_cfg.depth_of_field.aperture = 1.8;
+        dof_cfg.depth_of_field.bokeh_blades = 8;
+        dof_cfg.depth_of_field.anamorphic_squeeze = 1.33;
+        dof_cfg.depth_of_field.debug_view = 8;
+        let reparsed_dof = ShaderConfig::from_toml(&dof_cfg.to_toml()).expect("valid dof toml");
+        assert!(reparsed_dof.depth_of_field.enabled);
+        assert_eq!(reparsed_dof.depth_of_field.quality, 2);
+        assert!((reparsed_dof.depth_of_field.aperture - 1.8).abs() < 1e-4);
+        assert_eq!(reparsed_dof.depth_of_field.bokeh_blades, 8);
+        assert!((reparsed_dof.depth_of_field.anamorphic_squeeze - 1.33).abs() < 1e-4);
+        assert_eq!(reparsed_dof.depth_of_field.debug_view, 8);
         assert!((reparsed.visual_preset.lighting.day.sun - 1.25).abs() < 1e-4);
         assert!((reparsed.visual_preset.lighting.night.ambient - 0.65).abs() < 1e-4);
         assert!((reparsed.visual_preset.fog_density - 1.4).abs() < 1e-4);

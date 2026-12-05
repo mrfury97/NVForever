@@ -153,6 +153,7 @@ mod lights;
 mod photo_lights;
 mod physical_ibl;
 mod tone_presets;
+mod pbr_dof;
 mod limbs;
 mod lips;
 mod memory_budget;
@@ -2392,6 +2393,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // without the row.
     .add_plugins(physical_ibl::PhysicalIblPlugin)
     .add_plugins(tone_presets::TonePresetsPlugin)
+    .add_plugins(pbr_dof::PbrDofPlugin)
     .add_plugins(shader_overlay::ShaderOverlayPlugin)
     .add_plugins(sun_visibility::SunVisibilityPlugin)
     // The ambient occlusion's shader for the lighting (imported only under its def).

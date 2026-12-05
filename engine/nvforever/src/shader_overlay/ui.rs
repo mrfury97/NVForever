@@ -3,8 +3,15 @@
 
 use super::config::{
     self, LightingSlotConfig, SectionGradeConfig, VisualPresetConfig, BEND_BILINEAR_RANGE,
-    BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE, BEND_THICKNESS_RANGE, FOG_DENSITY_RANGE,
-    FOG_POWER_RANGE, SIDEBAR_WIDTH_RANGE, SKY_BRIGHTNESS_RANGE, TEXT_SCALE_RANGE,
+    BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE, BEND_THICKNESS_RANGE, DOF_ADS_APERTURE_RANGE,
+    DOF_ADS_CLEAR_RANGE, DOF_ANAMORPHIC_RANGE, DOF_APERTURE_RANGE, DOF_BLUR_SCALE_RANGE,
+    DOF_CROP_FACTOR_RANGE, DOF_DISTANT_END_RANGE, DOF_DISTANT_START_RANGE,
+    DOF_DISTANT_STRENGTH_RANGE, DOF_DISTORTION_RANGE, DOF_FOCAL_LENGTH_RANGE,
+    DOF_FOCUS_DEADBAND_RANGE, DOF_FOCUS_SPEED_RANGE, DOF_HIGHLIGHT_RANGE, DOF_MANUAL_FOCUS_RANGE,
+    DOF_MAX_BLUR_RANGE, DOF_PIPBOY_FOCUS_RANGE, DOF_ROTATION_RANGE, DOF_SCATTER_INTENS_RANGE,
+    DOF_SCATTER_THRESH_RANGE, DOF_SENSOR_SIZE_RANGE, DOF_SPHERICAL_RANGE, DOF_SPRITES_RANGE,
+    DOF_TEMPORAL_RANGE, FOG_DENSITY_RANGE, FOG_POWER_RANGE, SIDEBAR_WIDTH_RANGE,
+    SKY_BRIGHTNESS_RANGE, TEXT_SCALE_RANGE,
 };
 use super::skin::{Palette, BUILT_IN_SKINS};
 use super::{
@@ -134,6 +141,9 @@ pub(super) enum ToggleKey {
     PresetBypass,
     TonemapEnable,
     BendDebug,
+    PbrDofEnable,
+    PbrDofScatter,
+    PbrDofDistantBlur,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -145,6 +155,8 @@ pub(super) enum ChoiceKey {
     AoLevel,
     TonemapPreset,
     TonemapCurve,
+    PbrDofQuality,
+    PbrDofDebugView,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -215,6 +227,44 @@ pub(super) enum SliderKey {
     AdaptEvBias,
     AdaptSpeed,
     Lighting(LightingPeriod, LightingField),
+    DofAperture,
+    DofFocalLength,
+    DofSensorSize,
+    DofCropFactor,
+    DofLensBreathing,
+    DofMaxBlur,
+    DofNearBlur,
+    DofFarBlur,
+    DofManualFocus,
+    DofFocusSpeed,
+    DofFocusDeadband,
+    DofBokehBlades,
+    DofBladeCurvature,
+    DofApertureRotation,
+    DofAnamorphicSqueeze,
+    DofCatEye,
+    DofPupilClipping,
+    DofOpticalVignetting,
+    DofBokehDistortion,
+    DofSphericalAberration,
+    DofChromaticAberration,
+    DofOnionRing,
+    DofBokehHighlight,
+    DofScatterThreshold,
+    DofScatterIntensity,
+    DofScatterMaxSprites,
+    DofDiffraction,
+    DofTemporalStability,
+    DofWeaponBlur,
+    DofAdsApertureScale,
+    DofAdsWeaponBlur,
+    DofAdsClearRadius,
+    DofPipBoyBlur,
+    DofPipBoyFocus,
+    DofDialogueAperture,
+    DofDistantStart,
+    DofDistantEnd,
+    DofDistantStrength,
 }
 
 fn section_ref(cfg: &VisualPresetConfig, slot: SectionSlot) -> &SectionGradeConfig {
@@ -287,6 +337,34 @@ impl SliderKey {
             Self::AdaptSpeed => (ADAPT_SPEED_RANGE.0, ADAPT_SPEED_RANGE.1, 0.05, false),
             Self::Lighting(_, LightingField::Ao) => (AO_SCALE_RANGE.0, AO_SCALE_RANGE.1, 0.05, false),
             Self::Lighting(_, _) => (LIGHTING_SCALE_RANGE.0, LIGHTING_SCALE_RANGE.1, 0.05, false),
+            Self::DofAperture | Self::DofDialogueAperture => (DOF_APERTURE_RANGE.0, DOF_APERTURE_RANGE.1, 0.1, false),
+            Self::DofFocalLength => (DOF_FOCAL_LENGTH_RANGE.0, DOF_FOCAL_LENGTH_RANGE.1, 1.0, false),
+            Self::DofSensorSize => (DOF_SENSOR_SIZE_RANGE.0, DOF_SENSOR_SIZE_RANGE.1, 0.5, false),
+            Self::DofCropFactor => (DOF_CROP_FACTOR_RANGE.0, DOF_CROP_FACTOR_RANGE.1, 0.05, false),
+            Self::DofLensBreathing | Self::DofBladeCurvature | Self::DofCatEye | Self::DofPupilClipping
+            | Self::DofOpticalVignetting | Self::DofChromaticAberration | Self::DofOnionRing
+            | Self::DofDiffraction | Self::DofWeaponBlur | Self::DofAdsWeaponBlur => (0.0, 1.0, 0.05, false),
+            Self::DofMaxBlur => (DOF_MAX_BLUR_RANGE.0, DOF_MAX_BLUR_RANGE.1, 0.5, false),
+            Self::DofNearBlur | Self::DofFarBlur | Self::DofPipBoyBlur => (DOF_BLUR_SCALE_RANGE.0, DOF_BLUR_SCALE_RANGE.1, 0.05, false),
+            Self::DofManualFocus => (DOF_MANUAL_FOCUS_RANGE.0, DOF_MANUAL_FOCUS_RANGE.1, 0.5, false),
+            Self::DofFocusSpeed => (DOF_FOCUS_SPEED_RANGE.0, DOF_FOCUS_SPEED_RANGE.1, 0.02, false),
+            Self::DofFocusDeadband => (DOF_FOCUS_DEADBAND_RANGE.0, DOF_FOCUS_DEADBAND_RANGE.1, 0.005, false),
+            Self::DofBokehBlades => (0.0, 9.0, 1.0, true),
+            Self::DofApertureRotation => (DOF_ROTATION_RANGE.0, DOF_ROTATION_RANGE.1, 5.0, false),
+            Self::DofAnamorphicSqueeze => (DOF_ANAMORPHIC_RANGE.0, DOF_ANAMORPHIC_RANGE.1, 0.05, false),
+            Self::DofBokehDistortion => (DOF_DISTORTION_RANGE.0, DOF_DISTORTION_RANGE.1, 0.05, false),
+            Self::DofSphericalAberration => (DOF_SPHERICAL_RANGE.0, DOF_SPHERICAL_RANGE.1, 0.05, false),
+            Self::DofBokehHighlight => (DOF_HIGHLIGHT_RANGE.0, DOF_HIGHLIGHT_RANGE.1, 0.05, false),
+            Self::DofScatterThreshold => (DOF_SCATTER_THRESH_RANGE.0, DOF_SCATTER_THRESH_RANGE.1, 0.05, false),
+            Self::DofScatterIntensity => (DOF_SCATTER_INTENS_RANGE.0, DOF_SCATTER_INTENS_RANGE.1, 0.05, false),
+            Self::DofScatterMaxSprites => (DOF_SPRITES_RANGE.0 as f32, DOF_SPRITES_RANGE.1 as f32, 256.0, true),
+            Self::DofTemporalStability => (DOF_TEMPORAL_RANGE.0, DOF_TEMPORAL_RANGE.1, 0.02, false),
+            Self::DofAdsApertureScale => (DOF_ADS_APERTURE_RANGE.0, DOF_ADS_APERTURE_RANGE.1, 0.05, false),
+            Self::DofAdsClearRadius => (DOF_ADS_CLEAR_RANGE.0, DOF_ADS_CLEAR_RANGE.1, 0.01, false),
+            Self::DofPipBoyFocus => (DOF_PIPBOY_FOCUS_RANGE.0, DOF_PIPBOY_FOCUS_RANGE.1, 0.05, false),
+            Self::DofDistantStart => (DOF_DISTANT_START_RANGE.0, DOF_DISTANT_START_RANGE.1, 1000.0, false),
+            Self::DofDistantEnd => (DOF_DISTANT_END_RANGE.0, DOF_DISTANT_END_RANGE.1, 2000.0, false),
+            Self::DofDistantStrength => (DOF_DISTANT_STRENGTH_RANGE.0, DOF_DISTANT_STRENGTH_RANGE.1, 0.05, false),
         }
     }
 
@@ -338,6 +416,44 @@ impl SliderKey {
                     LightingField::Ao => l.ao,
                 }
             }
+            Self::DofAperture => cfg.depth_of_field.aperture,
+            Self::DofFocalLength => cfg.depth_of_field.focal_length,
+            Self::DofSensorSize => cfg.depth_of_field.sensor_size,
+            Self::DofCropFactor => cfg.depth_of_field.crop_factor,
+            Self::DofLensBreathing => cfg.depth_of_field.lens_breathing,
+            Self::DofMaxBlur => cfg.depth_of_field.max_blur,
+            Self::DofNearBlur => cfg.depth_of_field.near_blur,
+            Self::DofFarBlur => cfg.depth_of_field.far_blur,
+            Self::DofManualFocus => cfg.depth_of_field.manual_focus,
+            Self::DofFocusSpeed => cfg.depth_of_field.focus_speed,
+            Self::DofFocusDeadband => cfg.depth_of_field.focus_deadband,
+            Self::DofBokehBlades => cfg.depth_of_field.bokeh_blades as f32,
+            Self::DofBladeCurvature => cfg.depth_of_field.blade_curvature,
+            Self::DofApertureRotation => cfg.depth_of_field.aperture_rotation,
+            Self::DofAnamorphicSqueeze => cfg.depth_of_field.anamorphic_squeeze,
+            Self::DofCatEye => cfg.depth_of_field.cat_eye,
+            Self::DofPupilClipping => cfg.depth_of_field.pupil_clipping,
+            Self::DofOpticalVignetting => cfg.depth_of_field.optical_vignetting,
+            Self::DofBokehDistortion => cfg.depth_of_field.bokeh_distortion,
+            Self::DofSphericalAberration => cfg.depth_of_field.spherical_aberration,
+            Self::DofChromaticAberration => cfg.depth_of_field.chromatic_aberration,
+            Self::DofOnionRing => cfg.depth_of_field.onion_ring,
+            Self::DofBokehHighlight => cfg.depth_of_field.bokeh_highlight,
+            Self::DofScatterThreshold => cfg.depth_of_field.scatter_threshold,
+            Self::DofScatterIntensity => cfg.depth_of_field.scatter_intensity,
+            Self::DofScatterMaxSprites => cfg.depth_of_field.scatter_max_sprites as f32,
+            Self::DofDiffraction => cfg.depth_of_field.diffraction,
+            Self::DofTemporalStability => cfg.depth_of_field.temporal_stability,
+            Self::DofWeaponBlur => cfg.depth_of_field.weapon_blur,
+            Self::DofAdsApertureScale => cfg.depth_of_field.ads_aperture_scale,
+            Self::DofAdsWeaponBlur => cfg.depth_of_field.ads_weapon_blur,
+            Self::DofAdsClearRadius => cfg.depth_of_field.ads_clear_radius,
+            Self::DofPipBoyBlur => cfg.depth_of_field.pipboy_blur,
+            Self::DofPipBoyFocus => cfg.depth_of_field.pipboy_focus,
+            Self::DofDialogueAperture => cfg.depth_of_field.dialogue_aperture,
+            Self::DofDistantStart => cfg.depth_of_field.distant_blur_start,
+            Self::DofDistantEnd => cfg.depth_of_field.distant_blur_end,
+            Self::DofDistantStrength => cfg.depth_of_field.distant_blur_strength,
         }
     }
 
@@ -454,6 +570,47 @@ impl SliderKey {
                     LightingField::Ao => l.ao = clamped,
                 }
             }
+            Self::DofAperture => cfg.depth_of_field.aperture = clamped,
+            Self::DofFocalLength => cfg.depth_of_field.focal_length = clamped,
+            Self::DofSensorSize => cfg.depth_of_field.sensor_size = clamped,
+            Self::DofCropFactor => cfg.depth_of_field.crop_factor = clamped,
+            Self::DofLensBreathing => cfg.depth_of_field.lens_breathing = clamped,
+            Self::DofMaxBlur => cfg.depth_of_field.max_blur = clamped,
+            Self::DofNearBlur => cfg.depth_of_field.near_blur = clamped,
+            Self::DofFarBlur => cfg.depth_of_field.far_blur = clamped,
+            Self::DofManualFocus => cfg.depth_of_field.manual_focus = clamped,
+            Self::DofFocusSpeed => cfg.depth_of_field.focus_speed = clamped,
+            Self::DofFocusDeadband => cfg.depth_of_field.focus_deadband = clamped,
+            Self::DofBokehBlades => {
+                let b = clamped as u32;
+                cfg.depth_of_field.bokeh_blades = if b < 5 { 0 } else { b.min(9) };
+            }
+            Self::DofBladeCurvature => cfg.depth_of_field.blade_curvature = clamped,
+            Self::DofApertureRotation => cfg.depth_of_field.aperture_rotation = clamped,
+            Self::DofAnamorphicSqueeze => cfg.depth_of_field.anamorphic_squeeze = clamped,
+            Self::DofCatEye => cfg.depth_of_field.cat_eye = clamped,
+            Self::DofPupilClipping => cfg.depth_of_field.pupil_clipping = clamped,
+            Self::DofOpticalVignetting => cfg.depth_of_field.optical_vignetting = clamped,
+            Self::DofBokehDistortion => cfg.depth_of_field.bokeh_distortion = clamped,
+            Self::DofSphericalAberration => cfg.depth_of_field.spherical_aberration = clamped,
+            Self::DofChromaticAberration => cfg.depth_of_field.chromatic_aberration = clamped,
+            Self::DofOnionRing => cfg.depth_of_field.onion_ring = clamped,
+            Self::DofBokehHighlight => cfg.depth_of_field.bokeh_highlight = clamped,
+            Self::DofScatterThreshold => cfg.depth_of_field.scatter_threshold = clamped,
+            Self::DofScatterIntensity => cfg.depth_of_field.scatter_intensity = clamped,
+            Self::DofScatterMaxSprites => cfg.depth_of_field.scatter_max_sprites = clamped as u32,
+            Self::DofDiffraction => cfg.depth_of_field.diffraction = clamped,
+            Self::DofTemporalStability => cfg.depth_of_field.temporal_stability = clamped,
+            Self::DofWeaponBlur => cfg.depth_of_field.weapon_blur = clamped,
+            Self::DofAdsApertureScale => cfg.depth_of_field.ads_aperture_scale = clamped,
+            Self::DofAdsWeaponBlur => cfg.depth_of_field.ads_weapon_blur = clamped,
+            Self::DofAdsClearRadius => cfg.depth_of_field.ads_clear_radius = clamped,
+            Self::DofPipBoyBlur => cfg.depth_of_field.pipboy_blur = clamped,
+            Self::DofPipBoyFocus => cfg.depth_of_field.pipboy_focus = clamped,
+            Self::DofDialogueAperture => cfg.depth_of_field.dialogue_aperture = clamped,
+            Self::DofDistantStart => cfg.depth_of_field.distant_blur_start = clamped,
+            Self::DofDistantEnd => cfg.depth_of_field.distant_blur_end = clamped,
+            Self::DofDistantStrength => cfg.depth_of_field.distant_blur_strength = clamped,
         }
     }
 
@@ -484,6 +641,19 @@ impl SliderKey {
             Self::AirStrength => format!("{:.0}%", v * 100.0),
             Self::TonemapExposure | Self::AdaptEvBias => format!("{v:+.2} EV"),
             Self::BloomThreshold | Self::PostWarmth => format!("{v:+.2}"),
+            Self::DofAperture | Self::DofDialogueAperture => format!("f/{v:.1}"),
+            Self::DofFocalLength | Self::DofSensorSize => format!("{v:.0} mm"),
+            Self::DofMaxBlur => format!("{v:.0} px"),
+            Self::DofBokehBlades => {
+                let b = v.round() as u32;
+                if b < 5 { "Circle".into() } else { format!("{b} blades") }
+            }
+            Self::DofApertureRotation => format!("{v:+.0} deg"),
+            Self::DofManualFocus => if v < 0.05 { "Auto".into() } else { format!("{v:.1} m") },
+            Self::DofPipBoyFocus => format!("{v:.2} m"),
+            Self::DofFocusDeadband => format!("{v:.3}"),
+            Self::DofScatterMaxSprites => format!("{:.0}", v.round()),
+            Self::DofDistantStart | Self::DofDistantEnd => format!("{v:.0}"),
             _ => format!("{v:.2}"),
         }
     }
@@ -887,6 +1057,17 @@ pub(super) fn update_overlay_ui(
             ToggleKey::BendDebug => {
                 state.config.bend_sss.debug_view = !state.config.bend_sss.debug_view;
             }
+            ToggleKey::PbrDofEnable => {
+                let next = !state.config.depth_of_field.enabled;
+                state.config.depth_of_field.enabled = next;
+                state.status_line = format!("Modern PBR DoF {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::PbrDofScatter => {
+                state.config.depth_of_field.scatter_enabled = !state.config.depth_of_field.scatter_enabled;
+            }
+            ToggleKey::PbrDofDistantBlur => {
+                state.config.depth_of_field.distant_blur = !state.config.depth_of_field.distant_blur;
+            }
         }
     }
 
@@ -932,6 +1113,18 @@ pub(super) fn update_overlay_ui(
                     tp.set_bypass(false);
                 }
                 state.status_line = format!("Curve: {}", curve_display_name(next_curve));
+            }
+            ChoiceKey::PbrDofQuality => {
+                let cur = state.config.depth_of_field.quality.min(2) as isize;
+                let next = (cur + (*dir as isize)).rem_euclid(3) as u32;
+                state.config.depth_of_field.quality = next;
+                state.status_line = format!("DoF quality: {}", crate::pbr_dof::PbrDofQuality::from_u32(next).label());
+            }
+            ChoiceKey::PbrDofDebugView => {
+                let cur = state.config.depth_of_field.debug_view.min(12) as isize;
+                let next = (cur + (*dir as isize)).rem_euclid(13) as u32;
+                state.config.depth_of_field.debug_view = next;
+                state.status_line = format!("DoF debug: {}", dof_debug_name(next));
             }
         }
     }
@@ -997,6 +1190,9 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PresetBypass => game_res.2.as_deref().is_some_and(TonePresets::is_bypassed),
         ToggleKey::TonemapEnable => cfg.visual_preset.enabled,
         ToggleKey::BendDebug => cfg.bend_sss.debug_view,
+        ToggleKey::PbrDofEnable => cfg.depth_of_field.enabled,
+        ToggleKey::PbrDofScatter => cfg.depth_of_field.scatter_enabled,
+        ToggleKey::PbrDofDistantBlur => cfg.depth_of_field.distant_blur,
     };
     let all_toggle_keys = [
         ToggleKey::Gfx(GfxBoolKey::NightSkyDetail),
@@ -1030,6 +1226,9 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PresetBypass,
         ToggleKey::TonemapEnable,
         ToggleKey::BendDebug,
+        ToggleKey::PbrDofEnable,
+        ToggleKey::PbrDofScatter,
+        ToggleKey::PbrDofDistantBlur,
     ];
     for tk in all_toggle_keys {
         let on = is_on(tk, &state.config);
@@ -1046,7 +1245,8 @@ pub(super) fn update_overlay_ui(
         | ((state.page_dirty(PageId::TimeOfDay) as u16) << 3)
         | ((state.page_dirty(PageId::VolumetricLight) as u16) << 4)
         | ((state.page_dirty(PageId::Tonemapping) as u16) << 5)
-        | ((state.page_dirty(PageId::GlowBloom) as u16) << 6);
+        | ((state.page_dirty(PageId::GlowBloom) as u16) << 6)
+        | ((state.page_dirty(PageId::DepthOfField) as u16) << 7);
 
     // 7. Structural rebuild ONLY when hosts exist and page/search/folders/dirty/open changed.
     let structure_dirty = !cache.last_open
@@ -1157,6 +1357,15 @@ pub(super) fn update_overlay_ui(
                     ToggleKey::BendDebug => {
                         state.config.bend_sss.debug_view != state.saved_config.bend_sss.debug_view
                     }
+                    ToggleKey::PbrDofEnable => {
+                        state.config.depth_of_field.enabled != state.saved_config.depth_of_field.enabled
+                    }
+                    ToggleKey::PbrDofScatter => {
+                        state.config.depth_of_field.scatter_enabled != state.saved_config.depth_of_field.scatter_enabled
+                    }
+                    ToggleKey::PbrDofDistantBlur => {
+                        state.config.depth_of_field.distant_blur != state.saved_config.depth_of_field.distant_blur
+                    }
                     ToggleKey::PresetBypass | ToggleKey::Gfx(_) => false,
                 };
                 (if dirty { format!("{base} *") } else { base.to_string() }, pal.text)
@@ -1186,6 +1395,14 @@ pub(super) fn update_overlay_ui(
                     }
                     ChoiceKey::TonemapCurve => {
                         curve_display_name(state.config.visual_preset.parsed_curve()).to_string()
+                    }
+                    ChoiceKey::PbrDofQuality => {
+                        crate::pbr_dof::PbrDofQuality::from_u32(state.config.depth_of_field.quality)
+                            .label()
+                            .to_string()
+                    }
+                    ChoiceKey::PbrDofDebugView => {
+                        dof_debug_name(state.config.depth_of_field.debug_view).to_string()
                     }
                 },
                 pal.text,
@@ -1888,6 +2105,8 @@ fn build_sidebar(
                 .with_children(|row| {
                     if let Some(gk) = pid.primary_switch() {
                         spawn_pill_toggle(row, ToggleKey::Gfx(gk), graphics.is_some_and(|g| gk.get(g)), pal, metrics);
+                    } else if pid == PageId::DepthOfField {
+                        spawn_pill_toggle(row, ToggleKey::PbrDofEnable, state.config.depth_of_field.enabled, pal, metrics);
                     }
                     row.spawn((
                         UiButton,
@@ -1972,6 +2191,44 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::Lighting(LightingPeriod::Interior, LightingField::Sky) => "Interior sky / IBL",
         SliderKey::Lighting(LightingPeriod::Interior, LightingField::Ambient) => "Interior ambient",
         SliderKey::Lighting(LightingPeriod::Interior, LightingField::Ao) => "Interior AO strength",
+        SliderKey::DofAperture => "Aperture (f-stop)",
+        SliderKey::DofFocalLength => "Focal length",
+        SliderKey::DofSensorSize => "Sensor width",
+        SliderKey::DofCropFactor => "Crop factor",
+        SliderKey::DofLensBreathing => "Lens breathing",
+        SliderKey::DofMaxBlur => "Max CoC radius",
+        SliderKey::DofNearBlur => "Near blur scale",
+        SliderKey::DofFarBlur => "Far blur scale",
+        SliderKey::DofManualFocus => "Manual focus (0=Auto)",
+        SliderKey::DofFocusSpeed => "Focus rack time",
+        SliderKey::DofFocusDeadband => "Focus deadband",
+        SliderKey::DofBokehBlades => "Aperture blades",
+        SliderKey::DofBladeCurvature => "Blade curvature",
+        SliderKey::DofApertureRotation => "Aperture rotation",
+        SliderKey::DofAnamorphicSqueeze => "Anamorphic squeeze",
+        SliderKey::DofCatEye => "Cat's-eye compression",
+        SliderKey::DofPupilClipping => "Exit-pupil clipping",
+        SliderKey::DofOpticalVignetting => "Optical vignetting",
+        SliderKey::DofBokehDistortion => "Bokeh distortion",
+        SliderKey::DofSphericalAberration => "Spherical aberration",
+        SliderKey::DofChromaticAberration => "Longitudinal CA (LoCA)",
+        SliderKey::DofOnionRing => "Aspheric onion rings",
+        SliderKey::DofBokehHighlight => "HDR highlight knee",
+        SliderKey::DofScatterThreshold => "Scatter threshold",
+        SliderKey::DofScatterIntensity => "Scatter intensity",
+        SliderKey::DofScatterMaxSprites => "Max bokeh sprites",
+        SliderKey::DofDiffraction => "Diffraction starburst",
+        SliderKey::DofTemporalStability => "Temporal stability",
+        SliderKey::DofWeaponBlur => "Hip weapon near blur",
+        SliderKey::DofAdsApertureScale => "ADS aperture scale",
+        SliderKey::DofAdsWeaponBlur => "ADS weapon near blur",
+        SliderKey::DofAdsClearRadius => "ADS sight clear zone",
+        SliderKey::DofPipBoyBlur => "Pip-Boy world blur",
+        SliderKey::DofPipBoyFocus => "Pip-Boy focus distance",
+        SliderKey::DofDialogueAperture => "Dialogue f-stop",
+        SliderKey::DofDistantStart => "Distant blur start",
+        SliderKey::DofDistantEnd => "Distant blur end",
+        SliderKey::DofDistantStrength => "Distant blur strength",
     }
 }
 
@@ -2008,6 +2265,9 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::PresetBypass => "A/B bypass (compare Default)",
         ToggleKey::TonemapEnable => "Live preset override",
         ToggleKey::BendDebug => "Bend mask debug view",
+        ToggleKey::PbrDofEnable => "Enable Modern PBR DoF",
+        ToggleKey::PbrDofScatter => "GPU HDR bokeh scatter",
+        ToggleKey::PbrDofDistantBlur => "Distant terrain blur",
     }
 }
 
@@ -2132,6 +2392,56 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::AdaptEvBias),
             slider_row(SliderKey::AdaptSpeed),
         ],
+        PageId::DepthOfField => vec![
+            RowSpec::SubHeader("Modern PBR Depth of Field"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::PbrDofEnable), key: ToggleKey::PbrDofEnable, restart: false },
+            RowSpec::Choice { label: "Quality preset", key: ChoiceKey::PbrDofQuality },
+            RowSpec::Choice { label: "Diagnostic view", key: ChoiceKey::PbrDofDebugView },
+            slider_row(SliderKey::DofTemporalStability),
+            RowSpec::SubHeader("Lens & Focus"),
+            slider_row(SliderKey::DofAperture),
+            slider_row(SliderKey::DofFocalLength),
+            slider_row(SliderKey::DofSensorSize),
+            slider_row(SliderKey::DofCropFactor),
+            slider_row(SliderKey::DofLensBreathing),
+            slider_row(SliderKey::DofMaxBlur),
+            slider_row(SliderKey::DofNearBlur),
+            slider_row(SliderKey::DofFarBlur),
+            slider_row(SliderKey::DofManualFocus),
+            slider_row(SliderKey::DofFocusSpeed),
+            slider_row(SliderKey::DofFocusDeadband),
+            RowSpec::SubHeader("Aperture & Optics"),
+            slider_row(SliderKey::DofBokehBlades),
+            slider_row(SliderKey::DofBladeCurvature),
+            slider_row(SliderKey::DofApertureRotation),
+            slider_row(SliderKey::DofAnamorphicSqueeze),
+            slider_row(SliderKey::DofCatEye),
+            slider_row(SliderKey::DofPupilClipping),
+            slider_row(SliderKey::DofOpticalVignetting),
+            slider_row(SliderKey::DofBokehDistortion),
+            slider_row(SliderKey::DofSphericalAberration),
+            slider_row(SliderKey::DofChromaticAberration),
+            slider_row(SliderKey::DofOnionRing),
+            RowSpec::SubHeader("HDR Bokeh & Diffraction"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::PbrDofScatter), key: ToggleKey::PbrDofScatter, restart: false },
+            slider_row(SliderKey::DofBokehHighlight),
+            slider_row(SliderKey::DofScatterThreshold),
+            slider_row(SliderKey::DofScatterIntensity),
+            slider_row(SliderKey::DofScatterMaxSprites),
+            slider_row(SliderKey::DofDiffraction),
+            RowSpec::SubHeader("Gameplay & Distant Blur"),
+            slider_row(SliderKey::DofWeaponBlur),
+            slider_row(SliderKey::DofAdsApertureScale),
+            slider_row(SliderKey::DofAdsWeaponBlur),
+            slider_row(SliderKey::DofAdsClearRadius),
+            slider_row(SliderKey::DofPipBoyBlur),
+            slider_row(SliderKey::DofPipBoyFocus),
+            slider_row(SliderKey::DofDialogueAperture),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::PbrDofDistantBlur), key: ToggleKey::PbrDofDistantBlur, restart: false },
+            slider_row(SliderKey::DofDistantStart),
+            slider_row(SliderKey::DofDistantEnd),
+            slider_row(SliderKey::DofDistantStrength),
+        ],
         PageId::WaterMisc => vec![
             RowSpec::SubHeader("Water & Terrain Surfaces"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::WaterMirror)), key: ToggleKey::Gfx(GfxBoolKey::WaterMirror), restart: false },
@@ -2221,6 +2531,9 @@ fn spawn_row(
                 ToggleKey::PresetBypass => presets.is_some_and(TonePresets::is_bypassed),
                 ToggleKey::TonemapEnable => state.config.visual_preset.enabled,
                 ToggleKey::BendDebug => state.config.bend_sss.debug_view,
+                ToggleKey::PbrDofEnable => state.config.depth_of_field.enabled,
+                ToggleKey::PbrDofScatter => state.config.depth_of_field.scatter_enabled,
+                ToggleKey::PbrDofDistantBlur => state.config.depth_of_field.distant_blur,
             };
             p.spawn(Node {
                 width: Val::Percent(100.0),
@@ -2268,6 +2581,12 @@ fn spawn_row(
                     }
                 }
                 ChoiceKey::TonemapCurve => curve_display_name(state.config.visual_preset.parsed_curve()).to_string(),
+                ChoiceKey::PbrDofQuality => {
+                    crate::pbr_dof::PbrDofQuality::from_u32(state.config.depth_of_field.quality)
+                        .label()
+                        .to_string()
+                }
+                ChoiceKey::PbrDofDebugView => dof_debug_name(state.config.depth_of_field.debug_view).to_string(),
             };
             p.spawn(Node {
                 width: Val::Percent(100.0),
@@ -2535,6 +2854,25 @@ fn build_content(
     });
 }
 
+fn dof_debug_name(mode: u32) -> &'static str {
+    match mode {
+        0 => "Off",
+        1 => "1: Signed CoC",
+        2 => "2: Near CoC",
+        3 => "3: Far CoC",
+        4 => "4: Focus Plane",
+        5 => "5: Depth Reconstruction",
+        6 => "6: Tile Classification",
+        7 => "7: Blur Radius Heatmap",
+        8 => "8: Aperture Shape Preview",
+        9 => "9: Temporal History Weight",
+        10 => "10: Disocclusion Mask",
+        11 => "11: HDR Highlight Mask",
+        12 => "12: 4-Way Composite Split",
+        _ => "Off",
+    }
+}
+
 fn cycle_preset_curve(cur: PresetCurve, dir: i8) -> PresetCurve {
     const ALL: [PresetCurve; 4] = [
         PresetCurve::Default,
@@ -2641,7 +2979,7 @@ mod tests {
 
         // Switching across new Stage 1+2 pages (Tonemapping, TimeOfDay, GlowBloom) populates cleanly.
         app.world_mut().insert_resource(TonePresets::default());
-        for pid in [PageId::Tonemapping, PageId::TimeOfDay, PageId::GlowBloom] {
+        for pid in [PageId::Tonemapping, PageId::TimeOfDay, PageId::GlowBloom, PageId::DepthOfField] {
             app.world_mut().resource_mut::<ShaderOverlayState>().active_page = pid;
             app.update();
             let children = app

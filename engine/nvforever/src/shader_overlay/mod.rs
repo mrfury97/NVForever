@@ -12,6 +12,7 @@ use crate::bend_shadows::BendTuning;
 use crate::fog::FogTuning;
 use crate::graphics::Graphics;
 use crate::medium_air_demand::AirStrengthSetting;
+use crate::pbr_dof::PbrDofTuning;
 use crate::sky::SkyTuning;
 use crate::tone_presets::{TonePreset, TonePresets};
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -59,7 +60,7 @@ impl FolderId {
         match self {
             Self::Atmosphere => &[PageId::Sky, PageId::Clouds, PageId::Fog],
             Self::Lighting => &[PageId::Shadows, PageId::Indirect, PageId::TimeOfDay, PageId::VolumetricLight],
-            Self::Post => &[PageId::Tonemapping, PageId::GlowBloom, PageId::WaterMisc],
+            Self::Post => &[PageId::Tonemapping, PageId::GlowBloom, PageId::DepthOfField, PageId::WaterMisc],
             Self::Tools => &[PageId::Status],
         }
     }
@@ -76,6 +77,7 @@ pub enum PageId {
     VolumetricLight,
     Tonemapping,
     GlowBloom,
+    DepthOfField,
     WaterMisc,
     Status,
 }
@@ -92,6 +94,7 @@ impl PageId {
             Self::VolumetricLight => "Volumetric Light",
             Self::Tonemapping => "Tonemapping",
             Self::GlowBloom => "Bloom & Post",
+            Self::DepthOfField => "Depth of Field",
             Self::WaterMisc => "Water & Misc",
             Self::Status => "Status / Overview",
         }
@@ -108,6 +111,7 @@ impl PageId {
             Self::VolumetricLight => "Adjusts atmospheric air scattering strength, volumetric light, and sun shafts.",
             Self::Tonemapping => "Selects visual presets, A/B compare, live tonemapper curve, global grading, and Shadows/Midtones/Highlights.",
             Self::GlowBloom => "Configures HDR bloom, halation, warmth, vignette, film grain, eye adaptation, and CAS sharpening.",
+            Self::DepthOfField => "AAA physically based thin-lens Depth of Field: autofocus, polygonal/anamorphic bokeh, HDR scatter, temporal stability, and gameplay masks.",
             Self::WaterMisc => "Controls planar/SSR water reflections, caustics, and terrain surface blending.",
             Self::Status => "Live runtime diagnostics for authored PBR, Bend SSS hook state, weather, and config path.",
         }
@@ -133,6 +137,7 @@ impl PageId {
             "volumetric" | "volumetric_light" | "air" => Some(Self::VolumetricLight),
             "tonemap" | "tonemapping" => Some(Self::Tonemapping),
             "bloom" | "glow" | "glow_bloom" | "post" => Some(Self::GlowBloom),
+            "dof" | "depth_of_field" | "pbr_dof" => Some(Self::DepthOfField),
             "water" | "water_misc" => Some(Self::WaterMisc),
             "status" | "overview" => Some(Self::Status),
             _ => None,
@@ -241,6 +246,7 @@ impl ShaderOverlayState {
             PageId::VolumetricLight => (vp.shafts_strength - svp.shafts_strength).abs() > 1e-4,
             PageId::Tonemapping => vp != svp,
             PageId::GlowBloom => vp.is_stage2_post_dirty(svp),
+            PageId::DepthOfField => self.config.depth_of_field != self.saved_config.depth_of_field,
             _ => false,
         }
     }
@@ -312,6 +318,7 @@ impl ShaderOverlayState {
                 }
                 self.config.visual_preset.shafts_strength = def.visual_preset.shafts_strength;
             }
+            PageId::DepthOfField => self.config.depth_of_field = def.depth_of_field,
             _ => {}
         }
         self.status_line = format!("Reset {} values to defaults", self.active_page.label());
@@ -324,6 +331,7 @@ impl ShaderOverlayState {
         self.config.bend_sss = def.bend_sss;
         self.config.tonemapping = def.tonemapping;
         self.config.visual_preset = def.visual_preset;
+        self.config.depth_of_field = def.depth_of_field;
         if let Some(air) = air_strength {
             *air = AirStrengthSetting::default();
         }
@@ -378,6 +386,7 @@ impl Plugin for ShaderOverlayPlugin {
         let bend_tuning: BendTuning = state.config.bend_sss.into();
         let fog_tuning: FogTuning = state.config.fog.into();
         let sky_tuning: SkyTuning = state.config.sky.into();
+        let dof_tuning: PbrDofTuning = state.config.depth_of_field.into();
 
         app.init_resource::<OverlayCapture>()
             .init_resource::<ShaderOverlayFont>()
@@ -385,6 +394,7 @@ impl Plugin for ShaderOverlayPlugin {
             .insert_resource(bend_tuning)
             .insert_resource(fog_tuning)
             .insert_resource(sky_tuning)
+            .insert_resource(dof_tuning)
             .add_systems(Startup, load_overlay_font)
             .add_systems(
                 PreUpdate,
@@ -527,11 +537,13 @@ fn sync_live_tuning(
     mut bend: ResMut<BendTuning>,
     mut fog: ResMut<FogTuning>,
     mut sky: ResMut<SkyTuning>,
+    mut dof: ResMut<PbrDofTuning>,
     mut presets: Option<ResMut<TonePresets>>,
 ) {
     bend.set_if_neq(state.config.bend_sss.into());
     fog.set_if_neq(state.config.fog.into());
     sky.set_if_neq(state.config.sky.into());
+    dof.set_if_neq(state.config.depth_of_field.into());
     if let Some(ref mut tp) = presets {
         let want: Option<TonePreset> = if state.config.visual_preset.enabled {
             Some(state.config.visual_preset.to_tone_preset())

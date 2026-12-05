@@ -679,7 +679,7 @@ pub(crate) fn update_grade(
         Option<Res<crate::death_cam::DeathCam>>,
         Option<Res<nvf_play::vats_mode::VatsMode>>,
     ),
-    (sim, aim, wheel, talk, creator, photo, tone_presets): (
+    (sim, aim, wheel, talk, creator, photo, tone_presets, pbr_dof): (
         Option<Res<nvf_play::sim::SimState>>,
         Option<Res<nvf_play::aim_zoom::AimZoom>>,
         Option<Res<nvf_play::weapon_wheel::WeaponWheel>>,
@@ -687,6 +687,7 @@ pub(crate) fn update_grade(
         Option<Res<nvf_play::creator::CreatorMenu>>,
         Option<Res<nvf_play::photo_mode::PhotoMode>>,
         Option<Res<crate::tone_presets::TonePresets>>,
+        Option<Res<crate::pbr_dof::PbrDofTuning>>,
     ),
     mut mods: ResMut<ScreenModifiers>,
     mut grades: Query<(&mut ImageSpaceGrade, Has<LensGrade>)>,
@@ -744,9 +745,14 @@ pub(crate) fn update_grade(
     // Straight to the face, not along the view: looking around does not move the focus.
     let talk_focus = talk.as_deref().and_then(|z| z.face().map(|p| (z.blend(), p))).zip(camera).map(|((blend, p), (_, t))| (blend, (nvf_play::space::to_bevy(p) - t.translation()).length()));
     let (mut dof, mut focus, mut source) = (effect.dof, -1.0f32, dof_source);
-    if let Some((d, f, name)) = mods.dof_settings.as_ref().and_then(|s| engine_dof(s, vats_look[3], vats_focus, aim_blend, talk_focus)) {
-        if d.strength > dof.strength {
-            (dof, focus, source) = (d, f, name.to_string());
+    let pbr_dof_active = pbr_dof.as_deref().is_some_and(|d| d.enabled)
+        && photo.as_deref().and_then(|p| p.depth_of_field()).is_none()
+        && !creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    if !pbr_dof_active {
+        if let Some((d, f, name)) = mods.dof_settings.as_ref().and_then(|s| engine_dof(s, vats_look[3], vats_focus, aim_blend, talk_focus)) {
+            if d.strength > dof.strength {
+                (dof, focus, source) = (d, f, name.to_string());
+            }
         }
     }
     // Photo mode's own depth of field, while its Blur is up, wins over every other: its
@@ -770,7 +776,11 @@ pub(crate) fn update_grade(
         mods.motion_shown = text;
     }
     // The live Pip-Boy (the glance) keeps the world sharp [design, #5023].
-    let pipboy = pip.filter(|p| p.on_arm() && !p.live).map_or(0.0, |p| crate::player_body::pipboy_ease(p.clip_time));
+    let pipboy = if pbr_dof_active {
+        0.0
+    } else {
+        pip.filter(|p| p.on_arm() && !p.live).map_or(0.0, |p| crate::player_body::pipboy_ease(p.clip_time))
+    };
     let (pip_blur, sharp) = match near {
         Some(n) if pipboy > 0.0 => (PIPBOY_BLUR * pipboy, n / PIPBOY_SHARP),
         _ => (0.0, 0.0),
