@@ -994,8 +994,23 @@ pub(super) fn update_overlay_ui(
                         Ok(path) => {
                             state.config.visual_preset.enabled = false;
                             state.config.tonemapping.enabled = false;
-                            state.ini_dirty = true;
-                            state.status_line = format!("Exported {}", path.display());
+                            commands.queue(|w: &mut World| nvf_play::settings::save_if_present(w));
+                            state.ini_dirty = false;
+                            match config::save_to_disk(&state.config) {
+                                Ok(_) => {
+                                    state.saved_config = state.config.clone();
+                                    state.status_line = format!(
+                                        "Exported {} (saved ShaderSettings.toml & NVForever.ini)",
+                                        path.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    state.status_line = format!(
+                                        "Exported {}, but ShaderSettings.toml save failed: {e}",
+                                        path.display()
+                                    );
+                                }
+                            }
                         }
                         Err(e) => state.status_line = format!("Export failed: {e}"),
                     }
