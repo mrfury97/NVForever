@@ -189,11 +189,13 @@ fn pbr_compute_signed_coc(
     let near_mul = mix(u.depth_cfg.z, u.depth_cfg.z * u.pipboy.y, pip_blend);
     coc_px *= select(far_mul, near_mul, coc_px < 0.0);
 
-    // Optional DistantBlur floor for far terrain/LOD (skips sky pixels).
-    if pbr_flag_distant_blur(u) && u.distant.z > 0.001 && depth_units < PBR_SKY_CUTOFF {
+    // Optional DistantBlur floor for far terrain/LOD (skips sky pixels and near-field CoC).
+    if pbr_flag_distant_blur(u) && u.distant.z > 0.001 && depth_units > u.distant.x && depth_units < PBR_SKY_CUTOFF {
         let dist_t = clamp((depth_units - u.distant.x) / max(u.distant.y - u.distant.x, 1.0), 0.0, 1.0);
         let dist_coc = dist_t * dist_t * 3.5 * u.distant.z * (u.res.y / 1080.0);
-        coc_px = max(coc_px, dist_coc);
+        if dist_coc > 0.0 {
+            coc_px = max(coc_px, dist_coc);
+        }
     }
 
     return clamp(coc_px, -max_coc, max_coc);

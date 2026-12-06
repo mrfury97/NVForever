@@ -51,9 +51,9 @@ fn focus(@builtin(local_invocation_index) idx: u32) {
     }
 
     let ads = clamp(u.weapon.y, 0.0, 1.0);
-    let radius = mix(0.038, 0.011, ads);
+    let radius = mix(0.038, 0.022, ads);
     let aspect_scale = vec2<f32>(u.res.y * u.res.z, 1.0);
-    let center_uv = vec2<f32>(0.5) - u.jitter.xy;
+    let center_uv = vec2<f32>(0.5);
 
     let r_norm = sqrt((f32(idx) + 0.5) / 64.0);
     let theta = f32(idx) * 2.39996323;
@@ -88,12 +88,13 @@ fn focus(@builtin(local_invocation_index) idx: u32) {
 
     if idx == 0u {
         let total_w = s_weight[0];
-        let raw_target = select(1.0 / max_f, s_diopter[0] / max(total_w, 1.0e-5), total_w > 1.0e-5);
-        let target_diopter = clamp(raw_target, 1.0 / max_f, 1.0 / min_f);
         let prev_diopter = focus_state.focus_diopter;
         let prev_meters = focus_state.focus_meters;
 
         let invalid_prev = pbr_flag_reset_focus(u) || prev_diopter <= 1.0e-5 || !(prev_diopter == prev_diopter);
+        let fallback_diopter = select(prev_diopter, 1.0 / max_f, invalid_prev);
+        let raw_target = select(fallback_diopter, s_diopter[0] / max(total_w, 1.0e-5), total_w > 1.0e-5);
+        let target_diopter = clamp(raw_target, 1.0 / max_f, 1.0 / min_f);
         var smooth_diopter = target_diopter;
         if !invalid_prev {
             let diff = abs(target_diopter - prev_diopter);

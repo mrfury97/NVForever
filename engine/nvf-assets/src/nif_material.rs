@@ -233,12 +233,21 @@ fn shadow_both_sides(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPi
 /// [`NifSurface::shade_light`] light's shadow cascade, which the arms cast into) and
 /// normal/deferred prepasses are left alone; the motion-vector prepass is supported.
 fn first_person_depth(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipelineKey) {
-    if mesh_key & MeshPipelineKey::VIEW_PROJECTION_RESERVED_BITS != MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE {
+    let proj = mesh_key & MeshPipelineKey::VIEW_PROJECTION_RESERVED_BITS;
+    if proj == MeshPipelineKey::VIEW_PROJECTION_ORTHOGRAPHIC {
         return;
     }
     let defs = &descriptor.vertex.shader_defs;
     let prepass = defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE"));
     if prepass {
+        // Camera prepasses set DEPTH_PREPASS / MOTION_VECTOR_PREPASS and leave
+        // VIEW_PROJECTION_RESERVED_BITS at 0 (check_prepass_views_need_specialization);
+        // lamp shadow views set VIEW_PROJECTION_PERSPECTIVE without either prepass def.
+        let camera_prepass = defs.contains(&ShaderDefVal::from("DEPTH_PREPASS"))
+            || defs.contains(&ShaderDefVal::from("MOTION_VECTOR_PREPASS"));
+        if !camera_prepass {
+            return;
+        }
         if defs.contains(&ShaderDefVal::from("PREPASS_FRAGMENT"))
             && (!defs.contains(&ShaderDefVal::from("MOTION_VECTOR_PREPASS"))
                 || defs.contains(&ShaderDefVal::from("NORMAL_PREPASS"))
@@ -247,6 +256,8 @@ fn first_person_depth(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshP
             return;
         }
         depth_prepass_fragment(descriptor, NIF_PREPASS_SHADER);
+    } else if proj != MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE {
+        return;
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
         fragment.shader_defs.push("FIRST_PERSON_DEPTH".into());
@@ -1727,6 +1738,46 @@ mod tests {
         };
         first_person_depth(&mut shadow, MeshPipelineKey::VIEW_PROJECTION_ORTHOGRAPHIC);
         assert!(shadow.fragment.is_none());
+    }
+
+    #[test]
+    fn first_person_depth_handles_camera_prepass_and_shadows() {
+        // Camera depth-only prepass leaves VIEW_PROJECTION_RESERVED_BITS == 0 while setting DEPTH_PREPASS.
+        let mut cam_prepass = RenderPipelineDescriptor {
+            vertex: bevy::render::render_resource::VertexState {
+                shader_defs: vec!["PREPASS_PIPELINE".into(), "DEPTH_PREPASS".into()],
+                ..default()
+            },
+            ..default()
+        };
+        first_person_depth(&mut cam_prepass, MeshPipelineKey::DEPTH_PREPASS);
+        let fragment = cam_prepass.fragment.as_ref().unwrap();
+        assert_eq!(fragment.shader, NIF_PREPASS_SHADER);
+        assert!(fragment.shader_defs.contains(&"FIRST_PERSON_DEPTH".into()));
+
+        // Perspective lamp shadow view sets PREPASS_PIPELINE + VIEW_PROJECTION_PERSPECTIVE without camera prepass defs.
+        let mut lamp_shadow = RenderPipelineDescriptor {
+            vertex: bevy::render::render_resource::VertexState {
+                shader_defs: vec!["PREPASS_PIPELINE".into()],
+                ..default()
+            },
+            ..default()
+        };
+        first_person_depth(&mut lamp_shadow, MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE);
+        assert!(lamp_shadow.fragment.is_none());
+
+        // Main perspective pass sets FIRST_PERSON_DEPTH on the fragment shader.
+        let mut main_pass = RenderPipelineDescriptor {
+            fragment: Some(FragmentState { ..default() }),
+            ..default()
+        };
+        first_person_depth(&mut main_pass, MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE);
+        assert!(main_pass
+            .fragment
+            .as_ref()
+            .unwrap()
+            .shader_defs
+            .contains(&"FIRST_PERSON_DEPTH".into()));
     }
 
     /// [design] The ordinary interface (with #2551's `terrain` row and #2462's window
