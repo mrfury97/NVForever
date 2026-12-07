@@ -24,10 +24,10 @@ pub fn var(name: &str) -> Option<String> {
     if ON { std::env::var(name).ok() } else { None }
 }
 
-/// An aid's variable as the system gives it (a path).
-#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+/// An aid's variable as the system gives it (a path); `None` in a build without the aids.
+#[inline]
 pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(name)
+    if ON { std::env::var_os(name) } else { None }
 }
 
 #[cfg(test)]

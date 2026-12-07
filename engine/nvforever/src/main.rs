@@ -84,7 +84,6 @@ mod volumetric_clouds;
 mod volumetric_clouds_light;
 mod volumetric_clouds_lightvol;
 mod volumetric_clouds_model2;
-#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod volumetric_clouds_tune;
 mod volumetric_clouds_wisp;
 mod medium_air_demand;
