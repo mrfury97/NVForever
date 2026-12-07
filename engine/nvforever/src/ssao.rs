@@ -60,6 +60,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindingResource, BlendComponent, BlendFactor, BlendOperation,
@@ -547,9 +548,18 @@ impl AoDebug {
     /// The lighting's uniform for an occlusion of `settings` (ssao_lighting.rs): the
     /// exponent, its fade end and strength, the lamps' weight, the debug view with
     /// `view-lighting`.
-    fn lighting_uniform(self, settings: &AmbientOcclusion) -> AmbientOcclusionLightingUniform {
-        AmbientOcclusionLightingUniform::new(self.exponent(), settings.params.w, settings.params.y, self.lamps(), self.multibounce(), self.view && self.lighting())
+    fn lighting_uniform_with(self, settings: &AmbientOcclusion, tuning: Option<&AoTuning>) -> AmbientOcclusionLightingUniform {
+        let exponent = self.exponent.unwrap_or_else(|| tuning.map_or(crate::ssao_lighting::EXPONENT, |t| t.exponent));
+        let lamps = self.lamps.unwrap_or_else(|| tuning.map_or(crate::ssao_lighting::LAMPS, |t| t.lamps));
+        let multibounce = self.multibounce.unwrap_or_else(|| tuning.map_or(crate::ssao_lighting::MULTIBOUNCE, |t| t.multibounce));
+        let debug = (self.view || tuning.is_some_and(|t| t.debug_view)) && self.lighting();
+        AmbientOcclusionLightingUniform::new(exponent, settings.params.w, settings.params.y, lamps, multibounce, debug)
             .with_physical(nvf_assets::authored::physical_pbr())
+    }
+
+    #[cfg(test)]
+    fn lighting_uniform(self, settings: &AmbientOcclusion) -> AmbientOcclusionLightingUniform {
+        self.lighting_uniform_with(settings, None)
     }
 
     /// The log line for the placement that runs (`lighting`) at Quality, without the level.
@@ -671,12 +681,46 @@ static AO_DEBUG: std::sync::LazyLock<AoDebug> = std::sync::LazyLock::new(|| {
     debug
 });
 
+/// Live overlay tuning parameters for Ambient Occlusion.
+#[derive(Resource, ExtractResource, Clone, Copy, Debug, PartialEq)]
+#[extract_app(bevy::render::RenderApp)]
+pub struct AoTuning {
+    pub radius: f32,
+    pub strength_scale: f32,
+    pub fade_start: f32,
+    pub fade_end: f32,
+    pub lamps: f32,
+    pub exponent: f32,
+    pub multibounce: bool,
+    pub debug_view: bool,
+}
+
+impl Default for AoTuning {
+    fn default() -> Self {
+        Self {
+            radius: RADIUS,
+            strength_scale: 1.0,
+            fade_start: FADE_START,
+            fade_end: FADE_END,
+            lamps: crate::ssao_lighting::LAMPS,
+            exponent: crate::ssao_lighting::EXPONENT,
+            multibounce: crate::ssao_lighting::MULTIBOUNCE,
+            debug_view: false,
+        }
+    }
+}
+
 pub struct SsaoPlugin;
 
 impl Plugin for SsaoPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "ssao.wesl");
-        app.add_plugins((ExtractComponentPlugin::<AmbientOcclusion>::default(), UniformComponentPlugin::<AmbientOcclusion>::default()))
+        app.init_resource::<AoTuning>()
+            .add_plugins((
+                ExtractComponentPlugin::<AmbientOcclusion>::default(),
+                UniformComponentPlugin::<AmbientOcclusion>::default(),
+                ExtractResourcePlugin::<AoTuning>::default(),
+            ))
             .add_systems(PostUpdate, (follow_projection.after(bevy::camera::CameraUpdateSystems).after(bevy::transform::TransformSystems::Propagate), log_estimate));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -754,6 +798,7 @@ pub(crate) fn follow_projection(
     sky: Option<Res<crate::sky::SkyState>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    ao_tuning: Option<Res<AoTuning>>,
     suns: Query<(&DirectionalLight, &GlobalTransform), With<crate::sky::Sun>>,
 ) {
     let lighting = AO_DEBUG.in_lighting_now();
@@ -762,8 +807,14 @@ pub(crate) fn follow_projection(
     let sun_elev = sky.as_deref().map_or(45.0, crate::sky::SkyState::sun_elevation);
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let ao_scale = presets.as_deref().map_or(1.0, |t| t.effective_lighting(in_studio, sky_interior, sun_elev).ao);
+    let tuning = ao_tuning.as_deref().copied().unwrap_or_default();
     let base_strength = AO_DEBUG.strength(lighting);
-    let strength = if ao_scale == 1.0 { base_strength } else { (base_strength * ao_scale).clamp(0.0, 2.0) };
+    let scaled_strength = if ao_scale == 1.0 { base_strength } else { (base_strength * ao_scale).clamp(0.0, 2.0) };
+    let strength = (scaled_strength * tuning.strength_scale).clamp(0.0, 4.0);
+    let radius = tuning.radius.clamp(8.0, 256.0);
+    let fade_start = tuning.fade_start.clamp(500.0, 20_000.0);
+    let fade_end = tuning.fade_end.clamp(fade_start + 500.0, 30_000.0);
+    let debug_view_flag = if AO_DEBUG.view || tuning.debug_view { 1.0 } else { 0.0 };
     let sun_info = suns.iter().next().map(|(light, gt)| {
         (gt.back().as_vec3().normalize_or(Vec3::Y), light.shadow_maps_enabled && light.illuminance > 0.0)
     });
@@ -771,16 +822,19 @@ pub(crate) fn follow_projection(
         let Projection::Perspective(p) = proj else { continue };
         let y = 1.0 / (p.fov * 0.5).tan();
         let x = y / p.aspect_ratio.max(1e-3);
-        let params = Vec4::new(RADIUS, strength, p.near, FADE_END);
-        let projv = Vec4::new(x, y, max_screen_radius(), FADE_START);
+        let params = Vec4::new(radius, strength, p.near, fade_end);
+        let projv = Vec4::new(x, y, max_screen_radius(), fade_start);
+        let mut mode = ao.mode;
+        mode.y = debug_view_flag;
         let mut variant = AO_DEBUG.variant_at(lighting, ao.level()).uniform();
         // The sample pattern moves each frame while the camera jitters (ssao.wesl
         // `frame_shift`): a temporal method then averages what the 4 x 4 denoise cannot.
         variant.w = frame_code(frame.0, jitters && moving_pattern());
         let (up_view, sun_view) = physical_occlusion_vectors(cam_gt.rotation(), sky_interior, sun_info, physical);
-        if ao.params != params || ao.proj != projv || ao.variant != variant || ao.up_view != up_view || ao.sun_view != sun_view {
+        if ao.params != params || ao.proj != projv || ao.mode != mode || ao.variant != variant || ao.up_view != up_view || ao.sun_view != sun_view {
             ao.params = params;
             ao.proj = projv;
+            ao.mode = mode;
             ao.variant = variant;
             ao.up_view = up_view;
             ao.sun_view = sun_view;
@@ -952,12 +1006,13 @@ fn extract_lighting(
     bound: Query<Entity, With<NvfAmbientOcclusionBindings>>,
     mut gpu: ResMut<AoLightingGpu>,
     (device, queue, zero): (Res<RenderDevice>, Res<RenderQueue>, Res<FallbackImageZero>),
+    tuning: Option<Res<AoTuning>>,
     mut log: Local<LightingLog>,
 ) {
     let hook = hook_state();
     let cams: Vec<(Entity, AmbientOcclusion)> = cams.iter().map(|(e, s)| (e, *s)).collect();
     let bound: Vec<Entity> = bound.iter().collect();
-    let plan = lighting_plan(&cams, &bound, hook, &mut log);
+    let plan = lighting_plan_with(&cams, &bound, hook, tuning.as_deref(), &mut log);
     for line in &plan.lines {
         match line {
             LightingLine::On | LightingLine::Off => info!("{}", line.text()),
@@ -1020,9 +1075,9 @@ pub(crate) struct LightingPlan {
 
 /// From the main cameras' render entities and settings, the views bound now and the hook's
 /// state: which views go into the lighting and what changes, each log line once per change.
-fn lighting_plan(cams: &[(Entity, AmbientOcclusion)], bound: &[Entity], hook: HookState, log: &mut LightingLog) -> LightingPlan {
+fn lighting_plan_with(cams: &[(Entity, AmbientOcclusion)], bound: &[Entity], hook: HookState, tuning: Option<&AoTuning>, log: &mut LightingLog) -> LightingPlan {
     let mut plan = LightingPlan {
-        wanted: cams.iter().filter(|(_, s)| in_lighting(s, hook)).map(|(e, s)| (*e, AO_DEBUG.lighting_uniform(s))).collect(),
+        wanted: cams.iter().filter(|(_, s)| in_lighting(s, hook)).map(|(e, s)| (*e, AO_DEBUG.lighting_uniform_with(s, tuning))).collect(),
         ..LightingPlan::default()
     };
     if hook == HookState::Failed && !log.failure_said && cams.iter().any(|(_, s)| s.wants_lighting()) {
@@ -1037,6 +1092,11 @@ fn lighting_plan(cams: &[(Entity, AmbientOcclusion)], bound: &[Entity], hook: Ho
         log.on = on;
     }
     plan
+}
+
+#[cfg(test)]
+fn lighting_plan(cams: &[(Entity, AmbientOcclusion)], bound: &[Entity], hook: HookState, log: &mut LightingLog) -> LightingPlan {
+    lighting_plan_with(cams, bound, hook, None, log)
 }
 
 /// FSR's input and its opaque copy: the HDR format FSR requires (fsr.rs `prepare`).
@@ -1232,6 +1292,7 @@ fn prepare(
     mut gpu: ResMut<AoLightingGpu>,
     mut bg_cache: ResMut<AoBindGroupCache>,
     zero: Res<FallbackImageZero>,
+    tuning: Option<Res<AoTuning>>,
     mut resolving: Local<Option<bool>>,
 ) {
     // The row switched off while the game runs: the view's extracted settings go, but what
@@ -1404,7 +1465,7 @@ fn prepare(
             if b.texture.id() != denoised.default_view.id() {
                 b.texture = denoised.default_view.clone();
             }
-            let uniform = AO_DEBUG.lighting_uniform(settings);
+            let uniform = AO_DEBUG.lighting_uniform_with(settings, tuning.as_deref());
             let gpu = &mut *gpu;
             let stale_uniform = gpu.written != Some(uniform);
             match gpu.buffer.as_mut() {

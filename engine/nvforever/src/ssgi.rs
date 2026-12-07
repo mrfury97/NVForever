@@ -27,6 +27,7 @@ use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource::binding_types::{
     sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer,
 };
@@ -143,12 +144,35 @@ impl Default for ScreenSpaceGi {
     }
 }
 
+/// Live overlay tuning multipliers and debug toggle for SSGI.
+#[derive(Resource, ExtractResource, Clone, Copy, Debug, PartialEq)]
+#[extract_app(bevy::render::RenderApp)]
+pub struct SsgiTuning {
+    pub strength_scale: f32,
+    pub radius_scale: f32,
+    pub debug_view: bool,
+}
+
+impl Default for SsgiTuning {
+    fn default() -> Self {
+        Self {
+            strength_scale: 1.0,
+            radius_scale: 1.0,
+            debug_view: false,
+        }
+    }
+}
+
 pub struct SsgiPlugin;
 
 impl Plugin for SsgiPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "ssgi.wesl");
-        app.add_plugins(ExtractComponentPlugin::<ScreenSpaceGi>::default())
+        app.init_resource::<SsgiTuning>()
+            .add_plugins((
+                ExtractComponentPlugin::<ScreenSpaceGi>::default(),
+                ExtractResourcePlugin::<SsgiTuning>::default(),
+            ))
             .add_systems(PostUpdate, follow_ssgi);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -173,12 +197,16 @@ impl Plugin for SsgiPlugin {
 fn follow_ssgi(
     sky: Option<Res<crate::sky::SkyState>>,
     rtgi: Option<Res<crate::rtgi_volume::RtgiRequest>>,
+    tuning: Option<Res<SsgiTuning>>,
     mut cams: Query<&mut ScreenSpaceGi, With<FlyCam>>,
 ) {
     let interior = sky.as_ref().is_some_and(|s| s.interior.is_some());
     let physical = nvf_assets::authored::physical_pbr();
     let rtgi_active = crate::rtgi_volume::is_active(rtgi.as_deref());
-    let (want_strength, want_radius) = effective_params(interior, physical, rtgi_active);
+    let (base_strength, base_radius) = effective_params(interior, physical, rtgi_active);
+    let (s_mult, r_mult) = tuning.as_deref().map_or((1.0, 1.0), |t| (t.strength_scale, t.radius_scale));
+    let want_strength = (base_strength * s_mult).clamp(0.0, 6.0);
+    let want_radius = (base_radius * r_mult).clamp(100.0, 2400.0);
     for mut gi in &mut cams {
         if gi.strength != want_strength || gi.radius != want_radius {
             gi.strength = want_strength;
@@ -506,6 +534,7 @@ fn prepare(
     mut pipelines: ResMut<SsgiPipelines>,
     mut uniform_buffers: ResMut<SsgiUniformBuffers>,
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
+    tuning: Option<Res<SsgiTuning>>,
     mut views: Query<(
         Entity,
         &ExtractedView,
@@ -637,7 +666,7 @@ fn prepare(
             ),
             _ => Vec4::ONE,
         };
-        let strength = if debug_mode() { -4.0 } else { gi.strength };
+        let strength = if debug_mode() || tuning.as_ref().is_some_and(|t| t.debug_view) { -4.0 } else { gi.strength };
         let radius = if gi.radius > 0.0 { gi.radius } else { SSGI_RADIUS };
         let phys_flag = if nvf_assets::authored::physical_pbr() { 1.0 } else { 0.0 };
         let uniform_val = SsgiUniform {

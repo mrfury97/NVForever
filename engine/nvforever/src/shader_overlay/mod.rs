@@ -14,7 +14,10 @@ use crate::graphics::Graphics;
 use crate::medium_air_demand::AirStrengthSetting;
 use crate::pbr_dof::PbrDofTuning;
 use crate::sky::SkyTuning;
+use crate::ssao::AoTuning;
+use crate::ssgi::SsgiTuning;
 use crate::tone_presets::{TonePreset, TonePresets};
+use crate::volumetric_clouds_tune::CloudTune;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
@@ -240,12 +243,16 @@ impl ShaderOverlayState {
         let svp = &self.saved_config.visual_preset;
         match page {
             PageId::Sky => self.config.sky != self.saved_config.sky || (vp.sky_saturation - svp.sky_saturation).abs() > 1e-4,
+            PageId::Clouds => self.config.clouds != self.saved_config.clouds,
             PageId::Fog => {
                 self.config.fog != self.saved_config.fog
                     || (vp.fog_density - svp.fog_density).abs() > 1e-4
                     || (vp.haze_density - svp.haze_density).abs() > 1e-4
             }
             PageId::Shadows => self.config.bend_sss != self.saved_config.bend_sss,
+            PageId::Indirect => {
+                self.config.ao != self.saved_config.ao || self.config.ssgi != self.saved_config.ssgi
+            }
             PageId::TimeOfDay => vp.lighting != svp.lighting,
             PageId::VolumetricLight => (vp.shafts_strength - svp.shafts_strength).abs() > 1e-4,
             PageId::Tonemapping => vp.is_tonemapping_dirty(svp),
@@ -280,12 +287,17 @@ impl ShaderOverlayState {
                 self.config.sky = def.sky;
                 self.config.visual_preset.sky_saturation = def.visual_preset.sky_saturation;
             }
+            PageId::Clouds => self.config.clouds = def.clouds,
             PageId::Fog => {
                 self.config.fog = def.fog;
                 self.config.visual_preset.fog_density = def.visual_preset.fog_density;
                 self.config.visual_preset.haze_density = def.visual_preset.haze_density;
             }
             PageId::Shadows => self.config.bend_sss = def.bend_sss,
+            PageId::Indirect => {
+                self.config.ao = def.ao;
+                self.config.ssgi = def.ssgi;
+            }
             PageId::TimeOfDay => self.config.visual_preset.lighting = def.visual_preset.lighting,
             PageId::Tonemapping => {
                 self.config.tonemapping = def.tonemapping;
@@ -336,8 +348,11 @@ impl ShaderOverlayState {
     pub fn reset_all(&mut self, air_strength: Option<&mut AirStrengthSetting>) {
         let def = ShaderConfig::default();
         self.config.sky = def.sky;
+        self.config.clouds = def.clouds;
         self.config.fog = def.fog;
         self.config.bend_sss = def.bend_sss;
+        self.config.ao = def.ao;
+        self.config.ssgi = def.ssgi;
         self.config.tonemapping = def.tonemapping;
         self.config.visual_preset = def.visual_preset;
         self.config.depth_of_field = def.depth_of_field;
@@ -401,6 +416,8 @@ impl Plugin for ShaderOverlayPlugin {
         let bend_tuning: BendTuning = state.config.bend_sss.into();
         let fog_tuning: FogTuning = state.config.fog.into();
         let sky_tuning: SkyTuning = state.config.sky.into();
+        let ssgi_tuning: SsgiTuning = state.config.ssgi.into();
+        let ao_tuning: AoTuning = state.config.ao.into();
         let dof_tuning: PbrDofTuning = state.config.depth_of_field.into();
 
         app.init_resource::<OverlayCapture>()
@@ -409,6 +426,8 @@ impl Plugin for ShaderOverlayPlugin {
             .insert_resource(bend_tuning)
             .insert_resource(fog_tuning)
             .insert_resource(sky_tuning)
+            .insert_resource(ssgi_tuning)
+            .insert_resource(ao_tuning)
             .insert_resource(dof_tuning)
             .add_systems(Startup, load_overlay_font)
             .add_systems(
@@ -552,7 +571,10 @@ fn sync_live_tuning(
     mut bend: ResMut<BendTuning>,
     mut fog: ResMut<FogTuning>,
     mut sky: ResMut<SkyTuning>,
+    mut ssgi: ResMut<SsgiTuning>,
+    mut ao: ResMut<AoTuning>,
     mut dof: ResMut<PbrDofTuning>,
+    mut cloud_tune: Option<ResMut<CloudTune>>,
     mut presets: Option<ResMut<TonePresets>>,
 ) {
     if !state.synced_initial_preset {
@@ -571,7 +593,12 @@ fn sync_live_tuning(
     bend.set_if_neq(state.config.bend_sss.into());
     fog.set_if_neq(state.config.fog.into());
     sky.set_if_neq(state.config.sky.into());
+    ssgi.set_if_neq(state.config.ssgi.into());
+    ao.set_if_neq(state.config.ao.into());
     dof.set_if_neq(state.config.depth_of_field.into());
+    if let Some(ref mut ct) = cloud_tune {
+        ct.set_overlay_overrides(state.config.clouds.to_tune_overrides());
+    }
     if let Some(ref mut tp) = presets {
         let want: Option<TonePreset> = if state.config.visual_preset.enabled {
             Some(state.config.visual_preset.to_tone_preset())
@@ -609,6 +636,9 @@ pub enum GfxBoolKey {
     EyeAdaptation,
     NeonGlow,
     Sharpen,
+    Anisotropic,
+    AuthoredMaterials,
+    AuthoredReflections,
     WaterMirror,
     WaterReflections,
     WaterEffects,
@@ -642,6 +672,9 @@ impl GfxBoolKey {
             Self::EyeAdaptation => g.eye_adaptation,
             Self::NeonGlow => g.neon_glow,
             Self::Sharpen => g.sharpen,
+            Self::Anisotropic => g.anisotropic,
+            Self::AuthoredMaterials => g.authored_materials,
+            Self::AuthoredReflections => g.authored_reflections,
             Self::WaterMirror => g.water_mirror,
             Self::WaterReflections => g.water_reflections,
             Self::WaterEffects => g.water_effects,
@@ -676,6 +709,9 @@ impl GfxBoolKey {
             Self::EyeAdaptation => g.eye_adaptation = next,
             Self::NeonGlow => g.neon_glow = next,
             Self::Sharpen => g.sharpen = next,
+            Self::Anisotropic => g.anisotropic = next,
+            Self::AuthoredMaterials => g.authored_materials = next,
+            Self::AuthoredReflections => g.authored_reflections = next,
             Self::WaterMirror => g.water_mirror = next,
             Self::WaterReflections => g.water_reflections = next,
             Self::WaterEffects => g.water_effects = next,

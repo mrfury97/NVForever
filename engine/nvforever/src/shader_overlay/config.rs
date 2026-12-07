@@ -8,6 +8,12 @@ use crate::bend_shadows::{
 use crate::fog::FogTuning;
 use crate::pbr_dof::PbrDofTuning;
 use crate::sky::SkyTuning;
+use crate::ssao::AoTuning;
+use crate::ssgi::SsgiTuning;
+use crate::volumetric_clouds::{CloudType, CloudView, MAX_STEPS, MIN_STEPS, START_VALUES, VIEW_STEPS};
+use crate::volumetric_clouds_light::{LightWeight, LIGHT_WEIGHTS, START_LIGHT};
+use crate::volumetric_clouds_tune::TuneOverrides;
+use crate::volumetric_clouds_wisp::START_WISP;
 use crate::tone_presets::{
     AdaptationPreset, AtmospherePreset, BloomPreset, LightingPreset, LightingSlot, LutPreset,
     PostPreset, PresetCurve, SectionGrading, TonePreset, ADAPT_EV_BIAS_RANGE, ADAPT_SPEED_RANGE,
@@ -56,6 +62,23 @@ pub const DOF_DISTANT_END_RANGE: (f32, f32) = (10_000.0, 250_000.0);
 pub const DOF_DISTANT_STRENGTH_RANGE: (f32, f32) = (0.0, 4.0);
 pub const TEXT_SCALE_RANGE: (f32, f32) = (0.75, 1.5);
 pub const SIDEBAR_WIDTH_RANGE: (f32, f32) = (160.0, 420.0);
+
+pub const CLOUD_DENSITY_RANGE: (f32, f32) = (0.0, 4.0);
+pub const CLOUD_STEPS_RANGE: (u32, u32) = (MIN_STEPS, MAX_STEPS);
+pub const CLOUD_STRENGTH_RANGE: (f32, f32) = (0.0, 4.0);
+pub const CLOUD_SUN_COLOUR_RANGE: (f32, f32) = (0.0, 1.0);
+pub const CLOUD_NIGHT_PULL_RANGE: (f32, f32) = (0.0, 2.0);
+pub const CLOUD_WEIGHT_RANGE: (f32, f32) = (0.0, 4.0);
+
+pub const SSGI_STRENGTH_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
+pub const SSGI_RADIUS_SCALE_RANGE: (f32, f32) = (0.25, 2.5);
+
+pub const AO_RADIUS_RANGE: (f32, f32) = (8.0, 256.0);
+pub const AO_STRENGTH_SCALE_RANGE: (f32, f32) = (0.0, 2.5);
+pub const AO_FADE_START_RANGE: (f32, f32) = (500.0, 20_000.0);
+pub const AO_FADE_END_RANGE: (f32, f32) = (1000.0, 30_000.0);
+pub const AO_LAMPS_RANGE: (f32, f32) = (0.0, 1.0);
+pub const AO_EXPONENT_RANGE: (f32, f32) = (0.1, 2.0);
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
@@ -688,6 +711,228 @@ impl PbrDofConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CloudConfig {
+    pub density: f32,
+    pub steps: u32,
+    pub shape: f32,
+    pub erosion: f32,
+    pub wisp: f32,
+    pub sun_colour: f32,
+    pub night_pull: f32,
+    pub forward: f32,
+    pub backscatter: f32,
+    pub sun_gain: f32,
+    pub level_weight: f32,
+    pub powder: f32,
+    /// 0 = Weather Mix (Auto), 1 = Sheet, 2 = Cumulus, 3 = Tower
+    pub forced_type: u32,
+    /// 0 = Off, 1..=9 = CloudView variants
+    pub debug_view: u32,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            density: START_VALUES.density,
+            steps: VIEW_STEPS,
+            shape: START_VALUES.shape,
+            erosion: START_VALUES.erosion,
+            wisp: START_WISP,
+            sun_colour: START_LIGHT.sun_colour,
+            night_pull: START_LIGHT.night_pull,
+            forward: START_LIGHT.weights[LightWeight::Forward.index()],
+            backscatter: START_LIGHT.weights[LightWeight::Backscatter.index()],
+            sun_gain: START_LIGHT.weights[LightWeight::Sun.index()],
+            level_weight: START_LIGHT.weights[LightWeight::Level.index()],
+            powder: START_LIGHT.weights[LightWeight::Powder.index()],
+            forced_type: 0,
+            debug_view: 0,
+        }
+    }
+}
+
+pub fn cloud_view_from_u32(v: u32) -> CloudView {
+    match v {
+        1 => CloudView::Cover,
+        2 => CloudView::Vigour,
+        3 => CloudView::Count,
+        4 => CloudView::Noise,
+        5 => CloudView::Sun,
+        6 => CloudView::Ambient,
+        7 => CloudView::Depth,
+        8 => CloudView::Opacity,
+        9 => CloudView::BodyHeight,
+        _ => CloudView::None,
+    }
+}
+
+impl CloudConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.density = sanitize_f32(self.density, d.density, CLOUD_DENSITY_RANGE);
+        self.steps = self.steps.clamp(CLOUD_STEPS_RANGE.0, CLOUD_STEPS_RANGE.1);
+        self.shape = sanitize_f32(self.shape, d.shape, CLOUD_STRENGTH_RANGE);
+        self.erosion = sanitize_f32(self.erosion, d.erosion, CLOUD_STRENGTH_RANGE);
+        self.wisp = sanitize_f32(self.wisp, d.wisp, CLOUD_STRENGTH_RANGE);
+        self.sun_colour = sanitize_f32(self.sun_colour, d.sun_colour, CLOUD_SUN_COLOUR_RANGE);
+        self.night_pull = sanitize_f32(self.night_pull, d.night_pull, CLOUD_NIGHT_PULL_RANGE);
+        self.forward = sanitize_f32(self.forward, d.forward, CLOUD_WEIGHT_RANGE);
+        self.backscatter = sanitize_f32(self.backscatter, d.backscatter, CLOUD_WEIGHT_RANGE);
+        self.sun_gain = sanitize_f32(self.sun_gain, d.sun_gain, CLOUD_WEIGHT_RANGE);
+        self.level_weight = sanitize_f32(self.level_weight, d.level_weight, CLOUD_WEIGHT_RANGE);
+        self.powder = sanitize_f32(self.powder, d.powder, CLOUD_WEIGHT_RANGE);
+        self.forced_type = self.forced_type.min(3);
+        self.debug_view = self.debug_view.min(9);
+    }
+
+    pub fn to_tune_overrides(&self) -> TuneOverrides {
+        let d = Self::default();
+        let diff = |a: f32, b: f32| (a - b).abs() > 1e-4;
+        let mut weights = [None; LIGHT_WEIGHTS];
+        if diff(self.forward, d.forward) {
+            weights[LightWeight::Forward.index()] = Some(self.forward);
+        }
+        if diff(self.backscatter, d.backscatter) {
+            weights[LightWeight::Backscatter.index()] = Some(self.backscatter);
+        }
+        if diff(self.sun_gain, d.sun_gain) {
+            weights[LightWeight::Sun.index()] = Some(self.sun_gain);
+        }
+        if diff(self.level_weight, d.level_weight) {
+            weights[LightWeight::Level.index()] = Some(self.level_weight);
+        }
+        if diff(self.powder, d.powder) {
+            weights[LightWeight::Powder.index()] = Some(self.powder);
+        }
+        TuneOverrides {
+            density: diff(self.density, d.density).then_some(self.density),
+            steps: (self.steps != d.steps).then_some(self.steps),
+            view: (self.debug_view != 0).then_some(cloud_view_from_u32(self.debug_view)),
+            forced: match self.forced_type {
+                1 => Some(Some(CloudType::Sheet)),
+                2 => Some(Some(CloudType::Cumulus)),
+                3 => Some(Some(CloudType::Tower)),
+                _ => None,
+            },
+            shape: diff(self.shape, d.shape).then_some(self.shape),
+            erosion: diff(self.erosion, d.erosion).then_some(self.erosion),
+            weights,
+            sun_colour: diff(self.sun_colour, d.sun_colour).then_some(self.sun_colour),
+            night_pull: diff(self.night_pull, d.night_pull).then_some(self.night_pull),
+            ..TuneOverrides::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SsgiConfig {
+    pub strength_scale: f32,
+    pub radius_scale: f32,
+    pub debug_view: bool,
+}
+
+impl Default for SsgiConfig {
+    fn default() -> Self {
+        Self {
+            strength_scale: 1.0,
+            radius_scale: 1.0,
+            debug_view: false,
+        }
+    }
+}
+
+impl From<SsgiTuning> for SsgiConfig {
+    fn from(t: SsgiTuning) -> Self {
+        Self {
+            strength_scale: t.strength_scale,
+            radius_scale: t.radius_scale,
+            debug_view: t.debug_view,
+        }
+    }
+}
+
+impl From<SsgiConfig> for SsgiTuning {
+    fn from(c: SsgiConfig) -> Self {
+        Self {
+            strength_scale: c.strength_scale,
+            radius_scale: c.radius_scale,
+            debug_view: c.debug_view,
+        }
+    }
+}
+
+impl SsgiConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.strength_scale = sanitize_f32(self.strength_scale, d.strength_scale, SSGI_STRENGTH_SCALE_RANGE);
+        self.radius_scale = sanitize_f32(self.radius_scale, d.radius_scale, SSGI_RADIUS_SCALE_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AoConfig {
+    pub radius: f32,
+    pub strength_scale: f32,
+    pub fade_start: f32,
+    pub fade_end: f32,
+    pub lamps: f32,
+    pub exponent: f32,
+    pub multibounce: bool,
+    pub debug_view: bool,
+}
+
+impl Default for AoConfig {
+    fn default() -> Self {
+        Self::from(AoTuning::default())
+    }
+}
+
+impl From<AoTuning> for AoConfig {
+    fn from(t: AoTuning) -> Self {
+        Self {
+            radius: t.radius,
+            strength_scale: t.strength_scale,
+            fade_start: t.fade_start,
+            fade_end: t.fade_end,
+            lamps: t.lamps,
+            exponent: t.exponent,
+            multibounce: t.multibounce,
+            debug_view: t.debug_view,
+        }
+    }
+}
+
+impl From<AoConfig> for AoTuning {
+    fn from(c: AoConfig) -> Self {
+        Self {
+            radius: c.radius,
+            strength_scale: c.strength_scale,
+            fade_start: c.fade_start,
+            fade_end: c.fade_end,
+            lamps: c.lamps,
+            exponent: c.exponent,
+            multibounce: c.multibounce,
+            debug_view: c.debug_view,
+        }
+    }
+}
+
+impl AoConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.radius = sanitize_f32(self.radius, d.radius, AO_RADIUS_RANGE);
+        self.strength_scale = sanitize_f32(self.strength_scale, d.strength_scale, AO_STRENGTH_SCALE_RANGE);
+        self.fade_start = sanitize_f32(self.fade_start, d.fade_start, AO_FADE_START_RANGE);
+        self.fade_end = sanitize_f32(self.fade_end, d.fade_end, AO_FADE_END_RANGE).max(self.fade_start + 500.0);
+        self.lamps = sanitize_f32(self.lamps, d.lamps, AO_LAMPS_RANGE);
+        self.exponent = sanitize_f32(self.exponent, d.exponent, AO_EXPONENT_RANGE);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ShaderConfig {
@@ -697,6 +942,9 @@ pub struct ShaderConfig {
     pub bend_sss: BendSssConfig,
     pub fog: FogConfig,
     pub sky: SkyConfig,
+    pub clouds: CloudConfig,
+    pub ssgi: SsgiConfig,
+    pub ao: AoConfig,
     pub depth_of_field: PbrDofConfig,
 }
 
@@ -727,6 +975,9 @@ impl ShaderConfig {
         self.sky.brightness = sanitize_f32(self.sky.brightness, ds.brightness, SKY_BRIGHTNESS_RANGE);
 
         self.visual_preset.clamp_all();
+        self.clouds.clamp_all();
+        self.ssgi.clamp_all();
+        self.ao.clamp_all();
         self.depth_of_field.clamp_all();
 
         let st = StyleConfig::default();
@@ -780,6 +1031,61 @@ impl ShaderConfig {
             )
         };
         let lut_file_toml = toml::Value::String(vp.lut_file.clone());
+        let tail_toml = format!(
+            "\n[clouds]\n\
+             density = {:.4}\n\
+             steps = {}\n\
+             shape = {:.4}\n\
+             erosion = {:.4}\n\
+             wisp = {:.4}\n\
+             sun_colour = {:.4}\n\
+             night_pull = {:.4}\n\
+             forward = {:.4}\n\
+             backscatter = {:.4}\n\
+             sun_gain = {:.4}\n\
+             level_weight = {:.4}\n\
+             powder = {:.4}\n\
+             forced_type = {}\n\
+             debug_view = {}\n\n\
+             [ssgi]\n\
+             strength_scale = {:.4}\n\
+             radius_scale = {:.4}\n\
+             debug_view = {}\n\n\
+             [ao]\n\
+             radius = {:.2}\n\
+             strength_scale = {:.4}\n\
+             fade_start = {:.1}\n\
+             fade_end = {:.1}\n\
+             lamps = {:.4}\n\
+             exponent = {:.4}\n\
+             multibounce = {}\n\
+             debug_view = {}\n",
+            c.clouds.density,
+            c.clouds.steps,
+            c.clouds.shape,
+            c.clouds.erosion,
+            c.clouds.wisp,
+            c.clouds.sun_colour,
+            c.clouds.night_pull,
+            c.clouds.forward,
+            c.clouds.backscatter,
+            c.clouds.sun_gain,
+            c.clouds.level_weight,
+            c.clouds.powder,
+            c.clouds.forced_type,
+            c.clouds.debug_view,
+            c.ssgi.strength_scale,
+            c.ssgi.radius_scale,
+            c.ssgi.debug_view,
+            c.ao.radius,
+            c.ao.strength_scale,
+            c.ao.fade_start,
+            c.ao.fade_end,
+            c.ao.lamps,
+            c.ao.exponent,
+            c.ao.multibounce,
+            c.ao.debug_view,
+        );
         let d = &c.depth_of_field;
         let dof_toml = format!(
             "\n[depth_of_field]\n\
@@ -886,7 +1192,7 @@ impl ShaderConfig {
              density_scale = {:.4}\n\
              power_scale = {:.4}\n\n\
              [sky]\n\
-             brightness = {:.4}\n{}",
+             brightness = {:.4}\n{}{}",
             c.style.skin,
             c.style.text_scale,
             c.style.sidebar_width,
@@ -934,6 +1240,7 @@ impl ShaderConfig {
             c.fog.power_scale,
             c.sky.brightness,
             dof_toml,
+            tail_toml,
         )
     }
 }

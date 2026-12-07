@@ -2012,8 +2012,7 @@ impl CloudStart {
 }
 
 /// The aids as read at the start, the live tuning's start configuration (#3032 stage 2e, L1;
-/// volumetric_clouds_tune.rs: a tune file's values go on top of these).
-#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+/// volumetric_clouds_tune.rs: a tune file's or overlay's values go on top of these).
 pub fn start_aids() -> CloudAids {
     START.aids
 }
@@ -2140,8 +2139,8 @@ impl Plugin for VolumetricCloudsPlugin {
                     .before(bevy::asset::AssetEventSystems)
                     .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             );
-        // The live tuning (#3032 stage 2e): the tune file looked at before the cuts are counted.
-        #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+        // The live tuning (#3032 stage 2e + ShaderOverlay live sliders): initialized in all builds;
+        // the tune file poller skips disk polling when no tune file env var is configured.
         app.init_resource::<crate::volumetric_clouds_tune::CloudTune>()
             .add_systems(Update, crate::volumetric_clouds_tune::poll_tune.run_if(volume_in_use).before(count_sky_jumps));
     }
@@ -2419,7 +2418,6 @@ fn follow_volume(
         Option<Res<crate::tone_presets::TonePresets>>,
         Option<Res<nvf_play::creator::CreatorMenu>>,
     ),
-    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     tune: Option<Res<crate::volumetric_clouds_tune::CloudTune>>,
 ) {
     let (on, level) = graphics.map_or((false, CloudLevel::default()), |g| (g.volumetric_clouds, g.volumetric_clouds_level));
@@ -2540,11 +2538,8 @@ fn follow_volume(
         // The light model in force at the start, one line either way (#3032 stage 2e, L2).
         info!("volumetric clouds: light: {}", aids.light.model_text());
     }
-    // The aids in force: the start's, with a tune file's values on top where there can be one.
-    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    // The aids in force: the start's, with a tune file's or overlay's values on top.
     let aids = tune.as_deref().map_or(START.aids, |t| t.effective());
-    #[cfg(not(any(test, debug_assertions, feature = "dev-aids")))]
-    let aids = START.aids;
     let Ok(temporal) = cam.single() else { return };
     // The proxy is the dome's mesh (drawn depth-Equal on it), made again when the dome is
     // (another worldspace).
@@ -2805,7 +2800,6 @@ fn count_sky_jumps(
     mut request: ResMut<MediumRequest>,
     mut last: Local<Option<crate::medium::SkyMark>>,
     mut cuts: Local<u32>,
-    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     tune: Option<Res<crate::volumetric_clouds_tune::CloudTune>>,
 ) {
     let Some(s) = sky.as_deref() else { return };
@@ -2827,8 +2821,7 @@ fn count_sky_jumps(
     }
     *last = Some(mark);
     let total = *cuts;
-    // Each change of a tune file's effective values drops the history once too (#3032 stage 2e).
-    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    // Each change of effective values drops the history once too (#3032 stage 2e).
     let total = total.wrapping_add(tune.as_ref().map_or(0, |t| t.edits()));
     if request.sky_cuts != total {
         request.sky_cuts = total;

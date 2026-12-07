@@ -390,8 +390,8 @@ pub fn tune_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     value.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// The live tuning's state: the start configuration, the file, the last good overrides, the
-/// effective values and how many times they changed.
+/// The live tuning's state: the start configuration, the file, the last good file overrides,
+/// the overlay UI overrides, the effective values and how many times they changed.
 #[derive(Resource, Debug)]
 pub struct CloudTune {
     start: CloudAids,
@@ -399,6 +399,7 @@ pub struct CloudTune {
     next_poll: Option<Duration>,
     stamp: Option<(Option<SystemTime>, u64)>,
     good: TuneOverrides,
+    overlay: TuneOverrides,
     effective: CloudAids,
     told_bad: Vec<String>,
     told_unreadable: bool,
@@ -415,7 +416,56 @@ impl Default for CloudTune {
 
 impl CloudTune {
     pub fn new(start: CloudAids, path: Option<PathBuf>) -> Self {
-        CloudTune { start, path, next_poll: None, stamp: None, good: TuneOverrides::default(), effective: start, told_bad: Vec::new(), told_unreadable: false, told_on: false, edits: 0 }
+        CloudTune {
+            start,
+            path,
+            next_poll: None,
+            stamp: None,
+            good: TuneOverrides::default(),
+            overlay: TuneOverrides::default(),
+            effective: start,
+            told_bad: Vec::new(),
+            told_unreadable: false,
+            told_on: false,
+            edits: 0,
+        }
+    }
+
+    fn merged_overrides(&self) -> TuneOverrides {
+        let g = &self.good;
+        let o = &self.overlay;
+        let mut weights = [None; LIGHT_WEIGHTS];
+        for i in 0..LIGHT_WEIGHTS {
+            weights[i] = o.weights[i].or(g.weights[i]);
+        }
+        TuneOverrides {
+            density: o.density.or(g.density),
+            steps: o.steps.or(g.steps),
+            view: o.view.or(g.view),
+            forced: o.forced.or(g.forced),
+            shape: o.shape.or(g.shape),
+            erosion: o.erosion.or(g.erosion),
+            weights,
+            sun_colour: o.sun_colour.or(g.sun_colour),
+            night_pull: o.night_pull.or(g.night_pull),
+            moon_forward: o.moon_forward.or(g.moon_forward),
+            moon_back: o.moon_back.or(g.moon_back),
+            moon_cap: o.moon_cap.or(g.moon_cap),
+            wisp: o.wisp.or(g.wisp),
+        }
+    }
+
+    /// Apply live overrides from the Shader Overlay UI without waiting on a disk file.
+    pub fn set_overlay_overrides(&mut self, overlay: TuneOverrides) {
+        if self.overlay == overlay {
+            return;
+        }
+        self.overlay = overlay;
+        let next = self.start.with(&self.merged_overrides());
+        if next != self.effective {
+            self.effective = next;
+            self.edits = self.edits.wrapping_add(1);
+        }
     }
 
     /// The values the volume follows now.
@@ -468,7 +518,7 @@ impl CloudTune {
         }
         self.told_bad = parsed.bad.into_iter().map(|(line, _)| line).collect();
         self.good = parsed.overrides;
-        let next = self.start.with(&self.good);
+        let next = self.start.with(&self.merged_overrides());
         if next != self.effective {
             out.push(format!("volumetric clouds: tune file {}: {}", path.display(), describe(&self.start, &next)));
             self.effective = next;

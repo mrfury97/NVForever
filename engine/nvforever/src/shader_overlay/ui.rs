@@ -2,8 +2,11 @@
 //! (`MenuSkin.cpp`, `MenuWidgets.cpp`, `ImGuiManager.cpp`, `ImGuiSidebarAndTools.inl`).
 
 use super::config::{
-    self, LightingSlotConfig, SectionGradeConfig, VisualPresetConfig, BEND_BILINEAR_RANGE,
-    BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE, BEND_THICKNESS_RANGE, DOF_ADS_APERTURE_RANGE,
+    self, LightingSlotConfig, SectionGradeConfig, VisualPresetConfig, AO_EXPONENT_RANGE,
+    AO_FADE_END_RANGE, AO_FADE_START_RANGE, AO_LAMPS_RANGE, AO_RADIUS_RANGE,
+    AO_STRENGTH_SCALE_RANGE, BEND_BILINEAR_RANGE, BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE,
+    BEND_THICKNESS_RANGE, CLOUD_DENSITY_RANGE, CLOUD_NIGHT_PULL_RANGE, CLOUD_STEPS_RANGE,
+    CLOUD_SUN_COLOUR_RANGE, CLOUD_WEIGHT_RANGE, DOF_ADS_APERTURE_RANGE,
     DOF_ADS_CLEAR_RANGE, DOF_ANAMORPHIC_RANGE, DOF_APERTURE_RANGE, DOF_BLUR_SCALE_RANGE,
     DOF_CROP_FACTOR_RANGE, DOF_DISTANT_END_RANGE, DOF_DISTANT_START_RANGE,
     DOF_DISTANT_STRENGTH_RANGE, DOF_DISTORTION_RANGE, DOF_FOCAL_LENGTH_RANGE,
@@ -11,18 +14,22 @@ use super::config::{
     DOF_MAX_BLUR_RANGE, DOF_PIPBOY_FOCUS_RANGE, DOF_ROTATION_RANGE, DOF_SCATTER_INTENS_RANGE,
     DOF_SCATTER_THRESH_RANGE, DOF_SENSOR_SIZE_RANGE, DOF_SPHERICAL_RANGE, DOF_SPRITES_RANGE,
     DOF_TEMPORAL_RANGE, FOG_DENSITY_RANGE, FOG_POWER_RANGE, SIDEBAR_WIDTH_RANGE,
-    SKY_BRIGHTNESS_RANGE, TEXT_SCALE_RANGE,
+    SKY_BRIGHTNESS_RANGE, SSGI_RADIUS_SCALE_RANGE, SSGI_STRENGTH_SCALE_RANGE, TEXT_SCALE_RANGE,
 };
 use super::skin::{Palette, BUILT_IN_SKINS};
 use super::{
     DragMode, FolderId, GfxBoolKey, MenuDrop, PageId, ShaderOverlayFont, ShaderOverlayState,
 };
 use crate::bend_shadows::{hook_state, HookState};
-use crate::graphics::Graphics;
+use crate::distant_objects::DistantObjects;
+use crate::full_detail::FullDetail;
+use crate::graphics::{Graphics, MsaaSetting, ScreenAa, AA_CHOICES, SHADOW_FILTERS};
 use crate::lights::linear_tonemap_active;
 use crate::medium_air_demand::{AirStrengthSetting, STRENGTH_MOST};
+use crate::settings::KeptQuality;
 use crate::sky::SkyState;
 use crate::ssao::AoLevel;
+use bevy::light::ShadowFilteringMethod;
 use crate::tone_presets::{
     PresetCurve, TonePresets, ADAPT_EV_BIAS_RANGE, ADAPT_SPEED_RANGE, AO_SCALE_RANGE,
     BLOOM_HALATION_RANGE, BLOOM_INTENSITY_RANGE, BLOOM_THRESHOLD_RANGE, CONTRAST_RANGE,
@@ -32,6 +39,7 @@ use crate::tone_presets::{
     SHAFTS_SCALE_RANGE, SHARPENING_RANGE, SKY_SATURATION_RANGE, TEMPERATURE_RANGE, TINT_RANGE,
     VIGNETTE_RANGE, WARMTH_RANGE,
 };
+use crate::upscaler::{DlssModel, UpscaleQuality, Upscaler, UpscalerChoice};
 use crate::volumetric_clouds::CloudLevel;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
@@ -141,6 +149,9 @@ pub(super) enum ToggleKey {
     PresetBypass,
     TonemapEnable,
     BendDebug,
+    AoMultibounce,
+    AoDebug,
+    SsgiDebug,
     PbrDofEnable,
     PbrDofScatter,
     PbrDofDistantBlur,
@@ -152,7 +163,15 @@ pub(super) struct ToggleButton(ToggleKey);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChoiceKey {
     CloudLevel,
+    CloudForcedType,
     AoLevel,
+    ShadowFilter,
+    ScreenAa,
+    Upscaler,
+    UpscaleQuality,
+    DlssModel,
+    FullDetail,
+    DistantObjects,
     TonemapPreset,
     TonemapCurve,
     LutFile,
@@ -201,6 +220,18 @@ pub(super) enum LightingField {
 pub(super) enum SliderKey {
     SkyBrightness,
     SkySaturation,
+    CloudDensity,
+    CloudSteps,
+    CloudShape,
+    CloudErosion,
+    CloudWisp,
+    CloudSunColour,
+    CloudNightPull,
+    CloudForward,
+    CloudBackscatter,
+    CloudSunGain,
+    CloudLevelWeight,
+    CloudPowder,
     FogDensity,
     FogPower,
     PresetFogDensity,
@@ -209,6 +240,14 @@ pub(super) enum SliderKey {
     BendThickness,
     BendBilinear,
     BendContrast,
+    AoStrength,
+    AoRadius,
+    AoLamps,
+    AoExponent,
+    AoFadeStart,
+    AoFadeEnd,
+    SsgiStrength,
+    SsgiRadius,
     AirStrength,
     ShaftsScale,
     TonemapExposure,
@@ -308,6 +347,18 @@ impl SliderKey {
         match self {
             Self::SkyBrightness => (SKY_BRIGHTNESS_RANGE.0, SKY_BRIGHTNESS_RANGE.1, 0.05, false),
             Self::SkySaturation => (SKY_SATURATION_RANGE.0, SKY_SATURATION_RANGE.1, 0.05, false),
+            Self::CloudDensity => (CLOUD_DENSITY_RANGE.0, CLOUD_DENSITY_RANGE.1, 0.05, false),
+            Self::CloudSteps => (CLOUD_STEPS_RANGE.0 as f32, CLOUD_STEPS_RANGE.1 as f32, 4.0, true),
+            Self::CloudShape
+            | Self::CloudErosion
+            | Self::CloudWisp
+            | Self::CloudForward
+            | Self::CloudBackscatter
+            | Self::CloudSunGain
+            | Self::CloudLevelWeight
+            | Self::CloudPowder => (CLOUD_WEIGHT_RANGE.0, CLOUD_WEIGHT_RANGE.1, 0.05, false),
+            Self::CloudSunColour => (CLOUD_SUN_COLOUR_RANGE.0, CLOUD_SUN_COLOUR_RANGE.1, 0.05, false),
+            Self::CloudNightPull => (CLOUD_NIGHT_PULL_RANGE.0, CLOUD_NIGHT_PULL_RANGE.1, 0.05, false),
             Self::FogDensity => (FOG_DENSITY_RANGE.0, FOG_DENSITY_RANGE.1, 0.05, false),
             Self::FogPower => (FOG_POWER_RANGE.0, FOG_POWER_RANGE.1, 0.05, false),
             Self::PresetFogDensity => (PRESET_FOG_DENSITY_RANGE.0, PRESET_FOG_DENSITY_RANGE.1, 0.05, false),
@@ -316,6 +367,14 @@ impl SliderKey {
             Self::BendThickness => (BEND_THICKNESS_RANGE.0, BEND_THICKNESS_RANGE.1, 0.002, false),
             Self::BendBilinear => (BEND_BILINEAR_RANGE.0, BEND_BILINEAR_RANGE.1, 0.02, false),
             Self::BendContrast => (BEND_CONTRAST_RANGE.0, BEND_CONTRAST_RANGE.1, 0.05, false),
+            Self::AoStrength => (AO_STRENGTH_SCALE_RANGE.0, AO_STRENGTH_SCALE_RANGE.1, 0.05, false),
+            Self::AoRadius => (AO_RADIUS_RANGE.0, AO_RADIUS_RANGE.1, 4.0, false),
+            Self::AoLamps => (AO_LAMPS_RANGE.0, AO_LAMPS_RANGE.1, 0.05, false),
+            Self::AoExponent => (AO_EXPONENT_RANGE.0, AO_EXPONENT_RANGE.1, 0.05, false),
+            Self::AoFadeStart => (AO_FADE_START_RANGE.0, AO_FADE_START_RANGE.1, 250.0, false),
+            Self::AoFadeEnd => (AO_FADE_END_RANGE.0, AO_FADE_END_RANGE.1, 500.0, false),
+            Self::SsgiStrength => (SSGI_STRENGTH_SCALE_RANGE.0, SSGI_STRENGTH_SCALE_RANGE.1, 0.05, false),
+            Self::SsgiRadius => (SSGI_RADIUS_SCALE_RANGE.0, SSGI_RADIUS_SCALE_RANGE.1, 0.05, false),
             Self::AirStrength => (0.0, STRENGTH_MOST, 0.05, false),
             Self::ShaftsScale => (SHAFTS_SCALE_RANGE.0, SHAFTS_SCALE_RANGE.1, 0.05, false),
             Self::TonemapExposure => (EXPOSURE_RANGE.0, EXPOSURE_RANGE.1, 0.05, false),
@@ -376,6 +435,18 @@ impl SliderKey {
         match self {
             Self::SkyBrightness => cfg.sky.brightness,
             Self::SkySaturation => vp.sky_saturation,
+            Self::CloudDensity => cfg.clouds.density,
+            Self::CloudSteps => cfg.clouds.steps as f32,
+            Self::CloudShape => cfg.clouds.shape,
+            Self::CloudErosion => cfg.clouds.erosion,
+            Self::CloudWisp => cfg.clouds.wisp,
+            Self::CloudSunColour => cfg.clouds.sun_colour,
+            Self::CloudNightPull => cfg.clouds.night_pull,
+            Self::CloudForward => cfg.clouds.forward,
+            Self::CloudBackscatter => cfg.clouds.backscatter,
+            Self::CloudSunGain => cfg.clouds.sun_gain,
+            Self::CloudLevelWeight => cfg.clouds.level_weight,
+            Self::CloudPowder => cfg.clouds.powder,
             Self::FogDensity => cfg.fog.density_scale,
             Self::FogPower => cfg.fog.power_scale,
             Self::PresetFogDensity => vp.fog_density,
@@ -384,6 +455,14 @@ impl SliderKey {
             Self::BendThickness => cfg.bend_sss.surface_thickness,
             Self::BendBilinear => cfg.bend_sss.bilinear_threshold,
             Self::BendContrast => cfg.bend_sss.shadow_contrast,
+            Self::AoStrength => cfg.ao.strength_scale,
+            Self::AoRadius => cfg.ao.radius,
+            Self::AoLamps => cfg.ao.lamps,
+            Self::AoExponent => cfg.ao.exponent,
+            Self::AoFadeStart => cfg.ao.fade_start,
+            Self::AoFadeEnd => cfg.ao.fade_end,
+            Self::SsgiStrength => cfg.ssgi.strength_scale,
+            Self::SsgiRadius => cfg.ssgi.radius_scale,
             Self::AirStrength => air.map_or(1.0, |a| a.0),
             Self::ShaftsScale => vp.shafts_strength,
             Self::TonemapExposure => vp.exposure,
@@ -467,12 +546,40 @@ impl SliderKey {
         let vp = &mut cfg.visual_preset;
         match self {
             Self::SkyBrightness => cfg.sky.brightness = clamped,
+            Self::CloudDensity => cfg.clouds.density = clamped,
+            Self::CloudSteps => cfg.clouds.steps = clamped as u32,
+            Self::CloudShape => cfg.clouds.shape = clamped,
+            Self::CloudErosion => cfg.clouds.erosion = clamped,
+            Self::CloudWisp => cfg.clouds.wisp = clamped,
+            Self::CloudSunColour => cfg.clouds.sun_colour = clamped,
+            Self::CloudNightPull => cfg.clouds.night_pull = clamped,
+            Self::CloudForward => cfg.clouds.forward = clamped,
+            Self::CloudBackscatter => cfg.clouds.backscatter = clamped,
+            Self::CloudSunGain => cfg.clouds.sun_gain = clamped,
+            Self::CloudLevelWeight => cfg.clouds.level_weight = clamped,
+            Self::CloudPowder => cfg.clouds.powder = clamped,
             Self::FogDensity => cfg.fog.density_scale = clamped,
             Self::FogPower => cfg.fog.power_scale = clamped,
             Self::BendSamples => cfg.bend_sss.sample_multiplier = clamped as u32,
             Self::BendThickness => cfg.bend_sss.surface_thickness = clamped,
             Self::BendBilinear => cfg.bend_sss.bilinear_threshold = clamped,
             Self::BendContrast => cfg.bend_sss.shadow_contrast = clamped,
+            Self::AoStrength => cfg.ao.strength_scale = clamped,
+            Self::AoRadius => cfg.ao.radius = clamped,
+            Self::AoLamps => cfg.ao.lamps = clamped,
+            Self::AoExponent => cfg.ao.exponent = clamped,
+            Self::AoFadeStart => {
+                cfg.ao.fade_start = clamped;
+                cfg.ao.fade_end = cfg.ao.fade_end.max(clamped + 500.0).min(AO_FADE_END_RANGE.1);
+            }
+            Self::AoFadeEnd => {
+                cfg.ao.fade_end = clamped;
+                if cfg.ao.fade_start > clamped - 500.0 {
+                    cfg.ao.fade_start = (clamped - 500.0).max(AO_FADE_START_RANGE.0);
+                }
+            }
+            Self::SsgiStrength => cfg.ssgi.strength_scale = clamped,
+            Self::SsgiRadius => cfg.ssgi.radius_scale = clamped,
             Self::AirStrength => {
                 if let Some(a) = air {
                     a.0 = clamped;
@@ -700,6 +807,8 @@ impl SliderKey {
 
     fn format(self, v: f32) -> String {
         match self {
+            Self::CloudSteps => format!("{:.0}", v.round()),
+            Self::AoRadius | Self::AoFadeStart | Self::AoFadeEnd => format!("{v:.0}"),
             Self::BendSamples => format!("{:.0}x", v.round()),
             Self::BendThickness
             | Self::TonemapTemperature
@@ -747,7 +856,7 @@ pub(super) struct UiStructure {
     last_skin: String,
     last_scale: f32,
     last_dropdown: Option<MenuDrop>,
-    last_dirty_mask: u16,
+    last_dirty_mask: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -787,6 +896,8 @@ pub(super) fn update_overlay_ui(
         Option<ResMut<AirStrengthSetting>>,
         Option<ResMut<TonePresets>>,
         Option<Res<SkyState>>,
+        Option<ResMut<MsaaSetting>>,
+        Option<ResMut<KeptQuality>>,
     ),
     mut wheel: MessageReader<MouseWheel>,
     hosts: (
@@ -1119,8 +1230,17 @@ pub(super) fn update_overlay_ui(
             ToggleKey::Gfx(gk) => {
                 if let Some(ref mut g) = game_res.0 {
                     let next = gk.toggle(g);
+                    if *gk == GfxBoolKey::Anisotropic {
+                        nvf_assets::texture::set_anisotropy(if next { 16 } else { 8 });
+                    }
                     state.ini_dirty = true;
-                    state.status_line = if matches!(gk, GfxBoolKey::PhysicalPbr | GfxBoolKey::SubsurfaceScattering) {
+                    state.status_line = if matches!(
+                        gk,
+                        GfxBoolKey::PhysicalPbr
+                            | GfxBoolKey::SubsurfaceScattering
+                            | GfxBoolKey::AuthoredMaterials
+                            | GfxBoolKey::AuthoredReflections
+                    ) {
                         format!("Toggled {:?} -> {} (click Save & restart to apply)", gk, if next { "ON" } else { "OFF" })
                     } else {
                         format!("Toggled {:?} -> {}", gk, if next { "ON" } else { "OFF" })
@@ -1155,6 +1275,15 @@ pub(super) fn update_overlay_ui(
             ToggleKey::BendDebug => {
                 state.config.bend_sss.debug_view = !state.config.bend_sss.debug_view;
             }
+            ToggleKey::AoMultibounce => {
+                state.config.ao.multibounce = !state.config.ao.multibounce;
+            }
+            ToggleKey::AoDebug => {
+                state.config.ao.debug_view = !state.config.ao.debug_view;
+            }
+            ToggleKey::SsgiDebug => {
+                state.config.ssgi.debug_view = !state.config.ssgi.debug_view;
+            }
             ToggleKey::PbrDofEnable => {
                 let next = !state.config.depth_of_field.enabled;
                 state.config.depth_of_field.enabled = next;
@@ -1181,10 +1310,87 @@ pub(super) fn update_overlay_ui(
                     state.ini_dirty = true;
                 }
             }
+            ChoiceKey::CloudForcedType => {
+                let next = (state.config.clouds.forced_type.min(3) as isize + (*dir as isize)).rem_euclid(4) as u32;
+                state.config.clouds.forced_type = next;
+                state.status_line = format!("Cloud type: {}", cloud_forced_type_name(next));
+            }
             ChoiceKey::AoLevel => {
                 if let Some(ref mut g) = game_res.0 {
                     g.ambient_occlusion_level = cycle_ao_level(g.ambient_occlusion_level, *dir);
                     state.ini_dirty = true;
+                }
+            }
+            ChoiceKey::ShadowFilter => {
+                if let Some(ref mut g) = game_res.0 {
+                    g.shadow_filter = cycle_shadow_filter(g.shadow_filter, *dir);
+                    state.ini_dirty = true;
+                }
+            }
+            ChoiceKey::ScreenAa => {
+                if let Some(ref mut g) = game_res.0 {
+                    let cur = aa_choice_index(Some(g), game_res.4.as_deref());
+                    let next = (cur as isize + (*dir as isize)).rem_euclid(AA_CHOICES.len() as isize) as usize;
+                    let (label, aa, msaa_val) = AA_CHOICES[next];
+                    g.screen_aa = aa;
+                    if aa == ScreenAa::Off {
+                        if let Some(ref mut msaa) = game_res.4 {
+                            msaa.0 = msaa_val;
+                        }
+                    }
+                    state.ini_dirty = true;
+                    state.status_line = format!("Anti-aliasing: {label}");
+                }
+            }
+            ChoiceKey::Upscaler => {
+                if let Some(ref mut g) = game_res.0 {
+                    let kept = game_res.5.as_deref().map_or(UpscaleQuality::default(), |k| k.0);
+                    let cur_q = g.upscaler.quality().unwrap_or(kept);
+                    if let Some(ref mut kq) = game_res.5 {
+                        kq.0 = cur_q;
+                    }
+                    let next_u = cycle_upscaler(g.upscaler.upscaler(), *dir);
+                    g.upscaler = UpscalerChoice::new(next_u, cur_q);
+                    state.ini_dirty = true;
+                    state.status_line = if next_u == Upscaler::Dlss {
+                        "Upscaler: DLSS (Save & restart if DLSS wasn't initialized)".into()
+                    } else {
+                        format!("Upscaler: {}", g.upscaler.describe())
+                    };
+                }
+            }
+            ChoiceKey::UpscaleQuality => {
+                if let Some(ref mut g) = game_res.0 {
+                    let kept = game_res.5.as_deref().map_or(UpscaleQuality::default(), |k| k.0);
+                    let cur_q = g.upscaler.quality().unwrap_or(kept);
+                    let next_q = cycle_upscale_quality(cur_q, *dir);
+                    if let Some(ref mut kq) = game_res.5 {
+                        kq.0 = next_q;
+                    }
+                    g.upscaler = UpscalerChoice::new(g.upscaler.upscaler(), next_q);
+                    state.ini_dirty = true;
+                    state.status_line = format!("Upscaling mode: {}", next_q.name());
+                }
+            }
+            ChoiceKey::DlssModel => {
+                if let Some(ref mut g) = game_res.0 {
+                    g.dlss_model = cycle_dlss_model(g.dlss_model, *dir);
+                    state.ini_dirty = true;
+                    state.status_line = format!("DLSS model: {}", g.dlss_model.name());
+                }
+            }
+            ChoiceKey::FullDetail => {
+                if let Some(ref mut g) = game_res.0 {
+                    g.full_detail = cycle_full_detail(g.full_detail, *dir);
+                    state.ini_dirty = true;
+                    state.status_line = format!("Full-detail scenery: {}", g.full_detail.name());
+                }
+            }
+            ChoiceKey::DistantObjects => {
+                if let Some(ref mut g) = game_res.0 {
+                    g.distant_objects = cycle_distant_objects(g.distant_objects, *dir);
+                    state.ini_dirty = true;
+                    state.status_line = format!("Distant objects: {}", g.distant_objects.name());
                 }
             }
             ChoiceKey::TonemapPreset => {
@@ -1322,6 +1528,9 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PresetBypass => game_res.2.as_deref().is_some_and(TonePresets::is_bypassed),
         ToggleKey::TonemapEnable => cfg.visual_preset.enabled,
         ToggleKey::BendDebug => cfg.bend_sss.debug_view,
+        ToggleKey::AoMultibounce => cfg.ao.multibounce,
+        ToggleKey::AoDebug => cfg.ao.debug_view,
+        ToggleKey::SsgiDebug => cfg.ssgi.debug_view,
         ToggleKey::PbrDofEnable => cfg.depth_of_field.enabled,
         ToggleKey::PbrDofScatter => cfg.depth_of_field.scatter_enabled,
         ToggleKey::PbrDofDistantBlur => cfg.depth_of_field.distant_blur,
@@ -1349,6 +1558,9 @@ pub(super) fn update_overlay_ui(
         ToggleKey::Gfx(GfxBoolKey::EyeAdaptation),
         ToggleKey::Gfx(GfxBoolKey::NeonGlow),
         ToggleKey::Gfx(GfxBoolKey::Sharpen),
+        ToggleKey::Gfx(GfxBoolKey::Anisotropic),
+        ToggleKey::Gfx(GfxBoolKey::AuthoredMaterials),
+        ToggleKey::Gfx(GfxBoolKey::AuthoredReflections),
         ToggleKey::Gfx(GfxBoolKey::WaterMirror),
         ToggleKey::Gfx(GfxBoolKey::WaterReflections),
         ToggleKey::Gfx(GfxBoolKey::WaterEffects),
@@ -1358,6 +1570,9 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PresetBypass,
         ToggleKey::TonemapEnable,
         ToggleKey::BendDebug,
+        ToggleKey::AoMultibounce,
+        ToggleKey::AoDebug,
+        ToggleKey::SsgiDebug,
         ToggleKey::PbrDofEnable,
         ToggleKey::PbrDofScatter,
         ToggleKey::PbrDofDistantBlur,
@@ -1371,14 +1586,16 @@ pub(super) fn update_overlay_ui(
     }
 
     // Compute coarse dirty bitmask for sidebar folder/page ` *` marks.
-    let dirty_mask = (state.page_dirty(PageId::Sky) as u16)
-        | ((state.page_dirty(PageId::Fog) as u16) << 1)
-        | ((state.page_dirty(PageId::Shadows) as u16) << 2)
-        | ((state.page_dirty(PageId::TimeOfDay) as u16) << 3)
-        | ((state.page_dirty(PageId::VolumetricLight) as u16) << 4)
-        | ((state.page_dirty(PageId::Tonemapping) as u16) << 5)
-        | ((state.page_dirty(PageId::GlowBloom) as u16) << 6)
-        | ((state.page_dirty(PageId::DepthOfField) as u16) << 7);
+    let dirty_mask = (state.page_dirty(PageId::Sky) as u32)
+        | ((state.page_dirty(PageId::Clouds) as u32) << 1)
+        | ((state.page_dirty(PageId::Fog) as u32) << 2)
+        | ((state.page_dirty(PageId::Shadows) as u32) << 3)
+        | ((state.page_dirty(PageId::Indirect) as u32) << 4)
+        | ((state.page_dirty(PageId::TimeOfDay) as u32) << 5)
+        | ((state.page_dirty(PageId::VolumetricLight) as u32) << 6)
+        | ((state.page_dirty(PageId::Tonemapping) as u32) << 7)
+        | ((state.page_dirty(PageId::GlowBloom) as u32) << 8)
+        | ((state.page_dirty(PageId::DepthOfField) as u32) << 9);
 
     // 7. Structural rebuild ONLY when hosts exist and page/search/folders/dirty/open changed.
     let structure_dirty = !cache.last_open
@@ -1403,6 +1620,8 @@ pub(super) fn update_overlay_ui(
                 game_res.1.as_deref(),
                 game_res.2.as_deref(),
                 game_res.3.as_deref(),
+                game_res.4.as_deref(),
+                game_res.5.as_deref(),
             );
             cache.last_open = true;
             cache.last_page = Some(state.active_page);
@@ -1489,6 +1708,15 @@ pub(super) fn update_overlay_ui(
                     ToggleKey::BendDebug => {
                         state.config.bend_sss.debug_view != state.saved_config.bend_sss.debug_view
                     }
+                    ToggleKey::AoMultibounce => {
+                        state.config.ao.multibounce != state.saved_config.ao.multibounce
+                    }
+                    ToggleKey::AoDebug => {
+                        state.config.ao.debug_view != state.saved_config.ao.debug_view
+                    }
+                    ToggleKey::SsgiDebug => {
+                        state.config.ssgi.debug_view != state.saved_config.ssgi.debug_view
+                    }
                     ToggleKey::PbrDofEnable => {
                         state.config.depth_of_field.enabled != state.saved_config.depth_of_field.enabled
                     }
@@ -1507,39 +1735,14 @@ pub(super) fn update_overlay_ui(
                 pal.text,
             ),
             OverlayText::ChoiceValue(ck) => (
-                match ck {
-                    ChoiceKey::CloudLevel => {
-                        game_res.0.as_deref().map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string()
-                    }
-                    ChoiceKey::AoLevel => {
-                        game_res.0.as_deref().map_or("Quality", |g| g.ambient_occlusion_level.name()).to_string()
-                    }
-                    ChoiceKey::TonemapPreset => {
-                        let base = game_res
-                            .2
-                            .as_deref()
-                            .map_or_else(|| "Default".to_string(), |p| p.selected_preset_ref().name.clone());
-                        if state.config.visual_preset.enabled {
-                            format!("{base} (Live)")
-                        } else {
-                            base
-                        }
-                    }
-                    ChoiceKey::TonemapCurve => {
-                        curve_display_name(state.config.visual_preset.parsed_curve()).to_string()
-                    }
-                    ChoiceKey::LutFile => {
-                        lut_display_name(&state.config.visual_preset.lut_file).to_string()
-                    }
-                    ChoiceKey::PbrDofQuality => {
-                        crate::pbr_dof::PbrDofQuality::from_u32(state.config.depth_of_field.quality)
-                            .label()
-                            .to_string()
-                    }
-                    ChoiceKey::PbrDofDebugView => {
-                        dof_debug_name(state.config.depth_of_field.debug_view).to_string()
-                    }
-                },
+                choice_display_value(
+                    ck,
+                    &state.config,
+                    game_res.0.as_deref(),
+                    game_res.2.as_deref(),
+                    game_res.4.as_deref(),
+                    game_res.5.as_deref(),
+                ),
                 pal.text,
             ),
         };
@@ -2273,6 +2476,18 @@ fn slider_label(skey: SliderKey) -> &'static str {
     match skey {
         SliderKey::SkyBrightness => "Sky brightness",
         SliderKey::SkySaturation => "Sky saturation",
+        SliderKey::CloudDensity => "Cloud density scale",
+        SliderKey::CloudSteps => "March steps budget",
+        SliderKey::CloudShape => "Base shape relief",
+        SliderKey::CloudErosion => "Edge erosion",
+        SliderKey::CloudWisp => "High wisp strength",
+        SliderKey::CloudSunColour => "Sunlight colour share",
+        SliderKey::CloudNightPull => "Moonlight night pull",
+        SliderKey::CloudForward => "Forward scatter lobe",
+        SliderKey::CloudBackscatter => "Backscatter floor",
+        SliderKey::CloudSunGain => "Direct sun gain",
+        SliderKey::CloudLevelWeight => "Horizon level weight",
+        SliderKey::CloudPowder => "Powder sugar contrast",
         SliderKey::FogDensity => "Fog density scale",
         SliderKey::FogPower => "Fog power scale",
         SliderKey::PresetFogDensity => "Preset fog density",
@@ -2281,6 +2496,14 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::BendThickness => "Surface thickness",
         SliderKey::BendBilinear => "Bilinear threshold",
         SliderKey::BendContrast => "Shadow contrast",
+        SliderKey::AoStrength => "AO strength scale",
+        SliderKey::AoRadius => "AO world radius",
+        SliderKey::AoLamps => "AO unshadowed lamps weight",
+        SliderKey::AoExponent => "AO falloff exponent",
+        SliderKey::AoFadeStart => "AO fade start",
+        SliderKey::AoFadeEnd => "AO fade end",
+        SliderKey::SsgiStrength => "SSGI bounce strength",
+        SliderKey::SsgiRadius => "SSGI trace radius scale",
         SliderKey::AirStrength => "Volumetric light strength",
         SliderKey::ShaftsScale => "Light shafts / air scale",
         SliderKey::TonemapExposure => "Exposure (EV)",
@@ -2392,6 +2615,9 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::Gfx(GfxBoolKey::EyeAdaptation) => "Eye adaptation",
         ToggleKey::Gfx(GfxBoolKey::NeonGlow) => "Neon glow",
         ToggleKey::Gfx(GfxBoolKey::Sharpen) => "Sharpening (CAS)",
+        ToggleKey::Gfx(GfxBoolKey::Anisotropic) => "Anisotropic filtering 16x",
+        ToggleKey::Gfx(GfxBoolKey::AuthoredMaterials) => "Authored PBR materials",
+        ToggleKey::Gfx(GfxBoolKey::AuthoredReflections) => "Reflections on authored mats",
         ToggleKey::Gfx(GfxBoolKey::WaterMirror) => "Water mirror reflections",
         ToggleKey::Gfx(GfxBoolKey::WaterReflections) => "SSR water reflections",
         ToggleKey::Gfx(GfxBoolKey::WaterEffects) => "Water effects / caustics",
@@ -2401,6 +2627,9 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::PresetBypass => "A/B bypass (compare Default)",
         ToggleKey::TonemapEnable => "Live preset override",
         ToggleKey::BendDebug => "Bend mask debug view",
+        ToggleKey::AoMultibounce => "AO colored multibounce",
+        ToggleKey::AoDebug => "AO greyscale debug view",
+        ToggleKey::SsgiDebug => "SSGI isolate debug view",
         ToggleKey::PbrDofEnable => "Enable Modern PBR DoF",
         ToggleKey::PbrDofScatter => "GPU HDR bokeh scatter",
         ToggleKey::PbrDofDistantBlur => "Distant terrain blur",
@@ -2439,6 +2668,20 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::VolumetricClouds)), key: ToggleKey::Gfx(GfxBoolKey::VolumetricClouds), restart: false },
             RowSpec::Choice { label: "Cloud quality level", key: ChoiceKey::CloudLevel },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::CloudShadows)), key: ToggleKey::Gfx(GfxBoolKey::CloudShadows), restart: false },
+            RowSpec::Choice { label: "Force cloud type", key: ChoiceKey::CloudForcedType },
+            slider_row(SliderKey::CloudDensity),
+            slider_row(SliderKey::CloudSteps),
+            slider_row(SliderKey::CloudShape),
+            slider_row(SliderKey::CloudErosion),
+            slider_row(SliderKey::CloudWisp),
+            RowSpec::SubHeader("Cloud Lighting & Phase"),
+            slider_row(SliderKey::CloudSunColour),
+            slider_row(SliderKey::CloudNightPull),
+            slider_row(SliderKey::CloudForward),
+            slider_row(SliderKey::CloudBackscatter),
+            slider_row(SliderKey::CloudSunGain),
+            slider_row(SliderKey::CloudLevelWeight),
+            slider_row(SliderKey::CloudPowder),
         ],
         PageId::Fog => vec![
             RowSpec::SubHeader("Outdoor Fog & Haze"),
@@ -2460,6 +2703,7 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::BendBilinear),
             slider_row(SliderKey::BendContrast),
             RowSpec::SubHeader("Cascades & Skin"),
+            RowSpec::Choice { label: "Shadow filtering", key: ChoiceKey::ShadowFilter },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainShadows)), key: ToggleKey::Gfx(GfxBoolKey::TerrainShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::FineShadows)), key: ToggleKey::Gfx(GfxBoolKey::FineShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::SubsurfaceScattering)), key: ToggleKey::Gfx(GfxBoolKey::SubsurfaceScattering), restart: true },
@@ -2471,6 +2715,19 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::Ssgi)), key: ToggleKey::Gfx(GfxBoolKey::Ssgi), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::MeshTerrainBlend)), key: ToggleKey::Gfx(GfxBoolKey::MeshTerrainBlend), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::DistantLights)), key: ToggleKey::Gfx(GfxBoolKey::DistantLights), restart: false },
+            RowSpec::SubHeader("AO Parameters"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::AoMultibounce), key: ToggleKey::AoMultibounce, restart: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::AoDebug), key: ToggleKey::AoDebug, restart: false },
+            slider_row(SliderKey::AoStrength),
+            slider_row(SliderKey::AoRadius),
+            slider_row(SliderKey::AoLamps),
+            slider_row(SliderKey::AoExponent),
+            slider_row(SliderKey::AoFadeStart),
+            slider_row(SliderKey::AoFadeEnd),
+            RowSpec::SubHeader("SSGI Bounce Parameters"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::SsgiDebug), key: ToggleKey::SsgiDebug, restart: false },
+            slider_row(SliderKey::SsgiStrength),
+            slider_row(SliderKey::SsgiRadius),
         ],
         PageId::TimeOfDay => {
             let mut rows = Vec::new();
@@ -2591,6 +2848,17 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend)), key: ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling)), key: ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainParallax)), key: ToggleKey::Gfx(GfxBoolKey::TerrainParallax), restart: false },
+            RowSpec::SubHeader("Anti-Aliasing & Upscaling"),
+            RowSpec::Choice { label: "Anti-aliasing", key: ChoiceKey::ScreenAa },
+            RowSpec::Choice { label: "Upscaler", key: ChoiceKey::Upscaler },
+            RowSpec::Choice { label: "Upscaling mode", key: ChoiceKey::UpscaleQuality },
+            RowSpec::Choice { label: "DLSS model", key: ChoiceKey::DlssModel },
+            RowSpec::SubHeader("Textures & World Detail"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::Anisotropic)), key: ToggleKey::Gfx(GfxBoolKey::Anisotropic), restart: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::AuthoredMaterials)), key: ToggleKey::Gfx(GfxBoolKey::AuthoredMaterials), restart: true },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::AuthoredReflections)), key: ToggleKey::Gfx(GfxBoolKey::AuthoredReflections), restart: true },
+            RowSpec::Choice { label: "Full-detail scenery", key: ChoiceKey::FullDetail },
+            RowSpec::Choice { label: "Distant objects", key: ChoiceKey::DistantObjects },
         ],
         PageId::Status => Vec::new(),
     }
@@ -2607,6 +2875,8 @@ fn spawn_row(
     graphics: Option<&Graphics>,
     air: Option<&AirStrengthSetting>,
     presets: Option<&TonePresets>,
+    msaa: Option<&MsaaSetting>,
+    kept_q: Option<&KeptQuality>,
 ) {
     let label_col_w = Val::Px((185.0 * metrics.scale).min(230.0));
     let row_h = Val::Px(24.0 * metrics.scale);
@@ -2672,6 +2942,9 @@ fn spawn_row(
                 ToggleKey::PresetBypass => presets.is_some_and(TonePresets::is_bypassed),
                 ToggleKey::TonemapEnable => state.config.visual_preset.enabled,
                 ToggleKey::BendDebug => state.config.bend_sss.debug_view,
+                ToggleKey::AoMultibounce => state.config.ao.multibounce,
+                ToggleKey::AoDebug => state.config.ao.debug_view,
+                ToggleKey::SsgiDebug => state.config.ssgi.debug_view,
                 ToggleKey::PbrDofEnable => state.config.depth_of_field.enabled,
                 ToggleKey::PbrDofScatter => state.config.depth_of_field.scatter_enabled,
                 ToggleKey::PbrDofDistantBlur => state.config.depth_of_field.distant_blur,
@@ -2710,26 +2983,7 @@ fn spawn_row(
             });
         }
         RowSpec::Choice { label, key } => {
-            let val = match key {
-                ChoiceKey::CloudLevel => graphics.map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string(),
-                ChoiceKey::AoLevel => graphics.map_or("Quality", |g| g.ambient_occlusion_level.name()).to_string(),
-                ChoiceKey::TonemapPreset => {
-                    let base = presets.map_or_else(|| "Default".to_string(), |tp| tp.selected_preset_ref().name.clone());
-                    if state.config.visual_preset.enabled {
-                        format!("{base} (Live)")
-                    } else {
-                        base
-                    }
-                }
-                ChoiceKey::TonemapCurve => curve_display_name(state.config.visual_preset.parsed_curve()).to_string(),
-                ChoiceKey::LutFile => lut_display_name(&state.config.visual_preset.lut_file).to_string(),
-                ChoiceKey::PbrDofQuality => {
-                    crate::pbr_dof::PbrDofQuality::from_u32(state.config.depth_of_field.quality)
-                        .label()
-                        .to_string()
-                }
-                ChoiceKey::PbrDofDebugView => dof_debug_name(state.config.depth_of_field.debug_view).to_string(),
-            };
+            let val = choice_display_value(*key, &state.config, graphics, presets, msaa, kept_q);
             p.spawn(Node {
                 width: Val::Percent(100.0),
                 min_height: row_h,
@@ -2882,6 +3136,8 @@ fn build_content(
     air: Option<&AirStrengthSetting>,
     presets: Option<&TonePresets>,
     sky: Option<&SkyState>,
+    msaa: Option<&MsaaSetting>,
+    kept_q: Option<&KeptQuality>,
 ) {
     let q = state.search.trim().to_ascii_lowercase();
     commands.entity(host).with_children(|ct| {
@@ -2905,7 +3161,7 @@ fn build_content(
                     }
                     ct.spawn(txt(format!("{} > {}", folder.label(), pid.label()), metrics.font_px * 0.92, pal.text_disabled, font));
                     for r in &rows {
-                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets);
+                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q);
                         hits += 1;
                     }
                 }
@@ -3007,7 +3263,7 @@ fn build_content(
         }
 
         for r in page_rows(state.active_page) {
-            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets);
+            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q);
         }
     });
 }
@@ -3099,6 +3355,108 @@ fn available_lut_files(current: &str) -> Vec<String> {
     out.push(String::new());
     out.extend(found);
     out
+}
+
+fn choice_display_value(
+    ck: ChoiceKey,
+    cfg: &config::ShaderConfig,
+    graphics: Option<&Graphics>,
+    presets: Option<&TonePresets>,
+    msaa: Option<&MsaaSetting>,
+    kept_q: Option<&KeptQuality>,
+) -> String {
+    match ck {
+        ChoiceKey::CloudLevel => graphics.map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string(),
+        ChoiceKey::CloudForcedType => cloud_forced_type_name(cfg.clouds.forced_type).to_string(),
+        ChoiceKey::AoLevel => graphics.map_or("Quality", |g| g.ambient_occlusion_level.name()).to_string(),
+        ChoiceKey::ShadowFilter => {
+            let cur = graphics.map_or(ShadowFilteringMethod::Gaussian, |g| g.shadow_filter);
+            SHADOW_FILTERS
+                .iter()
+                .find(|&&(_, m)| m == cur)
+                .map_or("Smooth", |(n, _)| *n)
+                .to_string()
+        }
+        ChoiceKey::ScreenAa => AA_CHOICES[aa_choice_index(graphics, msaa)].0.to_string(),
+        ChoiceKey::Upscaler => graphics.map_or("Off", |g| g.upscaler.upscaler().name()).to_string(),
+        ChoiceKey::UpscaleQuality => {
+            let kept = kept_q.map_or(UpscaleQuality::default(), |k| k.0);
+            let q = graphics.and_then(|g| g.upscaler.quality()).unwrap_or(kept);
+            q.name().to_string()
+        }
+        ChoiceKey::DlssModel => graphics.map_or("Default", |g| g.dlss_model.name()).to_string(),
+        ChoiceKey::FullDetail => graphics.map_or("Off", |g| g.full_detail.name()).to_string(),
+        ChoiceKey::DistantObjects => graphics.map_or("Off", |g| g.distant_objects.name()).to_string(),
+        ChoiceKey::TonemapPreset => {
+            let base = presets.map_or_else(|| "Default".to_string(), |tp| tp.selected_preset_ref().name.clone());
+            if cfg.visual_preset.enabled {
+                format!("{base} (Live)")
+            } else {
+                base
+            }
+        }
+        ChoiceKey::TonemapCurve => curve_display_name(cfg.visual_preset.parsed_curve()).to_string(),
+        ChoiceKey::LutFile => lut_display_name(&cfg.visual_preset.lut_file).to_string(),
+        ChoiceKey::PbrDofQuality => crate::pbr_dof::PbrDofQuality::from_u32(cfg.depth_of_field.quality)
+            .label()
+            .to_string(),
+        ChoiceKey::PbrDofDebugView => dof_debug_name(cfg.depth_of_field.debug_view).to_string(),
+    }
+}
+
+fn cloud_forced_type_name(v: u32) -> &'static str {
+    match v {
+        1 => "Sheet",
+        2 => "Cumulus",
+        3 => "Tower",
+        _ => "Weather Mix (Auto)",
+    }
+}
+
+fn aa_choice_index(graphics: Option<&Graphics>, msaa: Option<&MsaaSetting>) -> usize {
+    let aa = graphics.map_or(ScreenAa::Off, |g| g.screen_aa);
+    let m = msaa.map_or(Msaa::Off, |ms| ms.0);
+    AA_CHOICES
+        .iter()
+        .position(|&(_, a, ms)| a == aa && (aa != ScreenAa::Off || ms == m))
+        .unwrap_or(0)
+}
+
+fn cycle_shadow_filter(cur: ShadowFilteringMethod, dir: i8) -> ShadowFilteringMethod {
+    let idx = SHADOW_FILTERS.iter().position(|&(_, m)| m == cur).unwrap_or(1);
+    let next = (idx as isize + (dir as isize)).rem_euclid(SHADOW_FILTERS.len() as isize) as usize;
+    SHADOW_FILTERS[next].1
+}
+
+fn cycle_upscaler(cur: Upscaler, dir: i8) -> Upscaler {
+    const ALL: [Upscaler; 4] = [Upscaler::Off, Upscaler::Fsr, Upscaler::Dlss, Upscaler::Sgsr2];
+    let idx = ALL.iter().position(|&x| x == cur).unwrap_or(0);
+    let next = (idx as isize + (dir as isize)).rem_euclid(ALL.len() as isize) as usize;
+    ALL[next]
+}
+
+fn cycle_upscale_quality(cur: UpscaleQuality, dir: i8) -> UpscaleQuality {
+    let idx = UpscaleQuality::ALL.iter().position(|&x| x == cur).unwrap_or(1);
+    let next = (idx as isize + (dir as isize)).rem_euclid(UpscaleQuality::ALL.len() as isize) as usize;
+    UpscaleQuality::ALL[next]
+}
+
+fn cycle_dlss_model(cur: DlssModel, dir: i8) -> DlssModel {
+    let idx = DlssModel::ALL.iter().position(|&x| x == cur).unwrap_or(0);
+    let next = (idx as isize + (dir as isize)).rem_euclid(DlssModel::ALL.len() as isize) as usize;
+    DlssModel::ALL[next]
+}
+
+fn cycle_full_detail(cur: FullDetail, dir: i8) -> FullDetail {
+    let idx = FullDetail::CHOICES.iter().position(|&(_, x)| x == cur).unwrap_or(0);
+    let next = (idx as isize + (dir as isize)).rem_euclid(FullDetail::CHOICES.len() as isize) as usize;
+    FullDetail::CHOICES[next].1
+}
+
+fn cycle_distant_objects(cur: DistantObjects, dir: i8) -> DistantObjects {
+    let idx = DistantObjects::CHOICES.iter().position(|&(_, x)| x == cur).unwrap_or(0);
+    let next = (idx as isize + (dir as isize)).rem_euclid(DistantObjects::CHOICES.len() as isize) as usize;
+    DistantObjects::CHOICES[next].1
 }
 
 fn cycle_cloud_level(cur: CloudLevel, dir: i8) -> CloudLevel {
