@@ -328,11 +328,24 @@ fn describe(weather: Option<&str>, has_moon: bool, phase: usize, d: &Detail, m: 
 
 // ---- Following the sky ----
 
+/// Live overlay tuning multiplier for Night Sky star/moon detail (`night_sky.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct NightSkyTuning {
+    pub detail_scale: f32,
+}
+
+impl Default for NightSkyTuning {
+    fn default() -> Self {
+        Self { detail_scale: 1.0 }
+    }
+}
+
 pub struct NightSkyPlugin;
 
 impl Plugin for NightSkyPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, update_detail.after(crate::sky::update_night_sky));
+        app.init_resource::<NightSkyTuning>()
+            .add_systems(Update, update_detail.after(crate::sky::update_night_sky));
     }
 }
 
@@ -360,8 +373,8 @@ struct DetailState {
 }
 
 /// What the detail depends on in the sky: climate, weather, the one fading out, the fade,
-/// the hour, the days passed (the phase), `--fog`.
-type Key = (u32, u32, Option<u32>, f32, f32, f32, Option<(f32, f32)>);
+/// the hour, the days passed (the phase), `--fog`, and live overlay detail scale bits.
+type Key = (u32, u32, Option<u32>, f32, f32, f32, Option<(f32, f32)>, u32);
 
 /// Every frame after the sky's parts: with the switch on, outdoors, the detail from the sky
 /// as it is now into each part's uniform where it moved; otherwise zero (once).
@@ -369,6 +382,7 @@ type Key = (u32, u32, Option<u32>, f32, f32, f32, Option<(f32, f32)>);
 fn update_detail(
     graphics: Option<Res<crate::graphics::Graphics>>,
     sky: Option<Res<SkyState>>,
+    tuning: Option<Res<NightSkyTuning>>,
     parts: Query<(&MeshMaterial3d<SkyMaterial>, Has<Stars>, Has<SkyDome>), Or<(With<Stars>, With<SkyDome>, With<CloudLayer>)>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
     mut state: Local<DetailState>,
@@ -405,7 +419,8 @@ fn update_detail(
                     }
                 }
             });
-            let key: Key = (sky.climate.form_id, sky.weather.form_id, sky.prev.as_ref().map(|p| p.form_id), sky.fade, sky.hour, sky.days_passed, sky.fog_override);
+            let mult = m * tuning.as_deref().map_or(1.0, |t| t.detail_scale);
+            let key: Key = (sky.climate.form_id, sky.weather.form_id, sky.prev.as_ref().map(|p| p.form_id), sky.fade, sky.hour, sky.days_passed, sky.fog_override, mult.to_bits());
             if let Some((_, d)) = state.derived.filter(|(k, _)| *k == key) {
                 d
             } else {
@@ -419,7 +434,7 @@ fn update_detail(
                     fog: sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog()),
                     fog_power: sky.fog_power(),
                     moonlight: sky.color(ColorType::Sunlight),
-                    multiplier: m,
+                    multiplier: mult,
                 };
                 let d = detail(&inputs);
                 // The log: on, when the lit share changes, and when the weather or its haze moves
@@ -427,12 +442,12 @@ fn update_detail(
                 let name = sky.weather.edid.as_deref();
                 let line = if !state.active {
                     state.active = true;
-                    Some(format!("night sky: detail on: {}", describe(name, has_moon, phase, &d, m)))
+                    Some(format!("night sky: detail on: {}", describe(name, has_moon, phase, &d, mult)))
                 } else {
                     let notable = state.logged.as_ref().is_none_or(|l| {
                         (has_moon && l.lit != d.lit) || (sky.time_scale <= 0.0 && (l.weather.as_deref() != name || (l.haze - d.haze).abs() >= 0.1))
                     });
-                    notable.then(|| format!("night sky: {}", describe(name, has_moon, phase, &d, m)))
+                    notable.then(|| format!("night sky: {}", describe(name, has_moon, phase, &d, mult)))
                 };
                 if let Some(line) = line {
                     info!("{line}");

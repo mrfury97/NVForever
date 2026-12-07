@@ -226,6 +226,24 @@ pub struct GrassCtx<'w> {
     fires: Option<ResMut<'w, GrassFires>>,
 }
 
+/// Live overlay tuning multipliers for grass wind & fade distance (`grass.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct GrassTuning {
+    pub wind_scale: f32,
+    pub fade_start_scale: f32,
+    pub fade_range_scale: f32,
+}
+
+impl Default for GrassTuning {
+    fn default() -> Self {
+        Self {
+            wind_scale: 1.0,
+            fade_start_scale: 1.0,
+            fade_range_scale: 1.0,
+        }
+    }
+}
+
 pub struct GrassPlugin(pub GrassConfig);
 
 impl Plugin for GrassPlugin {
@@ -233,6 +251,7 @@ impl Plugin for GrassPlugin {
         embedded_asset!(app, "grass.wesl");
         app.add_plugins(MaterialPlugin::<GrassMaterial>::default())
             .insert_resource(self.0)
+            .init_resource::<GrassTuning>()
             .init_resource::<GrassCache>()
             .init_resource::<GrassBurn>()
             .add_systems(Update, (wind.after(crate::sky::update_sky), cull.after(crate::world::stream)))
@@ -256,10 +275,22 @@ fn wind_magnitude(strength: f32) -> f32 {
 /// and the distances it goes at (the settings page's grass distance,
 /// `draw_distance.rs`): materials are only touched when these or the set of materials
 /// change.
-fn wind(sky: Res<crate::sky::SkyState>, config: Res<GrassConfig>, cache: Res<GrassCache>, frame: Res<bevy::diagnostic::FrameCount>, mut materials: ResMut<Assets<GrassMaterial>>, mut last: Local<(Vec4, Vec2, usize)>) {
+fn wind(
+    sky: Res<crate::sky::SkyState>,
+    config: Res<GrassConfig>,
+    tuning: Option<Res<GrassTuning>>,
+    cache: Res<GrassCache>,
+    frame: Res<bevy::diagnostic::FrameCount>,
+    mut materials: ResMut<Assets<GrassMaterial>>,
+    mut last: Local<(Vec4, Vec2, usize)>,
+) {
     let dir = crate::tree::wind_vector(&sky);
-    let wind = dir.truncate().extend(wind_magnitude(dir.w));
-    let fade = Vec2::new(config.fade_start, config.fade_range.max(1.0));
+    let gt = tuning.as_deref().copied().unwrap_or_default();
+    let wind = dir.truncate().extend(wind_magnitude(dir.w) * gt.wind_scale);
+    let fade = Vec2::new(
+        config.fade_start * gt.fade_start_scale,
+        (config.fade_range * gt.fade_range_scale).max(1.0),
+    );
     let built = cache.models.len();
     if *last == (wind, fade, built) {
         return;

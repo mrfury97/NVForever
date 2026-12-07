@@ -2,19 +2,25 @@
 //! (`MenuSkin.cpp`, `MenuWidgets.cpp`, `ImGuiManager.cpp`, `ImGuiSidebarAndTools.inl`).
 
 use super::config::{
-    self, LightingSlotConfig, SectionGradeConfig, VisualPresetConfig, AO_EXPONENT_RANGE,
-    AO_FADE_END_RANGE, AO_FADE_START_RANGE, AO_LAMPS_RANGE, AO_RADIUS_RANGE,
+    self, LightingSlotConfig, SectionGradeConfig, VisualPresetConfig, AERIAL_SCALE_RANGE,
+    AO_EXPONENT_RANGE, AO_FADE_END_RANGE, AO_FADE_START_RANGE, AO_LAMPS_RANGE, AO_RADIUS_RANGE,
     AO_STRENGTH_SCALE_RANGE, BEND_BILINEAR_RANGE, BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE,
     BEND_THICKNESS_RANGE, CLOUD_DENSITY_RANGE, CLOUD_NIGHT_PULL_RANGE, CLOUD_STEPS_RANGE,
-    CLOUD_SUN_COLOUR_RANGE, CLOUD_WEIGHT_RANGE, DOF_ADS_APERTURE_RANGE,
-    DOF_ADS_CLEAR_RANGE, DOF_ANAMORPHIC_RANGE, DOF_APERTURE_RANGE, DOF_BLUR_SCALE_RANGE,
-    DOF_CROP_FACTOR_RANGE, DOF_DISTANT_END_RANGE, DOF_DISTANT_START_RANGE,
+    CLOUD_SUN_COLOUR_RANGE, CLOUD_WEIGHT_RANGE, DISTANT_LIGHTS_SCALE_RANGE,
+    DOF_ADS_APERTURE_RANGE, DOF_ADS_CLEAR_RANGE, DOF_ANAMORPHIC_RANGE, DOF_APERTURE_RANGE,
+    DOF_BLUR_SCALE_RANGE, DOF_CROP_FACTOR_RANGE, DOF_DISTANT_END_RANGE, DOF_DISTANT_START_RANGE,
     DOF_DISTANT_STRENGTH_RANGE, DOF_DISTORTION_RANGE, DOF_FOCAL_LENGTH_RANGE,
     DOF_FOCUS_DEADBAND_RANGE, DOF_FOCUS_SPEED_RANGE, DOF_HIGHLIGHT_RANGE, DOF_MANUAL_FOCUS_RANGE,
     DOF_MAX_BLUR_RANGE, DOF_PIPBOY_FOCUS_RANGE, DOF_ROTATION_RANGE, DOF_SCATTER_INTENS_RANGE,
     DOF_SCATTER_THRESH_RANGE, DOF_SENSOR_SIZE_RANGE, DOF_SPHERICAL_RANGE, DOF_SPRITES_RANGE,
-    DOF_TEMPORAL_RANGE, FOG_DENSITY_RANGE, FOG_POWER_RANGE, SIDEBAR_WIDTH_RANGE,
-    SKY_BRIGHTNESS_RANGE, SSGI_RADIUS_SCALE_RANGE, SSGI_STRENGTH_SCALE_RANGE, TEXT_SCALE_RANGE,
+    DOF_TEMPORAL_RANGE, FOG_DENSITY_RANGE, FOG_POWER_RANGE, GRASS_DIST_SCALE_RANGE,
+    GRASS_WIND_SCALE_RANGE, HAZE_DENSITY_SCALE_RANGE, HAZE_SUN_MIX_RANGE, HEAT_AMP_SCALE_RANGE,
+    HEAT_FAR_FULL_RANGE, HEAT_FAR_START_RANGE, HEAT_HORIZ_SHARE_RANGE, IBL_INTENSITY_SCALE_RANGE,
+    LIGHT_SHADOW_DRAWS_RANGE, LIGHT_SHADOW_MAX_RANGE, NIGHT_DETAIL_SCALE_RANGE,
+    POST_BRIGHT_PASS_RANGE, POST_KNEE_SCALE_RANGE, SHAFTS_LENGTH_RANGE,
+    SHAFTS_SOURCE_RADIUS_RANGE, SIDEBAR_WIDTH_RANGE, SKY_BRIGHTNESS_RANGE,
+    SSGI_RADIUS_SCALE_RANGE, SSGI_STRENGTH_SCALE_RANGE, TAA_CAMERA_LOCKED_RANGE, TEXT_SCALE_RANGE,
+    WATER_CAUSTICS_RANGE, WATER_SKY_REFLECT_RANGE,
 };
 use super::skin::{Palette, BUILT_IN_SKINS};
 use super::{
@@ -24,6 +30,7 @@ use crate::bend_shadows::{hook_state, HookState};
 use crate::distant_objects::DistantObjects;
 use crate::full_detail::FullDetail;
 use crate::graphics::{Graphics, MsaaSetting, ScreenAa, AA_CHOICES, SHADOW_FILTERS};
+use crate::light_shadows::{LightShadows, CHOICES as LIGHT_SHADOW_CHOICES};
 use crate::lights::linear_tonemap_active;
 use crate::medium_air_demand::{AirStrengthSetting, STRENGTH_MOST};
 use crate::settings::KeptQuality;
@@ -152,6 +159,8 @@ pub(super) enum ToggleKey {
     AoMultibounce,
     AoDebug,
     SsgiDebug,
+    HeatHazeForce,
+    HeatHazeMask,
     PbrDofEnable,
     PbrDofScatter,
     PbrDofDistantBlur,
@@ -166,6 +175,7 @@ pub(super) enum ChoiceKey {
     CloudForcedType,
     AoLevel,
     ShadowFilter,
+    LightShadows,
     ScreenAa,
     Upscaler,
     UpscaleQuality,
@@ -220,6 +230,8 @@ pub(super) enum LightingField {
 pub(super) enum SliderKey {
     SkyBrightness,
     SkySaturation,
+    PhysicalIblScale,
+    NightSkyDetailScale,
     CloudDensity,
     CloudSteps,
     CloudShape,
@@ -236,10 +248,21 @@ pub(super) enum SliderKey {
     FogPower,
     PresetFogDensity,
     DesertHazeScale,
+    AerialStrength,
+    AerialDomeMix,
+    AerialLobe,
+    HazeDensity,
+    HazeSunMix,
+    HeatAmplitude,
+    HeatHorizShare,
+    HeatFarStart,
+    HeatFarFull,
     BendSamples,
     BendThickness,
     BendBilinear,
     BendContrast,
+    LightShadowMaxLights,
+    LightShadowDraws,
     AoStrength,
     AoRadius,
     AoLamps,
@@ -248,8 +271,13 @@ pub(super) enum SliderKey {
     AoFadeEnd,
     SsgiStrength,
     SsgiRadius,
+    DistantLightsBrightness,
+    DistantLightsShimmer,
+    DistantLightsHalo,
     AirStrength,
     ShaftsScale,
+    ShaftsLength,
+    ShaftsSourceRadius,
     TonemapExposure,
     TonemapContrast,
     TonemapHighlights,
@@ -261,12 +289,20 @@ pub(super) enum SliderKey {
     BloomIntensity,
     BloomThreshold,
     BloomHalation,
+    PostBloomKnee,
+    PostBrightPass,
     PostSharpening,
     PostWarmth,
     PostVignette,
     PostFilmGrain,
+    TaaCameraLocked,
     AdaptEvBias,
     AdaptSpeed,
+    WaterCausticStrength,
+    WaterSkyReflect,
+    GrassWindScale,
+    GrassFadeStartScale,
+    GrassFadeRangeScale,
     Lighting(LightingPeriod, LightingField),
     DofAperture,
     DofFocalLength,
@@ -347,6 +383,8 @@ impl SliderKey {
         match self {
             Self::SkyBrightness => (SKY_BRIGHTNESS_RANGE.0, SKY_BRIGHTNESS_RANGE.1, 0.05, false),
             Self::SkySaturation => (SKY_SATURATION_RANGE.0, SKY_SATURATION_RANGE.1, 0.05, false),
+            Self::PhysicalIblScale => (IBL_INTENSITY_SCALE_RANGE.0, IBL_INTENSITY_SCALE_RANGE.1, 0.05, false),
+            Self::NightSkyDetailScale => (NIGHT_DETAIL_SCALE_RANGE.0, NIGHT_DETAIL_SCALE_RANGE.1, 0.05, false),
             Self::CloudDensity => (CLOUD_DENSITY_RANGE.0, CLOUD_DENSITY_RANGE.1, 0.05, false),
             Self::CloudSteps => (CLOUD_STEPS_RANGE.0 as f32, CLOUD_STEPS_RANGE.1 as f32, 4.0, true),
             Self::CloudShape
@@ -363,10 +401,19 @@ impl SliderKey {
             Self::FogPower => (FOG_POWER_RANGE.0, FOG_POWER_RANGE.1, 0.05, false),
             Self::PresetFogDensity => (PRESET_FOG_DENSITY_RANGE.0, PRESET_FOG_DENSITY_RANGE.1, 0.05, false),
             Self::DesertHazeScale => (HAZE_SCALE_RANGE.0, HAZE_SCALE_RANGE.1, 0.05, false),
+            Self::AerialStrength | Self::AerialDomeMix | Self::AerialLobe => (AERIAL_SCALE_RANGE.0, AERIAL_SCALE_RANGE.1, 0.05, false),
+            Self::HazeDensity => (HAZE_DENSITY_SCALE_RANGE.0, HAZE_DENSITY_SCALE_RANGE.1, 0.05, false),
+            Self::HazeSunMix => (HAZE_SUN_MIX_RANGE.0, HAZE_SUN_MIX_RANGE.1, 0.05, false),
+            Self::HeatAmplitude => (HEAT_AMP_SCALE_RANGE.0, HEAT_AMP_SCALE_RANGE.1, 0.05, false),
+            Self::HeatHorizShare => (HEAT_HORIZ_SHARE_RANGE.0, HEAT_HORIZ_SHARE_RANGE.1, 0.05, false),
+            Self::HeatFarStart => (HEAT_FAR_START_RANGE.0, HEAT_FAR_START_RANGE.1, 500.0, false),
+            Self::HeatFarFull => (HEAT_FAR_FULL_RANGE.0, HEAT_FAR_FULL_RANGE.1, 1000.0, false),
             Self::BendSamples => (BEND_SAMPLES_RANGE.0 as f32, BEND_SAMPLES_RANGE.1 as f32, 1.0, true),
             Self::BendThickness => (BEND_THICKNESS_RANGE.0, BEND_THICKNESS_RANGE.1, 0.002, false),
             Self::BendBilinear => (BEND_BILINEAR_RANGE.0, BEND_BILINEAR_RANGE.1, 0.02, false),
             Self::BendContrast => (BEND_CONTRAST_RANGE.0, BEND_CONTRAST_RANGE.1, 0.05, false),
+            Self::LightShadowMaxLights => (LIGHT_SHADOW_MAX_RANGE.0 as f32, LIGHT_SHADOW_MAX_RANGE.1 as f32, 2.0, true),
+            Self::LightShadowDraws => (LIGHT_SHADOW_DRAWS_RANGE.0 as f32, LIGHT_SHADOW_DRAWS_RANGE.1 as f32, 1.0, true),
             Self::AoStrength => (AO_STRENGTH_SCALE_RANGE.0, AO_STRENGTH_SCALE_RANGE.1, 0.05, false),
             Self::AoRadius => (AO_RADIUS_RANGE.0, AO_RADIUS_RANGE.1, 4.0, false),
             Self::AoLamps => (AO_LAMPS_RANGE.0, AO_LAMPS_RANGE.1, 0.05, false),
@@ -375,8 +422,11 @@ impl SliderKey {
             Self::AoFadeEnd => (AO_FADE_END_RANGE.0, AO_FADE_END_RANGE.1, 500.0, false),
             Self::SsgiStrength => (SSGI_STRENGTH_SCALE_RANGE.0, SSGI_STRENGTH_SCALE_RANGE.1, 0.05, false),
             Self::SsgiRadius => (SSGI_RADIUS_SCALE_RANGE.0, SSGI_RADIUS_SCALE_RANGE.1, 0.05, false),
+            Self::DistantLightsBrightness | Self::DistantLightsShimmer | Self::DistantLightsHalo => (DISTANT_LIGHTS_SCALE_RANGE.0, DISTANT_LIGHTS_SCALE_RANGE.1, 0.05, false),
             Self::AirStrength => (0.0, STRENGTH_MOST, 0.05, false),
             Self::ShaftsScale => (SHAFTS_SCALE_RANGE.0, SHAFTS_SCALE_RANGE.1, 0.05, false),
+            Self::ShaftsLength => (SHAFTS_LENGTH_RANGE.0, SHAFTS_LENGTH_RANGE.1, 0.05, false),
+            Self::ShaftsSourceRadius => (SHAFTS_SOURCE_RADIUS_RANGE.0, SHAFTS_SOURCE_RADIUS_RANGE.1, 0.02, false),
             Self::TonemapExposure => (EXPOSURE_RANGE.0, EXPOSURE_RANGE.1, 0.05, false),
             Self::TonemapContrast => (CONTRAST_RANGE.0, CONTRAST_RANGE.1, 0.05, false),
             Self::TonemapHighlights => (HIGHLIGHTS_RANGE.0, HIGHLIGHTS_RANGE.1, 0.05, false),
@@ -391,12 +441,19 @@ impl SliderKey {
             Self::BloomIntensity => (BLOOM_INTENSITY_RANGE.0, BLOOM_INTENSITY_RANGE.1, 0.05, false),
             Self::BloomThreshold => (BLOOM_THRESHOLD_RANGE.0, BLOOM_THRESHOLD_RANGE.1, 0.05, false),
             Self::BloomHalation => (BLOOM_HALATION_RANGE.0, BLOOM_HALATION_RANGE.1, 0.02, false),
+            Self::PostBloomKnee => (POST_KNEE_SCALE_RANGE.0, POST_KNEE_SCALE_RANGE.1, 0.05, false),
+            Self::PostBrightPass => (POST_BRIGHT_PASS_RANGE.0, POST_BRIGHT_PASS_RANGE.1, 0.05, false),
             Self::PostSharpening => (SHARPENING_RANGE.0, SHARPENING_RANGE.1, 0.05, false),
             Self::PostWarmth => (WARMTH_RANGE.0, WARMTH_RANGE.1, 0.05, false),
             Self::PostVignette => (VIGNETTE_RANGE.0, VIGNETTE_RANGE.1, 0.02, false),
             Self::PostFilmGrain => (FILM_GRAIN_RANGE.0, FILM_GRAIN_RANGE.1, 0.02, false),
+            Self::TaaCameraLocked => (TAA_CAMERA_LOCKED_RANGE.0, TAA_CAMERA_LOCKED_RANGE.1, 4.0, false),
             Self::AdaptEvBias => (ADAPT_EV_BIAS_RANGE.0, ADAPT_EV_BIAS_RANGE.1, 0.05, false),
             Self::AdaptSpeed => (ADAPT_SPEED_RANGE.0, ADAPT_SPEED_RANGE.1, 0.05, false),
+            Self::WaterCausticStrength => (WATER_CAUSTICS_RANGE.0, WATER_CAUSTICS_RANGE.1, 0.05, false),
+            Self::WaterSkyReflect => (WATER_SKY_REFLECT_RANGE.0, WATER_SKY_REFLECT_RANGE.1, 0.05, false),
+            Self::GrassWindScale => (GRASS_WIND_SCALE_RANGE.0, GRASS_WIND_SCALE_RANGE.1, 0.05, false),
+            Self::GrassFadeStartScale | Self::GrassFadeRangeScale => (GRASS_DIST_SCALE_RANGE.0, GRASS_DIST_SCALE_RANGE.1, 0.05, false),
             Self::Lighting(_, LightingField::Ao) => (AO_SCALE_RANGE.0, AO_SCALE_RANGE.1, 0.05, false),
             Self::Lighting(_, _) => (LIGHTING_SCALE_RANGE.0, LIGHTING_SCALE_RANGE.1, 0.05, false),
             Self::DofAperture | Self::DofDialogueAperture => (DOF_APERTURE_RANGE.0, DOF_APERTURE_RANGE.1, 0.1, false),
@@ -435,6 +492,8 @@ impl SliderKey {
         match self {
             Self::SkyBrightness => cfg.sky.brightness,
             Self::SkySaturation => vp.sky_saturation,
+            Self::PhysicalIblScale => cfg.physical_ibl.intensity_scale,
+            Self::NightSkyDetailScale => cfg.night_sky.detail_scale,
             Self::CloudDensity => cfg.clouds.density,
             Self::CloudSteps => cfg.clouds.steps as f32,
             Self::CloudShape => cfg.clouds.shape,
@@ -451,10 +510,21 @@ impl SliderKey {
             Self::FogPower => cfg.fog.power_scale,
             Self::PresetFogDensity => vp.fog_density,
             Self::DesertHazeScale => vp.haze_density,
+            Self::AerialStrength => cfg.aerial.strength_scale,
+            Self::AerialDomeMix => cfg.aerial.dome_mix_scale,
+            Self::AerialLobe => cfg.aerial.lobe_scale,
+            Self::HazeDensity => cfg.haze.density_scale,
+            Self::HazeSunMix => cfg.haze.sun_mix,
+            Self::HeatAmplitude => cfg.heat_haze.amplitude_scale,
+            Self::HeatHorizShare => cfg.heat_haze.horizontal_share,
+            Self::HeatFarStart => cfg.heat_haze.far_start,
+            Self::HeatFarFull => cfg.heat_haze.far_full,
             Self::BendSamples => cfg.bend_sss.sample_multiplier as f32,
             Self::BendThickness => cfg.bend_sss.surface_thickness,
             Self::BendBilinear => cfg.bend_sss.bilinear_threshold,
             Self::BendContrast => cfg.bend_sss.shadow_contrast,
+            Self::LightShadowMaxLights => cfg.light_shadows.max_lights as f32,
+            Self::LightShadowDraws => cfg.light_shadows.draws_per_frame as f32,
             Self::AoStrength => cfg.ao.strength_scale,
             Self::AoRadius => cfg.ao.radius,
             Self::AoLamps => cfg.ao.lamps,
@@ -463,8 +533,13 @@ impl SliderKey {
             Self::AoFadeEnd => cfg.ao.fade_end,
             Self::SsgiStrength => cfg.ssgi.strength_scale,
             Self::SsgiRadius => cfg.ssgi.radius_scale,
+            Self::DistantLightsBrightness => cfg.distant_lights.brightness_scale,
+            Self::DistantLightsShimmer => cfg.distant_lights.shimmer_scale,
+            Self::DistantLightsHalo => cfg.distant_lights.halo_scale,
             Self::AirStrength => air.map_or(1.0, |a| a.0),
             Self::ShaftsScale => vp.shafts_strength,
+            Self::ShaftsLength => cfg.shafts.length,
+            Self::ShaftsSourceRadius => cfg.shafts.source_radius,
             Self::TonemapExposure => vp.exposure,
             Self::TonemapContrast => vp.contrast,
             Self::TonemapHighlights => vp.highlights,
@@ -484,12 +559,20 @@ impl SliderKey {
             Self::BloomIntensity => vp.bloom_intensity,
             Self::BloomThreshold => vp.bloom_threshold,
             Self::BloomHalation => vp.bloom_halation,
+            Self::PostBloomKnee => cfg.post_extra.bloom_knee_scale,
+            Self::PostBrightPass => cfg.post_extra.bright_pass_scale,
             Self::PostSharpening => vp.sharpening,
             Self::PostWarmth => vp.warmth,
             Self::PostVignette => vp.vignette,
             Self::PostFilmGrain => vp.film_grain,
+            Self::TaaCameraLocked => cfg.taa.camera_locked,
             Self::AdaptEvBias => vp.adapt_ev_bias,
             Self::AdaptSpeed => vp.adapt_speed,
+            Self::WaterCausticStrength => cfg.water.caustic_strength,
+            Self::WaterSkyReflect => cfg.water.sky_reflect_scale,
+            Self::GrassWindScale => cfg.grass.wind_scale,
+            Self::GrassFadeStartScale => cfg.grass.fade_start_scale,
+            Self::GrassFadeRangeScale => cfg.grass.fade_range_scale,
             Self::Lighting(period, field) => {
                 let l = lighting_slot_ref(vp, period);
                 match field {
@@ -546,6 +629,8 @@ impl SliderKey {
         let vp = &mut cfg.visual_preset;
         match self {
             Self::SkyBrightness => cfg.sky.brightness = clamped,
+            Self::PhysicalIblScale => cfg.physical_ibl.intensity_scale = clamped,
+            Self::NightSkyDetailScale => cfg.night_sky.detail_scale = clamped,
             Self::CloudDensity => cfg.clouds.density = clamped,
             Self::CloudSteps => cfg.clouds.steps = clamped as u32,
             Self::CloudShape => cfg.clouds.shape = clamped,
@@ -560,10 +645,29 @@ impl SliderKey {
             Self::CloudPowder => cfg.clouds.powder = clamped,
             Self::FogDensity => cfg.fog.density_scale = clamped,
             Self::FogPower => cfg.fog.power_scale = clamped,
+            Self::AerialStrength => cfg.aerial.strength_scale = clamped,
+            Self::AerialDomeMix => cfg.aerial.dome_mix_scale = clamped,
+            Self::AerialLobe => cfg.aerial.lobe_scale = clamped,
+            Self::HazeDensity => cfg.haze.density_scale = clamped,
+            Self::HazeSunMix => cfg.haze.sun_mix = clamped,
+            Self::HeatAmplitude => cfg.heat_haze.amplitude_scale = clamped,
+            Self::HeatHorizShare => cfg.heat_haze.horizontal_share = clamped,
+            Self::HeatFarStart => {
+                cfg.heat_haze.far_start = clamped;
+                cfg.heat_haze.far_full = cfg.heat_haze.far_full.max(clamped + 1000.0).min(HEAT_FAR_FULL_RANGE.1);
+            }
+            Self::HeatFarFull => {
+                cfg.heat_haze.far_full = clamped;
+                if cfg.heat_haze.far_start > clamped - 1000.0 {
+                    cfg.heat_haze.far_start = (clamped - 1000.0).max(HEAT_FAR_START_RANGE.0);
+                }
+            }
             Self::BendSamples => cfg.bend_sss.sample_multiplier = clamped as u32,
             Self::BendThickness => cfg.bend_sss.surface_thickness = clamped,
             Self::BendBilinear => cfg.bend_sss.bilinear_threshold = clamped,
             Self::BendContrast => cfg.bend_sss.shadow_contrast = clamped,
+            Self::LightShadowMaxLights => cfg.light_shadows.max_lights = clamped as u32,
+            Self::LightShadowDraws => cfg.light_shadows.draws_per_frame = clamped as u32,
             Self::AoStrength => cfg.ao.strength_scale = clamped,
             Self::AoRadius => cfg.ao.radius = clamped,
             Self::AoLamps => cfg.ao.lamps = clamped,
@@ -580,11 +684,16 @@ impl SliderKey {
             }
             Self::SsgiStrength => cfg.ssgi.strength_scale = clamped,
             Self::SsgiRadius => cfg.ssgi.radius_scale = clamped,
+            Self::DistantLightsBrightness => cfg.distant_lights.brightness_scale = clamped,
+            Self::DistantLightsShimmer => cfg.distant_lights.shimmer_scale = clamped,
+            Self::DistantLightsHalo => cfg.distant_lights.halo_scale = clamped,
             Self::AirStrength => {
                 if let Some(a) = air {
                     a.0 = clamped;
                 }
             }
+            Self::ShaftsLength => cfg.shafts.length = clamped,
+            Self::ShaftsSourceRadius => cfg.shafts.source_radius = clamped,
             Self::SkySaturation => {
                 vp.enabled = true;
                 vp.sky_saturation = clamped;
@@ -651,6 +760,8 @@ impl SliderKey {
                 vp.enabled = true;
                 vp.bloom_halation = clamped;
             }
+            Self::PostBloomKnee => cfg.post_extra.bloom_knee_scale = clamped,
+            Self::PostBrightPass => cfg.post_extra.bright_pass_scale = clamped,
             Self::PostSharpening => {
                 vp.enabled = true;
                 vp.sharpening = clamped;
@@ -667,6 +778,7 @@ impl SliderKey {
                 vp.enabled = true;
                 vp.film_grain = clamped;
             }
+            Self::TaaCameraLocked => cfg.taa.camera_locked = clamped,
             Self::AdaptEvBias => {
                 vp.enabled = true;
                 vp.adapt_ev_bias = clamped;
@@ -675,6 +787,11 @@ impl SliderKey {
                 vp.enabled = true;
                 vp.adapt_speed = clamped;
             }
+            Self::WaterCausticStrength => cfg.water.caustic_strength = clamped,
+            Self::WaterSkyReflect => cfg.water.sky_reflect_scale = clamped,
+            Self::GrassWindScale => cfg.grass.wind_scale = clamped,
+            Self::GrassFadeStartScale => cfg.grass.fade_start_scale = clamped,
+            Self::GrassFadeRangeScale => cfg.grass.fade_range_scale = clamped,
             Self::Lighting(period, field) => {
                 vp.enabled = true;
                 let l = lighting_slot_mut(vp, period);
@@ -808,7 +925,11 @@ impl SliderKey {
     fn format(self, v: f32) -> String {
         match self {
             Self::CloudSteps => format!("{:.0}", v.round()),
-            Self::AoRadius | Self::AoFadeStart | Self::AoFadeEnd => format!("{v:.0}"),
+            Self::LightShadowMaxLights | Self::LightShadowDraws => {
+                let n = v.round() as u32;
+                if n == 0 { "Preset".into() } else { format!("{n}") }
+            }
+            Self::AoRadius | Self::AoFadeStart | Self::AoFadeEnd | Self::HeatFarStart | Self::HeatFarFull | Self::TaaCameraLocked => format!("{v:.0}"),
             Self::BendSamples => format!("{:.0}x", v.round()),
             Self::BendThickness
             | Self::TonemapTemperature
@@ -898,6 +1019,7 @@ pub(super) fn update_overlay_ui(
         Option<Res<SkyState>>,
         Option<ResMut<MsaaSetting>>,
         Option<ResMut<KeptQuality>>,
+        Option<ResMut<LightShadows>>,
     ),
     mut wheel: MessageReader<MouseWheel>,
     hosts: (
@@ -1284,6 +1406,12 @@ pub(super) fn update_overlay_ui(
             ToggleKey::SsgiDebug => {
                 state.config.ssgi.debug_view = !state.config.ssgi.debug_view;
             }
+            ToggleKey::HeatHazeForce => {
+                state.config.heat_haze.force_strength = !state.config.heat_haze.force_strength;
+            }
+            ToggleKey::HeatHazeMask => {
+                state.config.heat_haze.mask_view = !state.config.heat_haze.mask_view;
+            }
             ToggleKey::PbrDofEnable => {
                 let next = !state.config.depth_of_field.enabled;
                 state.config.depth_of_field.enabled = next;
@@ -1325,6 +1453,14 @@ pub(super) fn update_overlay_ui(
                 if let Some(ref mut g) = game_res.0 {
                     g.shadow_filter = cycle_shadow_filter(g.shadow_filter, *dir);
                     state.ini_dirty = true;
+                }
+            }
+            ChoiceKey::LightShadows => {
+                if let Some(ref mut ls) = game_res.6 {
+                    let next = (ls.choice.min(2) as isize + (*dir as isize)).rem_euclid(3) as usize;
+                    ls.choice = next;
+                    state.ini_dirty = true;
+                    state.status_line = format!("Lamp shadows: {}", LIGHT_SHADOW_CHOICES[next]);
                 }
             }
             ChoiceKey::ScreenAa => {
@@ -1531,6 +1667,8 @@ pub(super) fn update_overlay_ui(
         ToggleKey::AoMultibounce => cfg.ao.multibounce,
         ToggleKey::AoDebug => cfg.ao.debug_view,
         ToggleKey::SsgiDebug => cfg.ssgi.debug_view,
+        ToggleKey::HeatHazeForce => cfg.heat_haze.force_strength,
+        ToggleKey::HeatHazeMask => cfg.heat_haze.mask_view,
         ToggleKey::PbrDofEnable => cfg.depth_of_field.enabled,
         ToggleKey::PbrDofScatter => cfg.depth_of_field.scatter_enabled,
         ToggleKey::PbrDofDistantBlur => cfg.depth_of_field.distant_blur,
@@ -1573,6 +1711,8 @@ pub(super) fn update_overlay_ui(
         ToggleKey::AoMultibounce,
         ToggleKey::AoDebug,
         ToggleKey::SsgiDebug,
+        ToggleKey::HeatHazeForce,
+        ToggleKey::HeatHazeMask,
         ToggleKey::PbrDofEnable,
         ToggleKey::PbrDofScatter,
         ToggleKey::PbrDofDistantBlur,
@@ -1595,7 +1735,8 @@ pub(super) fn update_overlay_ui(
         | ((state.page_dirty(PageId::VolumetricLight) as u32) << 6)
         | ((state.page_dirty(PageId::Tonemapping) as u32) << 7)
         | ((state.page_dirty(PageId::GlowBloom) as u32) << 8)
-        | ((state.page_dirty(PageId::DepthOfField) as u32) << 9);
+        | ((state.page_dirty(PageId::DepthOfField) as u32) << 9)
+        | ((state.page_dirty(PageId::WaterMisc) as u32) << 10);
 
     // 7. Structural rebuild ONLY when hosts exist and page/search/folders/dirty/open changed.
     let structure_dirty = !cache.last_open
@@ -1622,6 +1763,7 @@ pub(super) fn update_overlay_ui(
                 game_res.3.as_deref(),
                 game_res.4.as_deref(),
                 game_res.5.as_deref(),
+                game_res.6.as_deref(),
             );
             cache.last_open = true;
             cache.last_page = Some(state.active_page);
@@ -1717,6 +1859,12 @@ pub(super) fn update_overlay_ui(
                     ToggleKey::SsgiDebug => {
                         state.config.ssgi.debug_view != state.saved_config.ssgi.debug_view
                     }
+                    ToggleKey::HeatHazeForce => {
+                        state.config.heat_haze.force_strength != state.saved_config.heat_haze.force_strength
+                    }
+                    ToggleKey::HeatHazeMask => {
+                        state.config.heat_haze.mask_view != state.saved_config.heat_haze.mask_view
+                    }
                     ToggleKey::PbrDofEnable => {
                         state.config.depth_of_field.enabled != state.saved_config.depth_of_field.enabled
                     }
@@ -1742,6 +1890,7 @@ pub(super) fn update_overlay_ui(
                     game_res.2.as_deref(),
                     game_res.4.as_deref(),
                     game_res.5.as_deref(),
+                    game_res.6.as_deref(),
                 ),
                 pal.text,
             ),
@@ -2476,6 +2625,8 @@ fn slider_label(skey: SliderKey) -> &'static str {
     match skey {
         SliderKey::SkyBrightness => "Sky brightness",
         SliderKey::SkySaturation => "Sky saturation",
+        SliderKey::PhysicalIblScale => "Physical sky IBL intensity",
+        SliderKey::NightSkyDetailScale => "Night star/moon detail",
         SliderKey::CloudDensity => "Cloud density scale",
         SliderKey::CloudSteps => "March steps budget",
         SliderKey::CloudShape => "Base shape relief",
@@ -2492,10 +2643,21 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::FogPower => "Fog power scale",
         SliderKey::PresetFogDensity => "Preset fog density",
         SliderKey::DesertHazeScale => "Desert haze scale",
+        SliderKey::AerialStrength => "Aerial scattering strength",
+        SliderKey::AerialDomeMix => "Aerial sky-colour mix",
+        SliderKey::AerialLobe => "Aerial sun forward lobe",
+        SliderKey::HazeDensity => "Desert haze thickness",
+        SliderKey::HazeSunMix => "Desert haze sun tint mix",
+        SliderKey::HeatAmplitude => "Heat shimmer amplitude",
+        SliderKey::HeatHorizShare => "Heat horizontal share",
+        SliderKey::HeatFarStart => "Heat fade start distance",
+        SliderKey::HeatFarFull => "Heat fade full distance",
         SliderKey::BendSamples => "Sample multiplier",
         SliderKey::BendThickness => "Surface thickness",
         SliderKey::BendBilinear => "Bilinear threshold",
         SliderKey::BendContrast => "Shadow contrast",
+        SliderKey::LightShadowMaxLights => "Max shadow-casting lamps",
+        SliderKey::LightShadowDraws => "Lamp updates per frame",
         SliderKey::AoStrength => "AO strength scale",
         SliderKey::AoRadius => "AO world radius",
         SliderKey::AoLamps => "AO unshadowed lamps weight",
@@ -2504,8 +2666,13 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::AoFadeEnd => "AO fade end",
         SliderKey::SsgiStrength => "SSGI bounce strength",
         SliderKey::SsgiRadius => "SSGI trace radius scale",
+        SliderKey::DistantLightsBrightness => "Distant glow brightness",
+        SliderKey::DistantLightsShimmer => "Distant glow shimmer",
+        SliderKey::DistantLightsHalo => "Distant glow halo share",
         SliderKey::AirStrength => "Volumetric light strength",
         SliderKey::ShaftsScale => "Light shafts / air scale",
+        SliderKey::ShaftsLength => "Sun shafts ray length",
+        SliderKey::ShaftsSourceRadius => "Sun shafts disc radius",
         SliderKey::TonemapExposure => "Exposure (EV)",
         SliderKey::TonemapContrast => "Contrast",
         SliderKey::TonemapHighlights => "Highlight roll-off",
@@ -2528,12 +2695,20 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::BloomIntensity => "Bloom intensity",
         SliderKey::BloomThreshold => "Bloom threshold offset",
         SliderKey::BloomHalation => "Halation (low-freq)",
+        SliderKey::PostBloomKnee => "Bloom knee softness",
+        SliderKey::PostBrightPass => "HDR neon bright-pass",
         SliderKey::PostSharpening => "Sharpening scale",
         SliderKey::PostWarmth => "Warmth",
         SliderKey::PostVignette => "Vignette",
         SliderKey::PostFilmGrain => "Film grain",
+        SliderKey::TaaCameraLocked => "TAA camera lock reach",
         SliderKey::AdaptEvBias => "Adaptation EV bias",
         SliderKey::AdaptSpeed => "Adaptation speed",
+        SliderKey::WaterCausticStrength => "Water caustics strength",
+        SliderKey::WaterSkyReflect => "Water sky reflection scale",
+        SliderKey::GrassWindScale => "Grass wind sway scale",
+        SliderKey::GrassFadeStartScale => "Grass fade start scale",
+        SliderKey::GrassFadeRangeScale => "Grass fade range scale",
         SliderKey::Lighting(LightingPeriod::Day, LightingField::Sun) => "Day direct light",
         SliderKey::Lighting(LightingPeriod::Day, LightingField::Sky) => "Day sky / IBL",
         SliderKey::Lighting(LightingPeriod::Day, LightingField::Ambient) => "Day ambient",
@@ -2630,6 +2805,8 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::AoMultibounce => "AO colored multibounce",
         ToggleKey::AoDebug => "AO greyscale debug view",
         ToggleKey::SsgiDebug => "SSGI isolate debug view",
+        ToggleKey::HeatHazeForce => "Force full heat haze strength",
+        ToggleKey::HeatHazeMask => "Heat haze mask debug view",
         ToggleKey::PbrDofEnable => "Enable Modern PBR DoF",
         ToggleKey::PbrDofScatter => "GPU HDR bokeh scatter",
         ToggleKey::PbrDofDistantBlur => "Distant terrain blur",
@@ -2660,6 +2837,8 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::SubHeader("Sky & Atmosphere"),
             slider_row(SliderKey::SkyBrightness),
             slider_row(SliderKey::SkySaturation),
+            slider_row(SliderKey::PhysicalIblScale),
+            slider_row(SliderKey::NightSkyDetailScale),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::NightSkyDetail)), key: ToggleKey::Gfx(GfxBoolKey::NightSkyDetail), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::PhysicalPbr)), key: ToggleKey::Gfx(GfxBoolKey::PhysicalPbr), restart: true },
         ],
@@ -2691,8 +2870,20 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::DesertHazeScale),
             RowSpec::Note("Fog density scale thins fade alpha (<1); Preset fog density pulls/pushes fog distance."),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::AerialPerspective)), key: ToggleKey::Gfx(GfxBoolKey::AerialPerspective), restart: false },
+            slider_row(SliderKey::AerialStrength),
+            slider_row(SliderKey::AerialDomeMix),
+            slider_row(SliderKey::AerialLobe),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::DesertHaze)), key: ToggleKey::Gfx(GfxBoolKey::DesertHaze), restart: false },
+            slider_row(SliderKey::HazeDensity),
+            slider_row(SliderKey::HazeSunMix),
+            RowSpec::SubHeader("Heat Shimmer"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::HeatHaze)), key: ToggleKey::Gfx(GfxBoolKey::HeatHaze), restart: false },
+            slider_row(SliderKey::HeatAmplitude),
+            slider_row(SliderKey::HeatHorizShare),
+            slider_row(SliderKey::HeatFarStart),
+            slider_row(SliderKey::HeatFarFull),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::HeatHazeForce), key: ToggleKey::HeatHazeForce, restart: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::HeatHazeMask), key: ToggleKey::HeatHazeMask, restart: false },
         ],
         PageId::Shadows => vec![
             RowSpec::SubHeader("Bend Studio Contact Shadows"),
@@ -2707,6 +2898,10 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainShadows)), key: ToggleKey::Gfx(GfxBoolKey::TerrainShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::FineShadows)), key: ToggleKey::Gfx(GfxBoolKey::FineShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::SubsurfaceScattering)), key: ToggleKey::Gfx(GfxBoolKey::SubsurfaceScattering), restart: true },
+            RowSpec::SubHeader("ALCS Point/Spot Lamp Shadows"),
+            RowSpec::Choice { label: "Lamp shadows mode", key: ChoiceKey::LightShadows },
+            slider_row(SliderKey::LightShadowMaxLights),
+            slider_row(SliderKey::LightShadowDraws),
         ],
         PageId::Indirect => vec![
             RowSpec::SubHeader("Ambient Occlusion & Bounce"),
@@ -2728,6 +2923,10 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::SsgiDebug), key: ToggleKey::SsgiDebug, restart: false },
             slider_row(SliderKey::SsgiStrength),
             slider_row(SliderKey::SsgiRadius),
+            RowSpec::SubHeader("Distant Lights (Night Glows)"),
+            slider_row(SliderKey::DistantLightsBrightness),
+            slider_row(SliderKey::DistantLightsShimmer),
+            slider_row(SliderKey::DistantLightsHalo),
         ],
         PageId::TimeOfDay => {
             let mut rows = Vec::new();
@@ -2743,6 +2942,8 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Slider { label: slider_label(SliderKey::AirStrength), key: SliderKey::AirStrength, revertable: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::LightShafts)), key: ToggleKey::Gfx(GfxBoolKey::LightShafts), restart: false },
             slider_row(SliderKey::ShaftsScale),
+            slider_row(SliderKey::ShaftsLength),
+            slider_row(SliderKey::ShaftsSourceRadius),
         ],
         PageId::Tonemapping => {
             let mut rows = vec![
@@ -2781,11 +2982,14 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::BloomIntensity),
             slider_row(SliderKey::BloomThreshold),
             slider_row(SliderKey::BloomHalation),
+            slider_row(SliderKey::PostBloomKnee),
+            slider_row(SliderKey::PostBrightPass),
             RowSpec::SubHeader("Lens & Post"),
             slider_row(SliderKey::PostSharpening),
             slider_row(SliderKey::PostWarmth),
             slider_row(SliderKey::PostVignette),
             slider_row(SliderKey::PostFilmGrain),
+            slider_row(SliderKey::TaaCameraLocked),
             RowSpec::SubHeader("Eye Adaptation"),
             slider_row(SliderKey::AdaptEvBias),
             slider_row(SliderKey::AdaptSpeed),
@@ -2845,9 +3049,15 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::WaterMirror)), key: ToggleKey::Gfx(GfxBoolKey::WaterMirror), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::WaterReflections)), key: ToggleKey::Gfx(GfxBoolKey::WaterReflections), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::WaterEffects)), key: ToggleKey::Gfx(GfxBoolKey::WaterEffects), restart: false },
+            slider_row(SliderKey::WaterCausticStrength),
+            slider_row(SliderKey::WaterSkyReflect),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend)), key: ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling)), key: ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainParallax)), key: ToggleKey::Gfx(GfxBoolKey::TerrainParallax), restart: false },
+            RowSpec::SubHeader("Grass & Foliage"),
+            slider_row(SliderKey::GrassWindScale),
+            slider_row(SliderKey::GrassFadeStartScale),
+            slider_row(SliderKey::GrassFadeRangeScale),
             RowSpec::SubHeader("Anti-Aliasing & Upscaling"),
             RowSpec::Choice { label: "Anti-aliasing", key: ChoiceKey::ScreenAa },
             RowSpec::Choice { label: "Upscaler", key: ChoiceKey::Upscaler },
@@ -2877,6 +3087,7 @@ fn spawn_row(
     presets: Option<&TonePresets>,
     msaa: Option<&MsaaSetting>,
     kept_q: Option<&KeptQuality>,
+    light_shadows: Option<&LightShadows>,
 ) {
     let label_col_w = Val::Px((185.0 * metrics.scale).min(230.0));
     let row_h = Val::Px(24.0 * metrics.scale);
@@ -2945,6 +3156,8 @@ fn spawn_row(
                 ToggleKey::AoMultibounce => state.config.ao.multibounce,
                 ToggleKey::AoDebug => state.config.ao.debug_view,
                 ToggleKey::SsgiDebug => state.config.ssgi.debug_view,
+                ToggleKey::HeatHazeForce => state.config.heat_haze.force_strength,
+                ToggleKey::HeatHazeMask => state.config.heat_haze.mask_view,
                 ToggleKey::PbrDofEnable => state.config.depth_of_field.enabled,
                 ToggleKey::PbrDofScatter => state.config.depth_of_field.scatter_enabled,
                 ToggleKey::PbrDofDistantBlur => state.config.depth_of_field.distant_blur,
@@ -2983,7 +3196,7 @@ fn spawn_row(
             });
         }
         RowSpec::Choice { label, key } => {
-            let val = choice_display_value(*key, &state.config, graphics, presets, msaa, kept_q);
+            let val = choice_display_value(*key, &state.config, graphics, presets, msaa, kept_q, light_shadows);
             p.spawn(Node {
                 width: Val::Percent(100.0),
                 min_height: row_h,
@@ -3138,6 +3351,7 @@ fn build_content(
     sky: Option<&SkyState>,
     msaa: Option<&MsaaSetting>,
     kept_q: Option<&KeptQuality>,
+    light_shadows: Option<&LightShadows>,
 ) {
     let q = state.search.trim().to_ascii_lowercase();
     commands.entity(host).with_children(|ct| {
@@ -3161,7 +3375,7 @@ fn build_content(
                     }
                     ct.spawn(txt(format!("{} > {}", folder.label(), pid.label()), metrics.font_px * 0.92, pal.text_disabled, font));
                     for r in &rows {
-                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q);
+                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q, light_shadows);
                         hits += 1;
                     }
                 }
@@ -3263,7 +3477,7 @@ fn build_content(
         }
 
         for r in page_rows(state.active_page) {
-            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q);
+            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q, light_shadows);
         }
     });
 }
@@ -3364,6 +3578,7 @@ fn choice_display_value(
     presets: Option<&TonePresets>,
     msaa: Option<&MsaaSetting>,
     kept_q: Option<&KeptQuality>,
+    light_shadows: Option<&LightShadows>,
 ) -> String {
     match ck {
         ChoiceKey::CloudLevel => graphics.map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string(),
@@ -3376,6 +3591,10 @@ fn choice_display_value(
                 .find(|&&(_, m)| m == cur)
                 .map_or("Smooth", |(n, _)| *n)
                 .to_string()
+        }
+        ChoiceKey::LightShadows => {
+            let c = light_shadows.map_or(0, |l| l.choice.min(2));
+            LIGHT_SHADOW_CHOICES[c].to_string()
         }
         ChoiceKey::ScreenAa => AA_CHOICES[aa_choice_index(graphics, msaa)].0.to_string(),
         ChoiceKey::Upscaler => graphics.map_or("Off", |g| g.upscaler.upscaler().name()).to_string(),

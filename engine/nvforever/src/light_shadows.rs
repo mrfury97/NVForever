@@ -207,6 +207,13 @@ pub enum LightShadowMode {
 pub const CHOICES: [&str; 3] = ["Off", "Performance", "Quality"];
 
 /// The ALC shadows row's choice: an index into [`CHOICES`] (0: off).
+/// Live overlay tuning overrides for ALCS Lamp Shadows (`light_shadows.rs`). Zero keeps the preset's limit.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LightShadowTuning {
+    pub max_lights: u32,
+    pub draws_per_frame: u32,
+}
+
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightShadows {
     pub choice: usize,
@@ -923,6 +930,7 @@ pub struct LightShadowsPlugin(pub LightShadowMode);
 impl Plugin for LightShadowsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(LightShadows::of(self.0))
+            .init_resource::<LightShadowTuning>()
             .init_resource::<LampShadowState>()
             .init_resource::<LightShadowsIdle>()
             .init_resource::<MapTextureInputs>()
@@ -1819,7 +1827,7 @@ type Logged = (usize, usize, usize, u32, u32, u32);
 fn shadow_lights(
     mut commands: Commands,
     time: Res<Time<Real>>,
-    settings: Res<LightShadows>,
+    (settings, lt_tuning): (Res<LightShadows>, Option<Res<LightShadowTuning>>),
     sky: Option<Res<crate::sky::SkyState>>,
     directional: Option<Res<DirectionalLightShadowMap>>,
     mut cube: ResMut<PointLightShadowMap>,
@@ -1835,7 +1843,12 @@ fn shadow_lights(
     mut logged: Local<Option<Logged>>,
 ) {
     let _timed = Timed::start(0);
-    let tune = tuning(settings.choice).map(|t| Tuning { refresh: refresh_override().unwrap_or(t.refresh), draws: draws_override().unwrap_or(t.draws), ..t });
+    let tune = tuning(settings.choice).map(|t| {
+        let lt = lt_tuning.as_deref().copied().unwrap_or_default();
+        let lights = if lt.max_lights > 0 { lt.max_lights as usize } else { t.lights };
+        let draws = draws_override().unwrap_or_else(|| if lt.draws_per_frame > 0 { lt.draws_per_frame as usize } else { t.draws });
+        Tuning { refresh: refresh_override().unwrap_or(t.refresh), lights, draws, ..t }
+    });
     let reach = sky.as_ref().map_or(0.0, |s| s.shadow_distance * s.shadow_reach.max(1.0));
     let (at, view) = camera.iter().next().map_or((None, None), |(c, f)| (Some(c.translation()), f));
     let state = &mut *state;

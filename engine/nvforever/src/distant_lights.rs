@@ -959,10 +959,36 @@ pub struct GlowParams {
     pub extra: Vec4,
 }
 
+/// Live overlay tuning multipliers for Distant Lights (`distant_lights.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct DistantLightsTuning {
+    pub brightness_scale: f32,
+    pub shimmer_scale: f32,
+    pub halo_scale: f32,
+}
+
+impl Default for DistantLightsTuning {
+    fn default() -> Self {
+        Self {
+            brightness_scale: 1.0,
+            shimmer_scale: 1.0,
+            halo_scale: 1.0,
+        }
+    }
+}
+
 impl GlowParams {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn at(night: f32) -> GlowParams {
+        Self::at_tuned(night, DistantLightsTuning::default())
+    }
+
+    fn at_tuned(night: f32, t: DistantLightsTuning) -> GlowParams {
         let reach = reach_units();
-        GlowParams { shape: Vec4::new(night * PEAK, reach - FADE_CELLS * CELL_SIZE, reach, MIN_PIXELS), extra: Vec4::new(FAR_FLOOR, SHIMMER, MIN_RENDER_PIXELS, HALO_SHARE) }
+        GlowParams {
+            shape: Vec4::new(night * PEAK * t.brightness_scale, reach - FADE_CELLS * CELL_SIZE, reach, MIN_PIXELS),
+            extra: Vec4::new(FAR_FLOOR, SHIMMER * t.shimmer_scale, MIN_RENDER_PIXELS, (HALO_SHARE * t.halo_scale).clamp(0.0, 1.0)),
+        }
     }
 }
 
@@ -1347,6 +1373,7 @@ impl Plugin for DistantLightsPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "distant_lights.wesl");
         app.add_plugins(MaterialPlugin::<GlowMaterial>::default())
+            .init_resource::<DistantLightsTuning>()
             .init_resource::<DistantLights>()
             .add_systems(Update, update.after(crate::fade::fade_cells))
             .add_systems(Last, report);
@@ -1359,7 +1386,7 @@ fn update(
     graphics: Option<Res<Graphics>>,
     world: Option<Res<WorldData>>,
     (streamer, ring): (Option<Res<Streamer>>, Option<Res<crate::full_detail::FullDetailRing>>),
-    sky: Option<Res<SkyState>>,
+    (sky, tuning): (Option<Res<SkyState>>, Option<Res<DistantLightsTuning>>),
     sim: Option<Res<nvf_play::sim::SimState>>,
     data: Option<Res<nvf_assets::GameData>>,
     time: Res<Time>,
@@ -1368,6 +1395,7 @@ fn update(
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<GlowMaterial>>,
+    mut last_tuning: Local<Option<DistantLightsTuning>>,
 ) {
     let st = &mut *state;
     let wanted = graphics.as_deref().is_some_and(|g| g.distant_lights);
@@ -1491,19 +1519,22 @@ fn update(
     st.poll_merges();
     st.check_present(&shows, CHECKS_PER_FRAME);
     // The material: made once, its night share kept current.
+    let dl_t = tuning.as_deref().copied().unwrap_or_default();
     let material = match &st.material {
         Some(h) => h.clone(),
         None => {
-            let h = materials.add(GlowMaterial { params: GlowParams::at(night) });
+            let h = materials.add(GlowMaterial { params: GlowParams::at_tuned(night, dl_t) });
             st.night = night;
+            *last_tuning = Some(dl_t);
             st.material = Some(h.clone());
             h
         }
     };
-    if (night - st.night).abs() > 0.002 {
+    if (night - st.night).abs() > 0.002 || *last_tuning != Some(dl_t) {
         st.night = night;
+        *last_tuning = Some(dl_t);
         if let Some(mut m) = materials.get_mut(&material) {
-            m.params = GlowParams::at(night);
+            m.params = GlowParams::at_tuned(night, dl_t);
         }
     }
     // The mesh again when the centre, a cell's share or its present lights changed.

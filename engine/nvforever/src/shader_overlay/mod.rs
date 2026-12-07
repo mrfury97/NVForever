@@ -8,16 +8,28 @@ pub mod config;
 pub mod skin;
 mod ui;
 
+use crate::aerial::AerialTuning;
 use crate::bend_shadows::BendTuning;
+use crate::distant_lights::DistantLightsTuning;
 use crate::fog::FogTuning;
 use crate::graphics::Graphics;
+use crate::grass::GrassTuning;
+use crate::haze::HazeTuning;
+use crate::heat_haze::HeatHazeTuning;
+use crate::light_shadows::LightShadowTuning;
 use crate::medium_air_demand::AirStrengthSetting;
+use crate::night_sky::NightSkyTuning;
 use crate::pbr_dof::PbrDofTuning;
+use crate::physical_ibl::PhysicalIblTuning;
+use crate::post::PostTuning;
+use crate::shafts::ShaftsTuning;
 use crate::sky::SkyTuning;
 use crate::ssao::AoTuning;
 use crate::ssgi::SsgiTuning;
+use crate::taa::TaaTuning;
 use crate::tone_presets::{TonePreset, TonePresets};
 use crate::volumetric_clouds_tune::CloudTune;
+use crate::water::WaterTuning;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
@@ -242,22 +254,46 @@ impl ShaderOverlayState {
         let vp = &self.config.visual_preset;
         let svp = &self.saved_config.visual_preset;
         match page {
-            PageId::Sky => self.config.sky != self.saved_config.sky || (vp.sky_saturation - svp.sky_saturation).abs() > 1e-4,
+            PageId::Sky => {
+                self.config.sky != self.saved_config.sky
+                    || (vp.sky_saturation - svp.sky_saturation).abs() > 1e-4
+                    || self.config.physical_ibl != self.saved_config.physical_ibl
+                    || self.config.night_sky != self.saved_config.night_sky
+            }
             PageId::Clouds => self.config.clouds != self.saved_config.clouds,
             PageId::Fog => {
                 self.config.fog != self.saved_config.fog
                     || (vp.fog_density - svp.fog_density).abs() > 1e-4
                     || (vp.haze_density - svp.haze_density).abs() > 1e-4
+                    || self.config.aerial != self.saved_config.aerial
+                    || self.config.haze != self.saved_config.haze
+                    || self.config.heat_haze != self.saved_config.heat_haze
             }
-            PageId::Shadows => self.config.bend_sss != self.saved_config.bend_sss,
+            PageId::Shadows => {
+                self.config.bend_sss != self.saved_config.bend_sss
+                    || self.config.light_shadows != self.saved_config.light_shadows
+            }
             PageId::Indirect => {
-                self.config.ao != self.saved_config.ao || self.config.ssgi != self.saved_config.ssgi
+                self.config.ao != self.saved_config.ao
+                    || self.config.ssgi != self.saved_config.ssgi
+                    || self.config.distant_lights != self.saved_config.distant_lights
             }
             PageId::TimeOfDay => vp.lighting != svp.lighting,
-            PageId::VolumetricLight => (vp.shafts_strength - svp.shafts_strength).abs() > 1e-4,
+            PageId::VolumetricLight => {
+                (vp.shafts_strength - svp.shafts_strength).abs() > 1e-4
+                    || self.config.shafts != self.saved_config.shafts
+            }
             PageId::Tonemapping => vp.is_tonemapping_dirty(svp),
-            PageId::GlowBloom => vp.is_stage2_post_dirty(svp),
+            PageId::GlowBloom => {
+                vp.is_stage2_post_dirty(svp)
+                    || self.config.post_extra != self.saved_config.post_extra
+                    || self.config.taa != self.saved_config.taa
+            }
             PageId::DepthOfField => self.config.depth_of_field != self.saved_config.depth_of_field,
+            PageId::WaterMisc => {
+                self.config.water != self.saved_config.water
+                    || self.config.grass != self.saved_config.grass
+            }
             _ => false,
         }
     }
@@ -286,17 +322,26 @@ impl ShaderOverlayState {
             PageId::Sky => {
                 self.config.sky = def.sky;
                 self.config.visual_preset.sky_saturation = def.visual_preset.sky_saturation;
+                self.config.physical_ibl = def.physical_ibl;
+                self.config.night_sky = def.night_sky;
             }
             PageId::Clouds => self.config.clouds = def.clouds,
             PageId::Fog => {
                 self.config.fog = def.fog;
                 self.config.visual_preset.fog_density = def.visual_preset.fog_density;
                 self.config.visual_preset.haze_density = def.visual_preset.haze_density;
+                self.config.aerial = def.aerial;
+                self.config.haze = def.haze;
+                self.config.heat_haze = def.heat_haze;
             }
-            PageId::Shadows => self.config.bend_sss = def.bend_sss,
+            PageId::Shadows => {
+                self.config.bend_sss = def.bend_sss;
+                self.config.light_shadows = def.light_shadows;
+            }
             PageId::Indirect => {
                 self.config.ao = def.ao;
                 self.config.ssgi = def.ssgi;
+                self.config.distant_lights = def.distant_lights;
             }
             PageId::TimeOfDay => self.config.visual_preset.lighting = def.visual_preset.lighting,
             PageId::Tonemapping => {
@@ -329,6 +374,8 @@ impl ShaderOverlayState {
                 vp.film_grain = dvp.film_grain;
                 vp.adapt_ev_bias = dvp.adapt_ev_bias;
                 vp.adapt_speed = dvp.adapt_speed;
+                self.config.post_extra = def.post_extra;
+                self.config.taa = def.taa;
             }
             PageId::VolumetricLight => {
                 if let Some(air) = air_strength {
@@ -338,8 +385,13 @@ impl ShaderOverlayState {
                     *air = AirStrengthSetting::default();
                 }
                 self.config.visual_preset.shafts_strength = def.visual_preset.shafts_strength;
+                self.config.shafts = def.shafts;
             }
             PageId::DepthOfField => self.config.depth_of_field = def.depth_of_field,
+            PageId::WaterMisc => {
+                self.config.water = def.water;
+                self.config.grass = def.grass;
+            }
             _ => {}
         }
         self.status_line = format!("Reset {} values to defaults", self.active_page.label());
@@ -353,6 +405,18 @@ impl ShaderOverlayState {
         self.config.bend_sss = def.bend_sss;
         self.config.ao = def.ao;
         self.config.ssgi = def.ssgi;
+        self.config.aerial = def.aerial;
+        self.config.haze = def.haze;
+        self.config.heat_haze = def.heat_haze;
+        self.config.shafts = def.shafts;
+        self.config.physical_ibl = def.physical_ibl;
+        self.config.night_sky = def.night_sky;
+        self.config.light_shadows = def.light_shadows;
+        self.config.distant_lights = def.distant_lights;
+        self.config.post_extra = def.post_extra;
+        self.config.taa = def.taa;
+        self.config.water = def.water;
+        self.config.grass = def.grass;
         self.config.tonemapping = def.tonemapping;
         self.config.visual_preset = def.visual_preset;
         self.config.depth_of_field = def.depth_of_field;
@@ -418,6 +482,18 @@ impl Plugin for ShaderOverlayPlugin {
         let sky_tuning: SkyTuning = state.config.sky.into();
         let ssgi_tuning: SsgiTuning = state.config.ssgi.into();
         let ao_tuning: AoTuning = state.config.ao.into();
+        let aerial_tuning: AerialTuning = state.config.aerial.into();
+        let haze_tuning: HazeTuning = state.config.haze.into();
+        let heat_haze_tuning: HeatHazeTuning = state.config.heat_haze.into();
+        let shafts_tuning: ShaftsTuning = state.config.shafts.into();
+        let physical_ibl_tuning: PhysicalIblTuning = state.config.physical_ibl.into();
+        let night_sky_tuning: NightSkyTuning = state.config.night_sky.into();
+        let light_shadow_tuning: LightShadowTuning = state.config.light_shadows.into();
+        let distant_lights_tuning: DistantLightsTuning = state.config.distant_lights.into();
+        let post_tuning: PostTuning = state.config.post_extra.into();
+        let taa_tuning: TaaTuning = state.config.taa.into();
+        let water_tuning: WaterTuning = state.config.water.into();
+        let grass_tuning: GrassTuning = state.config.grass.into();
         let dof_tuning: PbrDofTuning = state.config.depth_of_field.into();
 
         app.init_resource::<OverlayCapture>()
@@ -428,6 +504,18 @@ impl Plugin for ShaderOverlayPlugin {
             .insert_resource(sky_tuning)
             .insert_resource(ssgi_tuning)
             .insert_resource(ao_tuning)
+            .insert_resource(aerial_tuning)
+            .insert_resource(haze_tuning)
+            .insert_resource(heat_haze_tuning)
+            .insert_resource(shafts_tuning)
+            .insert_resource(physical_ibl_tuning)
+            .insert_resource(night_sky_tuning)
+            .insert_resource(light_shadow_tuning)
+            .insert_resource(distant_lights_tuning)
+            .insert_resource(post_tuning)
+            .insert_resource(taa_tuning)
+            .insert_resource(water_tuning)
+            .insert_resource(grass_tuning)
             .insert_resource(dof_tuning)
             .add_systems(Startup, load_overlay_font)
             .add_systems(
@@ -438,7 +526,7 @@ impl Plugin for ShaderOverlayPlugin {
             )
             .add_systems(
                 Update,
-                (update_fps_stats, ui::update_overlay_ui, sync_live_tuning)
+                (update_fps_stats, ui::update_overlay_ui, sync_live_tuning_a, sync_live_tuning_b)
                     .chain()
                     .before(crate::imagespace::update_grade)
                     .before(crate::sky::update_sky),
@@ -566,7 +654,7 @@ fn update_fps_stats(time: Res<Time<Real>>, mut state: ResMut<ShaderOverlayState>
     }
 }
 
-fn sync_live_tuning(
+fn sync_live_tuning_a(
     mut state: ResMut<ShaderOverlayState>,
     mut bend: ResMut<BendTuning>,
     mut fog: ResMut<FogTuning>,
@@ -608,6 +696,64 @@ fn sync_live_tuning(
         if tp.as_ref().live_override != want {
             tp.set_live_override(want);
         }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn sync_live_tuning_b(
+    state: Res<ShaderOverlayState>,
+    mut atmo: (
+        Option<ResMut<AerialTuning>>,
+        Option<ResMut<HazeTuning>>,
+        Option<ResMut<HeatHazeTuning>>,
+        Option<ResMut<ShaftsTuning>>,
+        Option<ResMut<PhysicalIblTuning>>,
+        Option<ResMut<NightSkyTuning>>,
+    ),
+    mut world_fx: (
+        Option<ResMut<LightShadowTuning>>,
+        Option<ResMut<DistantLightsTuning>>,
+        Option<ResMut<PostTuning>>,
+        Option<ResMut<TaaTuning>>,
+        Option<ResMut<WaterTuning>>,
+        Option<ResMut<GrassTuning>>,
+    ),
+) {
+    if let Some(ref mut r) = atmo.0 {
+        r.set_if_neq(state.config.aerial.into());
+    }
+    if let Some(ref mut r) = atmo.1 {
+        r.set_if_neq(state.config.haze.into());
+    }
+    if let Some(ref mut r) = atmo.2 {
+        r.set_if_neq(state.config.heat_haze.into());
+    }
+    if let Some(ref mut r) = atmo.3 {
+        r.set_if_neq(state.config.shafts.into());
+    }
+    if let Some(ref mut r) = atmo.4 {
+        r.set_if_neq(state.config.physical_ibl.into());
+    }
+    if let Some(ref mut r) = atmo.5 {
+        r.set_if_neq(state.config.night_sky.into());
+    }
+    if let Some(ref mut r) = world_fx.0 {
+        r.set_if_neq(state.config.light_shadows.into());
+    }
+    if let Some(ref mut r) = world_fx.1 {
+        r.set_if_neq(state.config.distant_lights.into());
+    }
+    if let Some(ref mut r) = world_fx.2 {
+        r.set_if_neq(state.config.post_extra.into());
+    }
+    if let Some(ref mut r) = world_fx.3 {
+        r.set_if_neq(state.config.taa.into());
+    }
+    if let Some(ref mut r) = world_fx.4 {
+        r.set_if_neq(state.config.water.into());
+    }
+    if let Some(ref mut r) = world_fx.5 {
+        r.set_if_neq(state.config.grass.into());
     }
 }
 

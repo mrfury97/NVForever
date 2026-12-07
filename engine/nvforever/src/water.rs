@@ -82,6 +82,22 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 /// scale" [hypothesis] times this factor [tuned by eye against in-game screenshots].
 const WAVE_HEIGHT_FACTOR: f32 = 2.0;
 
+/// Live overlay tuning multipliers for Water sky reflection & caustics (`water.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct WaterTuning {
+    pub caustic_strength: f32,
+    pub sky_reflect_scale: f32,
+}
+
+impl Default for WaterTuning {
+    fn default() -> Self {
+        Self {
+            caustic_strength: 1.0,
+            sky_reflect_scale: 1.0,
+        }
+    }
+}
+
 pub struct WaterPlugin;
 
 impl Plugin for WaterPlugin {
@@ -89,7 +105,8 @@ impl Plugin for WaterPlugin {
         const CAUSTICS: Handle<Shader> = uuid_handle!("dcc81bbe-64d4-40df-a75d-ce8d410c5e16");
         load_internal_asset!(app, CAUSTICS, "caustics.wesl", |s, _| Shader::from_wesl(s, "embedded://nvforever/caustics.wesl"));
         embedded_asset!(app, "water.wesl");
-        app.add_plugins(MaterialPlugin::<WaterMaterial>::default())
+        app.init_resource::<WaterTuning>()
+            .add_plugins(MaterialPlugin::<WaterMaterial>::default())
             .init_resource::<WaterCache>()
             .init_resource::<DistantWater>()
             .init_resource::<WaterRemaps>()
@@ -1055,8 +1072,15 @@ const SUN_STEP: f32 = 2.0e-3;
 
 /// Keep the reflected sky in step with the sky dome (weather colours at the current hour;
 /// the fog colour indoors).
-pub fn update_water_sky(sky: Res<SkyState>, graphics: Option<Res<crate::graphics::Graphics>>, cache: Res<WaterCache>, mut materials: ResMut<Assets<WaterMaterial>>) {
-    let (upper, horizon) = match sky.interior {
+pub fn update_water_sky(
+    sky: Res<SkyState>,
+    graphics: Option<Res<crate::graphics::Graphics>>,
+    tuning: Option<Res<WaterTuning>>,
+    cache: Res<WaterCache>,
+    mut materials: ResMut<Assets<WaterMaterial>>,
+) {
+    let wt = tuning.as_deref().copied().unwrap_or_default();
+    let (mut upper, mut horizon) = match sky.interior {
         Some(l) => {
             let f = linear(l.fog_color);
             (f, f)
@@ -1080,9 +1104,14 @@ pub fn update_water_sky(sky: Res<SkyState>, graphics: Option<Res<crate::graphics
             }
         }
     };
+    upper *= wt.sky_reflect_scale;
+    horizon *= wt.sky_reflect_scale;
     let (upper, horizon) = (upper.extend(1.0), horizon.extend(1.0));
     let effects = graphics.is_some_and(|g| g.water_effects);
-    let sun = if effects { caustic_sun(&sky) } else { Vec4::ZERO };
+    let mut sun = if effects { caustic_sun(&sky) } else { Vec4::ZERO };
+    if effects && (wt.caustic_strength - 1.0).abs() > 1e-4 {
+        sun.w = (sun.w * wt.caustic_strength).clamp(0.0, 2.0);
+    }
     for h in cache.materials.values() {
         let stale = materials.get(h).is_some_and(|m| {
             let layers = if effects { m.current_layers } else { m.wind_layers };

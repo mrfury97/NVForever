@@ -240,11 +240,28 @@ pub fn modified_bright_pass(scale: f32, scale_ratio: f32, clamp_ratio: f32) -> P
 
 /// Set the light glow's strength on [`ImageSpaceGlow`] cameras from the image space now,
 /// and the bright pass ([`bright_pass`]) that goes with a high "Bright Scale".
+/// Live overlay tuning multipliers for Bloom knee & HDR BrightPass (`post.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct PostTuning {
+    pub bloom_knee_scale: f32,
+    pub bright_pass_scale: f32,
+}
+
+impl Default for PostTuning {
+    fn default() -> Self {
+        Self {
+            bloom_knee_scale: 1.0,
+            bright_pass_scale: 1.0,
+        }
+    }
+}
+
 fn image_space_glow(
     sky: Option<Res<crate::sky::SkyState>>,
     screen: Option<Res<crate::imagespace::ScreenModifiers>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    tuning: Option<Res<PostTuning>>,
     mut cams: Query<(&mut bevy::post_process::bloom::Bloom, Option<&mut BrightPass>), With<ImageSpaceGlow>>,
     mut told: Local<f32>,
 ) {
@@ -261,7 +278,10 @@ fn image_space_glow(
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let bloom_preset = presets.as_deref().map_or(crate::tone_presets::BloomPreset::default(), |t| t.effective_values(in_studio).bloom);
     let (intensity, low_freq) = glow_with_preset(base_intensity, bloom_preset);
-    let pass = modified_bright_pass(hdr.v[fnv_world::imagespace::HDR_BRIGHT_SCALE], ratio(fnv_world::imagespace::HDR_BRIGHT_SCALE), ratio(fnv_world::imagespace::HDR_BRIGHT_CLAMP));
+    let mut pass = modified_bright_pass(hdr.v[fnv_world::imagespace::HDR_BRIGHT_SCALE], ratio(fnv_world::imagespace::HDR_BRIGHT_SCALE), ratio(fnv_world::imagespace::HDR_BRIGHT_CLAMP));
+    if let Some(t) = tuning.as_deref() {
+        pass.strength = (pass.strength * t.bright_pass_scale).clamp(0.0, 4.0);
+    }
     if (pass.strength - *told).abs() > 0.05 {
         info!("light glow: bright pass {:.2} (Bright Scale {:.1})", pass.strength, hdr.v[fnv_world::imagespace::HDR_BRIGHT_SCALE]);
         *told = pass.strength;
@@ -287,13 +307,16 @@ fn image_space_glow(
 fn sync_post_effects_preset(
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    tuning: Option<Res<PostTuning>>,
     mut was_studio: Local<bool>,
     mut cams: Query<(Ref<PostEffectsBase>, &mut PostEffects)>,
 ) {
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let studio_changed = in_studio != *was_studio;
     *was_studio = in_studio;
-    let preset_changed = studio_changed || presets.as_ref().is_some_and(|p| p.is_changed());
+    let preset_changed = studio_changed
+        || presets.as_ref().is_some_and(|p| p.is_changed())
+        || tuning.as_ref().is_some_and(|t| t.is_changed());
     let (bloom, post) = presets.as_deref().map_or(
         (crate::tone_presets::BloomPreset::default(), crate::tone_presets::PostPreset::default()),
         |t| {
@@ -301,11 +324,15 @@ fn sync_post_effects_preset(
             (p.bloom, p.post)
         },
     );
+    let knee_scale = tuning.as_deref().map_or(1.0, |t| t.bloom_knee_scale);
     for (base, mut fx) in &mut cams {
         if !preset_changed && !base.is_changed() {
             continue;
         }
-        let want = PostEffects::with_preset(base.0, bloom, post);
+        let mut want = PostEffects::with_preset(base.0, bloom, post);
+        if (knee_scale - 1.0).abs() > 1e-4 {
+            want.params.y = (want.params.y * knee_scale).clamp(0.01, 1.0);
+        }
         if fx.params != want.params {
             fx.params = want.params;
         }
@@ -317,7 +344,8 @@ pub struct PostPlugin;
 impl Plugin for PostPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "post.wesl");
-        app.add_plugins((
+        app.init_resource::<PostTuning>()
+            .add_plugins((
             ExtractComponentPlugin::<PostEffects>::default(),
             UniformComponentPlugin::<PostEffects>::default(),
             ExtractComponentPlugin::<BrightPass>::default(),

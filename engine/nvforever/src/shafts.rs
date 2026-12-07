@@ -75,12 +75,31 @@ pub struct LightShafts {
     pub source: Vec4,
 }
 
+/// Live overlay tuning parameters for Sun Shafts (`shafts.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct ShaftsTuning {
+    pub strength_scale: f32,
+    pub length: f32,
+    pub source_radius: f32,
+}
+
+impl Default for ShaftsTuning {
+    fn default() -> Self {
+        Self {
+            strength_scale: 1.0,
+            length: LENGTH,
+            source_radius: SOURCE_RADIUS,
+        }
+    }
+}
+
 pub struct ShaftsPlugin;
 
 impl Plugin for ShaftsPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "shafts.wesl");
-        app.add_plugins((ExtractComponentPlugin::<LightShafts>::default(), UniformComponentPlugin::<LightShafts>::default()))
+        app.init_resource::<ShaftsTuning>()
+            .add_plugins((ExtractComponentPlugin::<LightShafts>::default(), UniformComponentPlugin::<LightShafts>::default()))
             .add_systems(
                 PostUpdate,
                 follow_sun
@@ -149,10 +168,12 @@ fn follow_sun(
     submerged: Option<Res<crate::underwater::CameraSubmerged>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    tuning: Option<Res<ShaftsTuning>>,
     mut cams: Query<(&GlobalTransform, &Projection, &mut LightShafts), With<FlyCam>>,
 ) {
     let Ok((gt, proj, mut shafts)) = cams.single_mut() else { return };
     let Projection::Perspective(p) = proj else { return };
+    let t = tuning.as_deref().copied().unwrap_or_default();
     let mut strength = 0.0;
     let mut uv = Vec2::splat(0.5);
     if sky.interior.is_none() && !submerged.is_some_and(|s| s.0) {
@@ -176,13 +197,20 @@ fn follow_sun(
             if preset_shafts != 1.0 {
                 strength *= preset_shafts;
             }
+            if (t.strength_scale - 1.0).abs() > 1e-4 {
+                strength *= t.strength_scale;
+            }
             if !strength.is_finite() {
                 strength = 0.0;
             }
         }
     }
     let tint = Vec3::ONE;
-    let new = LightShafts { sun: Vec4::new(uv.x, uv.y, strength, p.aspect_ratio), tint: tint.extend(LENGTH), source: Vec4::new(SOURCE_RADIUS, crate::sky::SKY_DEPTH_FROM, p.near, 0.0) };
+    let new = LightShafts {
+        sun: Vec4::new(uv.x, uv.y, strength, p.aspect_ratio),
+        tint: tint.extend(t.length),
+        source: Vec4::new(t.source_radius, crate::sky::SKY_DEPTH_FROM, p.near, 0.0),
+    };
     if shafts.sun != new.sun || shafts.tint != new.tint || shafts.source != new.source {
         *shafts = new;
     }

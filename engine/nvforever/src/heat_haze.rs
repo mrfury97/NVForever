@@ -329,12 +329,37 @@ pub fn sky_heat(sky: &SkyState) -> Heat {
     Heat { strength: unit(sun * weather), sun, weather, indoors: false }
 }
 
+/// Live overlay tuning parameters for Heat Haze (`heat_haze.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct HeatHazeTuning {
+    pub amplitude_scale: f32,
+    pub horizontal_share: f32,
+    pub far_start: f32,
+    pub far_full: f32,
+    pub force_strength: bool,
+    pub mask_view: bool,
+}
+
+impl Default for HeatHazeTuning {
+    fn default() -> Self {
+        Self {
+            amplitude_scale: 1.0,
+            horizontal_share: HORIZONTAL_SHARE,
+            far_start: FAR_START,
+            far_full: FAR_FULL,
+            force_strength: false,
+            mask_view: false,
+        }
+    }
+}
+
 pub struct HeatHazePlugin;
 
 impl Plugin for HeatHazePlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "heat_haze.wesl");
-        app.add_plugins((ExtractComponentPlugin::<HeatHaze>::default(), UniformComponentPlugin::<HeatHaze>::default()))
+        app.init_resource::<HeatHazeTuning>()
+            .add_plugins((ExtractComponentPlugin::<HeatHaze>::default(), UniformComponentPlugin::<HeatHaze>::default()))
             .add_systems(PostUpdate, follow_weather.after(bevy::camera::CameraUpdateSystems).after(bevy::transform::TransformSystems::Propagate));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -375,7 +400,13 @@ struct Follow {
 /// [`HeatHaze`]; a log line when it turns on and when the strength changes by a tenth or
 /// reaches or leaves 0.
 #[allow(clippy::type_complexity)]
-fn follow_weather(sky: Option<Res<SkyState>>, time: Res<Time<Virtual>>, mut cams: Query<(&GlobalTransform, &Projection, &Camera, &mut HeatHaze), With<FlyCam>>, mut state: Local<Follow>) {
+fn follow_weather(
+    sky: Option<Res<SkyState>>,
+    time: Res<Time<Virtual>>,
+    tuning: Option<Res<HeatHazeTuning>>,
+    mut cams: Query<(&GlobalTransform, &Projection, &Camera, &mut HeatHaze), With<FlyCam>>,
+    mut state: Local<Follow>,
+) {
     let (Some(sky), Ok((gt, proj, camera, mut haze))) = (sky, cams.single_mut()) else {
         // Off (or no camera): the next time it is on says so again.
         state.told = None;
@@ -383,14 +414,16 @@ fn follow_weather(sky: Option<Res<SkyState>>, time: Res<Time<Virtual>>, mut cams
         return;
     };
     let Projection::Perspective(p) = proj else { return };
+    let t = tuning.as_deref().copied().unwrap_or_default();
     let mut heat = sky_heat(&sky);
-    if *FORCE {
+    if *FORCE || t.force_strength {
         heat.strength = 1.0;
     }
-    let amplitude = AMPLITUDE_AT_1080 / 1080.0 * *AMPLITUDE_SCALE;
+    let amplitude = AMPLITUDE_AT_1080 / 1080.0 * *AMPLITUDE_SCALE * t.amplitude_scale;
+    let mask_view = *MASK_VIEW || t.mask_view;
     let height = camera.physical_viewport_size().map_or(1080.0, |s| s.y as f32);
     let peak = peak_pixels(heat.strength, amplitude, height);
-    let skipped = !pass_draws(heat.strength, amplitude, height, false);
+    let skipped = !pass_draws(heat.strength, amplitude, height, mask_view);
     let told = ((heat.strength * 10.0).round() as i32, heat.strength <= 0.0, heat.indoors, skipped);
     let skip = if skipped { ", pass skipped" } else { "" };
     match state.told {
@@ -441,10 +474,10 @@ fn follow_weather(sky: Option<Res<SkyState>>, time: Res<Time<Virtual>>, mut cams
     let up = rotation.inverse() * Vec3::Y;
     let s = state.scroll;
     *haze = HeatHaze {
-        params: Vec4::new(heat.strength, amplitude, p.near, if *MASK_VIEW { 1.0 } else { 0.0 }),
-        proj: Vec4::new(px, py, crate::sky::SKY_DEPTH_FROM, HORIZONTAL_SHARE),
+        params: Vec4::new(heat.strength, amplitude, p.near, if mask_view { 1.0 } else { 0.0 }),
+        proj: Vec4::new(px, py, crate::sky::SKY_DEPTH_FROM, t.horizontal_share),
         up: up.extend(0.0),
-        far: Vec4::new(FAR_START, FAR_FULL, SKY_SHARE, FAR_START),
+        far: Vec4::new(t.far_start, t.far_full, SKY_SHARE, t.far_start),
         elevation: Vec4::new(UP_FULL_DEG, UP_ZERO_DEG, DOWN_FULL_DEG, DOWN_ZERO_DEG),
         scales: Vec4::new(LAYER_CELLS[0].x, LAYER_CELLS[0].y, LAYER_CELLS[1].x, LAYER_CELLS[1].y),
         scroll: Vec4::new(s[0] as f32, s[1] as f32, s[2] as f32, s[3] as f32),

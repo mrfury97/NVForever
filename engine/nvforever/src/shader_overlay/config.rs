@@ -1,15 +1,27 @@
 //! Persistent shader overlay tuning (`ShaderSettings.toml` under `<EngineHome>`).
 //! Kept completely separate from `NVForever.ini` and user tonemapping presets.
 
+use crate::aerial::AerialTuning;
 use crate::bend_shadows::{
     BendTuning, DEFAULT_BILINEAR_THRESHOLD, DEFAULT_SAMPLE_MULTIPLIER, DEFAULT_SHADOW_CONTRAST,
     DEFAULT_SURFACE_THICKNESS,
 };
+use crate::distant_lights::DistantLightsTuning;
 use crate::fog::FogTuning;
+use crate::grass::GrassTuning;
+use crate::haze::HazeTuning;
+use crate::heat_haze::HeatHazeTuning;
+use crate::light_shadows::LightShadowTuning;
+use crate::night_sky::NightSkyTuning;
 use crate::pbr_dof::PbrDofTuning;
+use crate::physical_ibl::PhysicalIblTuning;
+use crate::post::PostTuning;
+use crate::shafts::ShaftsTuning;
 use crate::sky::SkyTuning;
 use crate::ssao::AoTuning;
 use crate::ssgi::SsgiTuning;
+use crate::taa::TaaTuning;
+use crate::water::WaterTuning;
 use crate::volumetric_clouds::{CloudType, CloudView, MAX_STEPS, MIN_STEPS, START_VALUES, VIEW_STEPS};
 use crate::volumetric_clouds_light::{LightWeight, LIGHT_WEIGHTS, START_LIGHT};
 use crate::volumetric_clouds_tune::TuneOverrides;
@@ -79,6 +91,28 @@ pub const AO_FADE_START_RANGE: (f32, f32) = (500.0, 20_000.0);
 pub const AO_FADE_END_RANGE: (f32, f32) = (1000.0, 30_000.0);
 pub const AO_LAMPS_RANGE: (f32, f32) = (0.0, 1.0);
 pub const AO_EXPONENT_RANGE: (f32, f32) = (0.1, 2.0);
+
+pub const AERIAL_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
+pub const HAZE_DENSITY_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
+pub const HAZE_SUN_MIX_RANGE: (f32, f32) = (0.0, 1.0);
+pub const HEAT_AMP_SCALE_RANGE: (f32, f32) = (0.0, 4.0);
+pub const HEAT_HORIZ_SHARE_RANGE: (f32, f32) = (0.0, 1.0);
+pub const HEAT_FAR_START_RANGE: (f32, f32) = (1000.0, 20_000.0);
+pub const HEAT_FAR_FULL_RANGE: (f32, f32) = (4000.0, 60_000.0);
+pub const SHAFTS_LENGTH_RANGE: (f32, f32) = (0.1, 1.5);
+pub const SHAFTS_SOURCE_RADIUS_RANGE: (f32, f32) = (0.05, 1.0);
+pub const IBL_INTENSITY_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
+pub const NIGHT_DETAIL_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
+pub const LIGHT_SHADOW_MAX_RANGE: (u32, u32) = (0, 64);
+pub const LIGHT_SHADOW_DRAWS_RANGE: (u32, u32) = (0, 16);
+pub const DISTANT_LIGHTS_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
+pub const POST_KNEE_SCALE_RANGE: (f32, f32) = (0.1, 3.0);
+pub const POST_BRIGHT_PASS_RANGE: (f32, f32) = (0.0, 3.0);
+pub const TAA_CAMERA_LOCKED_RANGE: (f32, f32) = (0.0, 256.0);
+pub const WATER_CAUSTICS_RANGE: (f32, f32) = (0.0, 2.0);
+pub const WATER_SKY_REFLECT_RANGE: (f32, f32) = (0.0, 2.5);
+pub const GRASS_WIND_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
+pub const GRASS_DIST_SCALE_RANGE: (f32, f32) = (0.25, 2.5);
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
@@ -933,6 +967,471 @@ impl AoConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AerialConfig {
+    pub strength_scale: f32,
+    pub dome_mix_scale: f32,
+    pub lobe_scale: f32,
+}
+
+impl Default for AerialConfig {
+    fn default() -> Self {
+        Self::from(AerialTuning::default())
+    }
+}
+
+impl From<AerialTuning> for AerialConfig {
+    fn from(t: AerialTuning) -> Self {
+        Self {
+            strength_scale: t.strength_scale,
+            dome_mix_scale: t.dome_mix_scale,
+            lobe_scale: t.lobe_scale,
+        }
+    }
+}
+
+impl From<AerialConfig> for AerialTuning {
+    fn from(c: AerialConfig) -> Self {
+        Self {
+            strength_scale: c.strength_scale,
+            dome_mix_scale: c.dome_mix_scale,
+            lobe_scale: c.lobe_scale,
+        }
+    }
+}
+
+impl AerialConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.strength_scale = sanitize_f32(self.strength_scale, d.strength_scale, AERIAL_SCALE_RANGE);
+        self.dome_mix_scale = sanitize_f32(self.dome_mix_scale, d.dome_mix_scale, AERIAL_SCALE_RANGE);
+        self.lobe_scale = sanitize_f32(self.lobe_scale, d.lobe_scale, AERIAL_SCALE_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct HazeConfig {
+    pub density_scale: f32,
+    pub sun_mix: f32,
+}
+
+impl Default for HazeConfig {
+    fn default() -> Self {
+        Self::from(HazeTuning::default())
+    }
+}
+
+impl From<HazeTuning> for HazeConfig {
+    fn from(t: HazeTuning) -> Self {
+        Self {
+            density_scale: t.density_scale,
+            sun_mix: t.sun_mix,
+        }
+    }
+}
+
+impl From<HazeConfig> for HazeTuning {
+    fn from(c: HazeConfig) -> Self {
+        Self {
+            density_scale: c.density_scale,
+            sun_mix: c.sun_mix,
+        }
+    }
+}
+
+impl HazeConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.density_scale = sanitize_f32(self.density_scale, d.density_scale, HAZE_DENSITY_SCALE_RANGE);
+        self.sun_mix = sanitize_f32(self.sun_mix, d.sun_mix, HAZE_SUN_MIX_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct HeatHazeConfig {
+    pub amplitude_scale: f32,
+    pub horizontal_share: f32,
+    pub far_start: f32,
+    pub far_full: f32,
+    pub force_strength: bool,
+    pub mask_view: bool,
+}
+
+impl Default for HeatHazeConfig {
+    fn default() -> Self {
+        Self::from(HeatHazeTuning::default())
+    }
+}
+
+impl From<HeatHazeTuning> for HeatHazeConfig {
+    fn from(t: HeatHazeTuning) -> Self {
+        Self {
+            amplitude_scale: t.amplitude_scale,
+            horizontal_share: t.horizontal_share,
+            far_start: t.far_start,
+            far_full: t.far_full,
+            force_strength: t.force_strength,
+            mask_view: t.mask_view,
+        }
+    }
+}
+
+impl From<HeatHazeConfig> for HeatHazeTuning {
+    fn from(c: HeatHazeConfig) -> Self {
+        Self {
+            amplitude_scale: c.amplitude_scale,
+            horizontal_share: c.horizontal_share,
+            far_start: c.far_start,
+            far_full: c.far_full,
+            force_strength: c.force_strength,
+            mask_view: c.mask_view,
+        }
+    }
+}
+
+impl HeatHazeConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.amplitude_scale = sanitize_f32(self.amplitude_scale, d.amplitude_scale, HEAT_AMP_SCALE_RANGE);
+        self.horizontal_share = sanitize_f32(self.horizontal_share, d.horizontal_share, HEAT_HORIZ_SHARE_RANGE);
+        self.far_start = sanitize_f32(self.far_start, d.far_start, HEAT_FAR_START_RANGE);
+        self.far_full = sanitize_f32(self.far_full, d.far_full, HEAT_FAR_FULL_RANGE).max(self.far_start + 1000.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ShaftsConfig {
+    pub strength_scale: f32,
+    pub length: f32,
+    pub source_radius: f32,
+}
+
+impl Default for ShaftsConfig {
+    fn default() -> Self {
+        Self::from(ShaftsTuning::default())
+    }
+}
+
+impl From<ShaftsTuning> for ShaftsConfig {
+    fn from(t: ShaftsTuning) -> Self {
+        Self {
+            strength_scale: t.strength_scale,
+            length: t.length,
+            source_radius: t.source_radius,
+        }
+    }
+}
+
+impl From<ShaftsConfig> for ShaftsTuning {
+    fn from(c: ShaftsConfig) -> Self {
+        Self {
+            strength_scale: c.strength_scale,
+            length: c.length,
+            source_radius: c.source_radius,
+        }
+    }
+}
+
+impl ShaftsConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.strength_scale = sanitize_f32(self.strength_scale, d.strength_scale, SHAFTS_SCALE_RANGE);
+        self.length = sanitize_f32(self.length, d.length, SHAFTS_LENGTH_RANGE);
+        self.source_radius = sanitize_f32(self.source_radius, d.source_radius, SHAFTS_SOURCE_RADIUS_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PhysicalIblConfig {
+    pub intensity_scale: f32,
+}
+
+impl Default for PhysicalIblConfig {
+    fn default() -> Self {
+        Self::from(PhysicalIblTuning::default())
+    }
+}
+
+impl From<PhysicalIblTuning> for PhysicalIblConfig {
+    fn from(t: PhysicalIblTuning) -> Self {
+        Self { intensity_scale: t.intensity_scale }
+    }
+}
+
+impl From<PhysicalIblConfig> for PhysicalIblTuning {
+    fn from(c: PhysicalIblConfig) -> Self {
+        Self { intensity_scale: c.intensity_scale }
+    }
+}
+
+impl PhysicalIblConfig {
+    pub fn clamp_all(&mut self) {
+        self.intensity_scale = sanitize_f32(self.intensity_scale, 1.0, IBL_INTENSITY_SCALE_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct NightSkyConfig {
+    pub detail_scale: f32,
+}
+
+impl Default for NightSkyConfig {
+    fn default() -> Self {
+        Self::from(NightSkyTuning::default())
+    }
+}
+
+impl From<NightSkyTuning> for NightSkyConfig {
+    fn from(t: NightSkyTuning) -> Self {
+        Self { detail_scale: t.detail_scale }
+    }
+}
+
+impl From<NightSkyConfig> for NightSkyTuning {
+    fn from(c: NightSkyConfig) -> Self {
+        Self { detail_scale: c.detail_scale }
+    }
+}
+
+impl NightSkyConfig {
+    pub fn clamp_all(&mut self) {
+        self.detail_scale = sanitize_f32(self.detail_scale, 1.0, NIGHT_DETAIL_SCALE_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct LightShadowConfig {
+    pub max_lights: u32,
+    pub draws_per_frame: u32,
+}
+
+impl From<LightShadowTuning> for LightShadowConfig {
+    fn from(t: LightShadowTuning) -> Self {
+        Self {
+            max_lights: t.max_lights,
+            draws_per_frame: t.draws_per_frame,
+        }
+    }
+}
+
+impl From<LightShadowConfig> for LightShadowTuning {
+    fn from(c: LightShadowConfig) -> Self {
+        Self {
+            max_lights: c.max_lights,
+            draws_per_frame: c.draws_per_frame,
+        }
+    }
+}
+
+impl LightShadowConfig {
+    pub fn clamp_all(&mut self) {
+        self.max_lights = self.max_lights.clamp(LIGHT_SHADOW_MAX_RANGE.0, LIGHT_SHADOW_MAX_RANGE.1);
+        self.draws_per_frame = self.draws_per_frame.clamp(LIGHT_SHADOW_DRAWS_RANGE.0, LIGHT_SHADOW_DRAWS_RANGE.1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct DistantLightsConfig {
+    pub brightness_scale: f32,
+    pub shimmer_scale: f32,
+    pub halo_scale: f32,
+}
+
+impl Default for DistantLightsConfig {
+    fn default() -> Self {
+        Self::from(DistantLightsTuning::default())
+    }
+}
+
+impl From<DistantLightsTuning> for DistantLightsConfig {
+    fn from(t: DistantLightsTuning) -> Self {
+        Self {
+            brightness_scale: t.brightness_scale,
+            shimmer_scale: t.shimmer_scale,
+            halo_scale: t.halo_scale,
+        }
+    }
+}
+
+impl From<DistantLightsConfig> for DistantLightsTuning {
+    fn from(c: DistantLightsConfig) -> Self {
+        Self {
+            brightness_scale: c.brightness_scale,
+            shimmer_scale: c.shimmer_scale,
+            halo_scale: c.halo_scale,
+        }
+    }
+}
+
+impl DistantLightsConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.brightness_scale = sanitize_f32(self.brightness_scale, d.brightness_scale, DISTANT_LIGHTS_SCALE_RANGE);
+        self.shimmer_scale = sanitize_f32(self.shimmer_scale, d.shimmer_scale, DISTANT_LIGHTS_SCALE_RANGE);
+        self.halo_scale = sanitize_f32(self.halo_scale, d.halo_scale, DISTANT_LIGHTS_SCALE_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PostExtraConfig {
+    pub bloom_knee_scale: f32,
+    pub bright_pass_scale: f32,
+}
+
+impl Default for PostExtraConfig {
+    fn default() -> Self {
+        Self::from(PostTuning::default())
+    }
+}
+
+impl From<PostTuning> for PostExtraConfig {
+    fn from(t: PostTuning) -> Self {
+        Self {
+            bloom_knee_scale: t.bloom_knee_scale,
+            bright_pass_scale: t.bright_pass_scale,
+        }
+    }
+}
+
+impl From<PostExtraConfig> for PostTuning {
+    fn from(c: PostExtraConfig) -> Self {
+        Self {
+            bloom_knee_scale: c.bloom_knee_scale,
+            bright_pass_scale: c.bright_pass_scale,
+        }
+    }
+}
+
+impl PostExtraConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.bloom_knee_scale = sanitize_f32(self.bloom_knee_scale, d.bloom_knee_scale, POST_KNEE_SCALE_RANGE);
+        self.bright_pass_scale = sanitize_f32(self.bright_pass_scale, d.bright_pass_scale, POST_BRIGHT_PASS_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TaaConfig {
+    pub camera_locked: f32,
+}
+
+impl Default for TaaConfig {
+    fn default() -> Self {
+        Self::from(TaaTuning::default())
+    }
+}
+
+impl From<TaaTuning> for TaaConfig {
+    fn from(t: TaaTuning) -> Self {
+        Self { camera_locked: t.camera_locked }
+    }
+}
+
+impl From<TaaConfig> for TaaTuning {
+    fn from(c: TaaConfig) -> Self {
+        Self { camera_locked: c.camera_locked }
+    }
+}
+
+impl TaaConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.camera_locked = sanitize_f32(self.camera_locked, d.camera_locked, TAA_CAMERA_LOCKED_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WaterConfig {
+    pub caustic_strength: f32,
+    pub sky_reflect_scale: f32,
+}
+
+impl Default for WaterConfig {
+    fn default() -> Self {
+        Self::from(WaterTuning::default())
+    }
+}
+
+impl From<WaterTuning> for WaterConfig {
+    fn from(t: WaterTuning) -> Self {
+        Self {
+            caustic_strength: t.caustic_strength,
+            sky_reflect_scale: t.sky_reflect_scale,
+        }
+    }
+}
+
+impl From<WaterConfig> for WaterTuning {
+    fn from(c: WaterConfig) -> Self {
+        Self {
+            caustic_strength: c.caustic_strength,
+            sky_reflect_scale: c.sky_reflect_scale,
+        }
+    }
+}
+
+impl WaterConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.caustic_strength = sanitize_f32(self.caustic_strength, d.caustic_strength, WATER_CAUSTICS_RANGE);
+        self.sky_reflect_scale = sanitize_f32(self.sky_reflect_scale, d.sky_reflect_scale, WATER_SKY_REFLECT_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct GrassConfigOverlay {
+    pub wind_scale: f32,
+    pub fade_start_scale: f32,
+    pub fade_range_scale: f32,
+}
+
+impl Default for GrassConfigOverlay {
+    fn default() -> Self {
+        Self::from(GrassTuning::default())
+    }
+}
+
+impl From<GrassTuning> for GrassConfigOverlay {
+    fn from(t: GrassTuning) -> Self {
+        Self {
+            wind_scale: t.wind_scale,
+            fade_start_scale: t.fade_start_scale,
+            fade_range_scale: t.fade_range_scale,
+        }
+    }
+}
+
+impl From<GrassConfigOverlay> for GrassTuning {
+    fn from(c: GrassConfigOverlay) -> Self {
+        Self {
+            wind_scale: c.wind_scale,
+            fade_start_scale: c.fade_start_scale,
+            fade_range_scale: c.fade_range_scale,
+        }
+    }
+}
+
+impl GrassConfigOverlay {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.wind_scale = sanitize_f32(self.wind_scale, d.wind_scale, GRASS_WIND_SCALE_RANGE);
+        self.fade_start_scale = sanitize_f32(self.fade_start_scale, d.fade_start_scale, GRASS_DIST_SCALE_RANGE);
+        self.fade_range_scale = sanitize_f32(self.fade_range_scale, d.fade_range_scale, GRASS_DIST_SCALE_RANGE);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ShaderConfig {
@@ -945,6 +1444,18 @@ pub struct ShaderConfig {
     pub clouds: CloudConfig,
     pub ssgi: SsgiConfig,
     pub ao: AoConfig,
+    pub aerial: AerialConfig,
+    pub haze: HazeConfig,
+    pub heat_haze: HeatHazeConfig,
+    pub shafts: ShaftsConfig,
+    pub physical_ibl: PhysicalIblConfig,
+    pub night_sky: NightSkyConfig,
+    pub light_shadows: LightShadowConfig,
+    pub distant_lights: DistantLightsConfig,
+    pub post_extra: PostExtraConfig,
+    pub taa: TaaConfig,
+    pub water: WaterConfig,
+    pub grass: GrassConfigOverlay,
     pub depth_of_field: PbrDofConfig,
 }
 
@@ -978,6 +1489,18 @@ impl ShaderConfig {
         self.clouds.clamp_all();
         self.ssgi.clamp_all();
         self.ao.clamp_all();
+        self.aerial.clamp_all();
+        self.haze.clamp_all();
+        self.heat_haze.clamp_all();
+        self.shafts.clamp_all();
+        self.physical_ibl.clamp_all();
+        self.night_sky.clamp_all();
+        self.light_shadows.clamp_all();
+        self.distant_lights.clamp_all();
+        self.post_extra.clamp_all();
+        self.taa.clamp_all();
+        self.water.clamp_all();
+        self.grass.clamp_all();
         self.depth_of_field.clamp_all();
 
         let st = StyleConfig::default();
@@ -1059,7 +1582,48 @@ impl ShaderConfig {
              lamps = {:.4}\n\
              exponent = {:.4}\n\
              multibounce = {}\n\
-             debug_view = {}\n",
+             debug_view = {}\n\n\
+             [aerial]\n\
+             strength_scale = {:.4}\n\
+             dome_mix_scale = {:.4}\n\
+             lobe_scale = {:.4}\n\n\
+             [haze]\n\
+             density_scale = {:.4}\n\
+             sun_mix = {:.4}\n\n\
+             [heat_haze]\n\
+             amplitude_scale = {:.4}\n\
+             horizontal_share = {:.4}\n\
+             far_start = {:.1}\n\
+             far_full = {:.1}\n\
+             force_strength = {}\n\
+             mask_view = {}\n\n\
+             [shafts]\n\
+             strength_scale = {:.4}\n\
+             length = {:.4}\n\
+             source_radius = {:.4}\n\n\
+             [physical_ibl]\n\
+             intensity_scale = {:.4}\n\n\
+             [night_sky]\n\
+             detail_scale = {:.4}\n\n\
+             [light_shadows]\n\
+             max_lights = {}\n\
+             draws_per_frame = {}\n\n\
+             [distant_lights]\n\
+             brightness_scale = {:.4}\n\
+             shimmer_scale = {:.4}\n\
+             halo_scale = {:.4}\n\n\
+             [post_extra]\n\
+             bloom_knee_scale = {:.4}\n\
+             bright_pass_scale = {:.4}\n\n\
+             [taa]\n\
+             camera_locked = {:.2}\n\n\
+             [water]\n\
+             caustic_strength = {:.4}\n\
+             sky_reflect_scale = {:.4}\n\n\
+             [grass]\n\
+             wind_scale = {:.4}\n\
+             fade_start_scale = {:.4}\n\
+             fade_range_scale = {:.4}\n",
             c.clouds.density,
             c.clouds.steps,
             c.clouds.shape,
@@ -1085,6 +1649,35 @@ impl ShaderConfig {
             c.ao.exponent,
             c.ao.multibounce,
             c.ao.debug_view,
+            c.aerial.strength_scale,
+            c.aerial.dome_mix_scale,
+            c.aerial.lobe_scale,
+            c.haze.density_scale,
+            c.haze.sun_mix,
+            c.heat_haze.amplitude_scale,
+            c.heat_haze.horizontal_share,
+            c.heat_haze.far_start,
+            c.heat_haze.far_full,
+            c.heat_haze.force_strength,
+            c.heat_haze.mask_view,
+            c.shafts.strength_scale,
+            c.shafts.length,
+            c.shafts.source_radius,
+            c.physical_ibl.intensity_scale,
+            c.night_sky.detail_scale,
+            c.light_shadows.max_lights,
+            c.light_shadows.draws_per_frame,
+            c.distant_lights.brightness_scale,
+            c.distant_lights.shimmer_scale,
+            c.distant_lights.halo_scale,
+            c.post_extra.bloom_knee_scale,
+            c.post_extra.bright_pass_scale,
+            c.taa.camera_locked,
+            c.water.caustic_strength,
+            c.water.sky_reflect_scale,
+            c.grass.wind_scale,
+            c.grass.fade_start_scale,
+            c.grass.fade_range_scale,
         );
         let d = &c.depth_of_field;
         let dof_toml = format!(

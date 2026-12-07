@@ -42,10 +42,23 @@ fn cubemap_total_bytes(size: u32, mips: u32) -> usize {
     (0..mips).map(|m| (size >> m).max(1).pow(2)).sum::<u32>() as usize * 6 * BYTES_PER_TEXEL as usize
 }
 
+/// Live overlay tuning multiplier for Physical Sky IBL (`physical_ibl.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct PhysicalIblTuning {
+    pub intensity_scale: f32,
+}
+
+impl Default for PhysicalIblTuning {
+    fn default() -> Self {
+        Self { intensity_scale: 1.0 }
+    }
+}
+
 pub struct PhysicalIblPlugin;
 
 impl Plugin for PhysicalIblPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<PhysicalIblTuning>();
         if !nvf_assets::authored::physical_pbr() {
             return;
         }
@@ -673,6 +686,7 @@ fn update_physical_ibl(
     emittance: Option<Res<crate::emittance::EmittanceState>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    tuning: Option<Res<PhysicalIblTuning>>,
     mut images: ResMut<Assets<Image>>,
     mut state: ResMut<PhysicalIblState>,
     mut cameras: Query<
@@ -719,7 +733,7 @@ fn update_physical_ibl(
     let slot = presets.as_deref().map_or(crate::tone_presets::LightingSlot::default(), |t| {
         t.effective_lighting(in_studio, sky.interior.is_some(), sky.sun_elevation())
     });
-    let scale = ibl_preset_scale(slot, sky.interior.is_some());
+    let scale = ibl_preset_scale(slot, sky.interior.is_some()) * tuning.as_deref().map_or(1.0, |t| t.intensity_scale);
     let intensity = if scale == 1.0 { light_unit() } else { light_unit() * scale };
 
     let mut attached = false;

@@ -91,12 +91,25 @@ struct TaaUniform {
     blend: Vec4,
 }
 
+/// Live overlay tuning parameters for Temporal AA (`taa.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct TaaTuning {
+    pub camera_locked: f32,
+}
+
+impl Default for TaaTuning {
+    fn default() -> Self {
+        Self { camera_locked: CAMERA_LOCKED }
+    }
+}
+
 pub struct TaaPlugin;
 
 impl Plugin for TaaPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "taa.wesl");
-        app.add_plugins(ExtractComponentPlugin::<TemporalAa>::default())
+        app.init_resource::<TaaTuning>()
+            .add_plugins(ExtractComponentPlugin::<TemporalAa>::default())
             .add_systems(PostUpdate, follow_camera.after(bevy::camera::CameraUpdateSystems).after(bevy::transform::TransformSystems::Propagate));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -140,6 +153,7 @@ fn clip_from_world(gt: &GlobalTransform, proj: &Projection) -> DMat4 {
 /// whether the history starts over (first frame, camera cut, window resized).
 #[allow(clippy::type_complexity)]
 fn follow_camera(
+    tuning: Option<Res<TaaTuning>>,
     mut cams: Query<(&GlobalTransform, &Projection, &Camera, Mut<TemporalAa>, Option<&mut TemporalJitter>), With<FlyCam>>,
     mut last: Local<Option<(DMat4, DVec3, UVec2)>>,
     mut step: Local<u32>,
@@ -161,8 +175,9 @@ fn follow_camera(
         _ => (Mat4::IDENTITY, 1.0),
     };
     *last = Some((now, pos, size));
+    let locked = tuning.as_deref().map_or(CAMERA_LOCKED, |t| t.camera_locked);
     taa.reproject = reproject;
-    taa.params = Vec4::new(p.near, CAMERA_LOCKED, reset, 0.0);
+    taa.params = Vec4::new(p.near, locked, reset, 0.0);
 }
 
 /// The components that turn temporal anti-aliasing on for a camera (with `Msaa::Off`,

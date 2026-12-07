@@ -572,12 +572,31 @@ fn patch_aerial(mut state: ResMut<AerialShader>, mut shaders: ResMut<Assets<Shad
 
 // ---- Following the sky ----
 
+/// Live overlay tuning parameters for Aerial Perspective (`aerial.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct AerialTuning {
+    pub strength_scale: f32,
+    pub dome_mix_scale: f32,
+    pub lobe_scale: f32,
+}
+
+impl Default for AerialTuning {
+    fn default() -> Self {
+        Self {
+            strength_scale: 1.0,
+            dome_mix_scale: 1.0,
+            lobe_scale: 1.0,
+        }
+    }
+}
+
 pub struct AerialPlugin;
 
 impl Plugin for AerialPlugin {
     fn build(&self, app: &mut App) {
         let handle: Handle<Shader> = app.world().resource::<AssetServer>().load(PBR_FUNCTIONS);
-        app.insert_resource(AerialShader { handle, patched: false });
+        app.init_resource::<AerialTuning>()
+            .insert_resource(AerialShader { handle, patched: false });
         add_systems(app);
     }
 }
@@ -642,6 +661,7 @@ fn update_aerial(
     sky: Option<Res<SkyState>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    tuning: Option<Res<AerialTuning>>,
     mut cams: Query<&mut DistanceFog, With<FlyCam>>,
     domes: Query<(&Mesh3d, &crate::sky::SkyDome)>,
     meshes: Res<Assets<Mesh>>,
@@ -700,8 +720,10 @@ fn update_aerial(
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset_vals = presets.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let preset_sky = [preset_vals.lighting.resolve(false, sky.sun_elevation()).sky, preset_vals.atmosphere.sky_saturation];
+    let t = tuning.as_deref().copied().unwrap_or_default();
+    let strength_mult = multiplier * t.strength_scale;
     let key: DeriveKey = (
-        weight * multiplier,
+        weight * strength_mult,
         raw,
         [sky.sky_scale(), sky.sun_elevation(), clearness],
         sky.flash,
@@ -766,6 +788,15 @@ fn update_aerial(
             a
         }
     };
+    let now = now.map(|mut a| {
+        if (t.dome_mix_scale - 1.0).abs() > 1e-4 {
+            a.sky_share = (a.sky_share * t.dome_mix_scale).clamp(0.0, 1.0);
+        }
+        if (t.lobe_scale - 1.0).abs() > 1e-4 {
+            a.lobe = (a.lobe * t.lobe_scale).clamp(0.0, 1.0);
+        }
+        a
+    });
     let packed = pack(now.as_ref());
     if fog.nvf_params != packed {
         fog.nvf_params = packed;

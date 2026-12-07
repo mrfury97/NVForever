@@ -206,13 +206,20 @@ pub fn mean_density(y0: f32, y1: f32) -> f32 {
 }
 
 /// The haze's colour looking into the sun: the fog colour moved toward the sunlight colour
-/// by [`SUN_MIX`] × `sun_up` (0..1, nothing at night). Linear RGB.
-pub fn sun_target(fog: [f32; 3], sunlight: [f32; 3], sun_up: f32) -> [f32; 3] {
-    let k = SUN_MIX * if sun_up.is_finite() { sun_up.clamp(0.0, 1.0) } else { 0.0 };
+/// by `sun_mix` × `sun_up` (0..1, nothing at night). Linear RGB.
+pub fn sun_target_with(fog: [f32; 3], sunlight: [f32; 3], sun_up: f32, sun_mix: f32) -> [f32; 3] {
+    let k = sun_mix.clamp(0.0, 1.0) * if sun_up.is_finite() { sun_up.clamp(0.0, 1.0) } else { 0.0 };
     std::array::from_fn(|i| {
         let f = fog[i].max(0.0);
         f + (sunlight[i].max(0.0) - f) * k
     })
+}
+
+/// The haze's colour looking into the sun: the fog colour moved toward the sunlight colour
+/// by [`SUN_MIX`] × `sun_up` (0..1, nothing at night). Linear RGB.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn sun_target(fog: [f32; 3], sunlight: [f32; 3], sun_up: f32) -> [f32; 3] {
+    sun_target_with(fog, sunlight, sun_up, SUN_MIX)
 }
 
 /// The base height (game z) a frame later: `base` moved toward `target` over `seconds`
@@ -374,6 +381,22 @@ pub(crate) fn patch_haze(mut state: ResMut<HazeShader>, mut shaders: ResMut<Asse
 
 // ---- Following the sky ----
 
+/// Live overlay tuning parameters for Desert Haze (`haze.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct HazeTuning {
+    pub density_scale: f32,
+    pub sun_mix: f32,
+}
+
+impl Default for HazeTuning {
+    fn default() -> Self {
+        Self {
+            density_scale: 1.0,
+            sun_mix: SUN_MIX,
+        }
+    }
+}
+
 pub struct HazePlugin;
 
 impl Plugin for HazePlugin {
@@ -493,6 +516,7 @@ fn update_haze(
     world: Option<Res<WorldData>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    tuning: Option<Res<HazeTuning>>,
     time: Res<Time>,
     mut cams: Query<(&Transform, &mut DistanceFog), With<FlyCam>>,
     mut state: Local<HazeState>,
@@ -534,7 +558,8 @@ fn update_haze(
     let preset_atmo = presets.as_deref().map(|t| t.effective_values(in_studio).atmosphere);
     let preset_haze = preset_atmo.map_or(1.0, |a| a.haze);
     let fog_density = preset_atmo.map_or(1.0, |a| a.fog_density);
-    let multiplier = if preset_haze == 1.0 { base_multiplier } else { base_multiplier * preset_haze };
+    let t = tuning.as_deref().copied().unwrap_or_default();
+    let multiplier = if preset_haze == 1.0 { base_multiplier } else { base_multiplier * preset_haze } * t.density_scale;
 
     // The weather's fog, as the sky gave it to the fog uniform this frame (sky.rs update_sky).
     let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
@@ -547,9 +572,9 @@ fn update_haze(
     let far_now = effective_far(near, far);
     let up = smoothstep(0.0, SUN_RISE_DEG, sky.sun_elevation());
     let target = if nvf_assets::authored::physical_pbr() {
-        sun_target(sky.physical_horizon_color(), sky.physical_horizon_sun_color(), up)
+        sun_target_with(sky.physical_horizon_color(), sky.physical_horizon_sun_color(), up, t.sun_mix)
     } else {
-        let base = sun_target(sky.color(ColorType::Fog), sky.color(ColorType::Sunlight), up);
+        let base = sun_target_with(sky.color(ColorType::Fog), sky.color(ColorType::Sunlight), up, t.sun_mix);
         if !crate::lights::display_clip() { nvf_assets::tone_input::tony_inverse_rgb(base) } else { base }
     };
 
