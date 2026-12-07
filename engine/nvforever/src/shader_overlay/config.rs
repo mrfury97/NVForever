@@ -9,8 +9,8 @@ use crate::fog::FogTuning;
 use crate::pbr_dof::PbrDofTuning;
 use crate::sky::SkyTuning;
 use crate::tone_presets::{
-    AdaptationPreset, AtmospherePreset, BloomPreset, LightingPreset, LightingSlot, PostPreset,
-    PresetCurve, SectionGrading, TonePreset, ADAPT_EV_BIAS_RANGE, ADAPT_SPEED_RANGE,
+    AdaptationPreset, AtmospherePreset, BloomPreset, LightingPreset, LightingSlot, LutPreset,
+    PostPreset, PresetCurve, SectionGrading, TonePreset, ADAPT_EV_BIAS_RANGE, ADAPT_SPEED_RANGE,
     AO_SCALE_RANGE, BLOOM_HALATION_RANGE, BLOOM_INTENSITY_RANGE, BLOOM_THRESHOLD_RANGE,
     CONTRAST_RANGE, EXPOSURE_RANGE, FILM_GRAIN_RANGE, FOG_DENSITY_RANGE as PRESET_FOG_DENSITY_RANGE,
     HAZE_SCALE_RANGE, HIGHLIGHTS_RANGE, LIGHTING_SCALE_RANGE, POST_SATURATION_RANGE,
@@ -414,6 +414,7 @@ impl VisualPresetConfig {
                 sky_saturation: c.sky_saturation,
                 shafts: c.shafts_strength,
             },
+            lut: LutPreset::default(),
         }
     }
 
