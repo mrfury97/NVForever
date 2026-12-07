@@ -913,3 +913,58 @@ impl GfxBoolKey {
         next
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::config::{AoConfig, CloudConfig, DistantLightsConfig, SsgiConfig, WaterConfig};
+    use super::*;
+
+    #[test]
+    fn reset_page_and_reset_all_scope_session_configs() {
+        let mut st = ShaderOverlayState::default();
+        st.config.style.skin = "Pip-Boy".into();
+        st.config.clouds.density = 1.9;
+        st.config.ssgi.strength_scale = 2.0;
+        st.config.ao.radius = 80.0;
+        st.config.aerial.strength_scale = 1.8;
+        st.config.haze.density_scale = 1.7;
+        st.config.heat_haze.amplitude_scale = 1.5;
+        st.config.shafts.length = 0.8;
+        st.config.physical_ibl.intensity_scale = 1.4;
+        st.config.night_sky.detail_scale = 2.0;
+        st.config.light_shadows.max_lights = 10;
+        st.config.distant_lights.halo_scale = 1.6;
+        st.config.post_extra.bloom_knee_scale = 1.5;
+        st.config.taa.camera_locked = 12.0;
+        st.config.water.caustic_strength = 1.7;
+        st.config.grass.wind_scale = 2.1;
+
+        st.active_page = PageId::Clouds;
+        st.reset_page(None);
+        assert_eq!(st.config.clouds, CloudConfig::default());
+        assert_ne!(st.config.ssgi, SsgiConfig::default());
+
+        st.active_page = PageId::Indirect;
+        st.reset_page(None);
+        assert_eq!(st.config.ssgi, SsgiConfig::default());
+        assert_eq!(st.config.ao, AoConfig::default());
+        assert_eq!(st.config.distant_lights, DistantLightsConfig::default());
+        assert_ne!(st.config.water, WaterConfig::default());
+
+        st.reset_all(None);
+        let def = ShaderConfig::default();
+        assert_eq!(st.config.sky, def.sky);
+        assert_eq!(st.config.aerial, def.aerial);
+        assert_eq!(st.config.haze, def.haze);
+        assert_eq!(st.config.heat_haze, def.heat_haze);
+        assert_eq!(st.config.shafts, def.shafts);
+        assert_eq!(st.config.physical_ibl, def.physical_ibl);
+        assert_eq!(st.config.night_sky, def.night_sky);
+        assert_eq!(st.config.light_shadows, def.light_shadows);
+        assert_eq!(st.config.post_extra, def.post_extra);
+        assert_eq!(st.config.taa, def.taa);
+        assert_eq!(st.config.water, def.water);
+        assert_eq!(st.config.grass, def.grass);
+        assert_eq!(st.config.style.skin, "Pip-Boy");
+    }
+}

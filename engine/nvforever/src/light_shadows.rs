@@ -1846,7 +1846,7 @@ fn shadow_lights(
     let tune = tuning(settings.choice).map(|t| {
         let lt = lt_tuning.as_deref().copied().unwrap_or_default();
         let lights = if lt.max_lights > 0 { lt.max_lights as usize } else { t.lights };
-        let draws = draws_override().unwrap_or_else(|| if lt.draws_per_frame > 0 { lt.draws_per_frame as usize } else { t.draws });
+        let draws = draws_override().unwrap_or(if lt.draws_per_frame > 0 { lt.draws_per_frame as usize } else { t.draws });
         Tuning { refresh: refresh_override().unwrap_or(t.refresh), lights, draws, ..t }
     });
     let reach = sky.as_ref().map_or(0.0, |s| s.shadow_distance * s.shadow_reach.max(1.0));

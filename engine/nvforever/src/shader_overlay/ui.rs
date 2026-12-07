@@ -4311,4 +4311,68 @@ mod tests {
         assert!(!SliderKey::AirStrength.is_visual_preset());
         assert!(!SliderKey::DofAperture.is_visual_preset());
     }
+
+    #[test]
+    fn all_15_pages_render_without_ecs_conflicts() {
+        let mut app = App::new();
+        app.init_resource::<ShaderOverlayState>()
+            .init_resource::<EnvironmentControl>()
+            .init_resource::<ProfilerSnapshot>()
+            .insert_resource(Graphics::preset(crate::graphics::Preset::Enhanced))
+            .init_resource::<AirStrengthSetting>()
+            .init_resource::<TonePresets>()
+            .insert_resource(MsaaSetting(Msaa::Sample4))
+            .init_resource::<KeptQuality>()
+            .insert_resource(LightShadows { choice: 0 })
+            .init_resource::<Messages<MouseWheel>>()
+            .add_systems(Update, update_overlay_ui);
+
+        app.world_mut().resource_mut::<ShaderOverlayState>().set_open(true);
+        app.update();
+        app.update();
+
+        let all_pages: Vec<PageId> = FolderId::ALL
+            .iter()
+            .flat_map(|f| f.pages().iter().copied())
+            .collect();
+        assert_eq!(all_pages.len(), 15);
+        for pid in all_pages {
+            app.world_mut().resource_mut::<ShaderOverlayState>().active_page = pid;
+            app.update();
+            assert_eq!(app.world_mut().query::<&OverlayRoot>().iter(app.world()).count(), 1);
+            let children = app
+                .world_mut()
+                .query_filtered::<&Children, With<ContentHost>>()
+                .single(app.world())
+                .expect("content host populated");
+            assert!(!children.is_empty(), "{pid:?} should render non-empty content");
+        }
+    }
+
+    #[test]
+    fn debug_view_exclusive_clears_conflicting_flags() {
+        let mut cfg = config::ShaderConfig::default();
+        for idx in 0..DEBUG_VIEW_COUNT {
+            // Dirty multiple flags first so mutual exclusion is truly tested.
+            cfg.bend_sss.debug_view = true;
+            cfg.ao.debug_view = true;
+            cfg.ssgi.debug_view = true;
+            cfg.heat_haze.mask_view = true;
+            cfg.depth_of_field.debug_view = 9;
+
+            apply_debug_view_index(&mut cfg, idx);
+            assert_eq!(debug_view_index(&cfg), idx);
+
+            let active_count = usize::from(cfg.bend_sss.debug_view)
+                + usize::from(cfg.ao.debug_view)
+                + usize::from(cfg.ssgi.debug_view)
+                + usize::from(cfg.heat_haze.mask_view)
+                + usize::from(cfg.depth_of_field.debug_view > 0);
+            if idx == 0 {
+                assert_eq!(active_count, 0);
+            } else {
+                assert_eq!(active_count, 1, "mode {idx} left conflicting flags active");
+            }
+        }
+    }
 }

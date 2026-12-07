@@ -819,4 +819,44 @@ mod tests {
         assert_eq!(bad(&tune.poll(ms(1_000), &files)), 1, "changed: once more");
         assert_eq!((tune.effective().shape, tune.effective().view), (1.0, CloudView::Depth), "a bad line changes nothing");
     }
+
+    #[test]
+    fn overlay_overrides_merge_and_precedence() {
+        let files = Fake::default();
+        let mut tune = CloudTune::new(start(), Some(PathBuf::from("t.txt")));
+        assert_eq!(tune.edits(), 0);
+
+        let ov = TuneOverrides {
+            shape: Some(1.75),
+            erosion: Some(0.6),
+            wisp: Some(2.2),
+            ..Default::default()
+        };
+        tune.set_overlay_overrides(ov);
+        assert_eq!(tune.edits(), 1);
+        assert_eq!(tune.effective().shape, 1.75);
+        assert_eq!(tune.effective().erosion, 0.6);
+        assert_eq!(tune.effective().wisp, 2.2);
+
+        // Same overlay overrides twice do not bump edits().
+        tune.set_overlay_overrides(ov);
+        assert_eq!(tune.edits(), 1);
+
+        // Overlay override wins over file override while set, while non-overlapping file keys stay active.
+        files.write("SHAPE=1.1\nDENSITY=0.75\n");
+        tune.poll(ms(0), &files);
+        assert_eq!(tune.effective().shape, 1.75);
+        assert_eq!(tune.effective().erosion, 0.6);
+        assert_eq!(tune.effective().density, 0.75);
+
+        // Clearing overlay overrides falls back to the disk file overrides.
+        tune.set_overlay_overrides(TuneOverrides::default());
+        assert_eq!(tune.effective().shape, 1.1);
+        assert_eq!(tune.effective().density, 0.75);
+
+        // Removing the disk file restores initial start().
+        files.write("");
+        tune.poll(ms(500), &files);
+        assert_eq!(tune.effective(), start());
+    }
 }

@@ -179,6 +179,7 @@ impl Plugin for PerfOverlayPlugin {
 
 /// A change of the switches: a new showing starts from the waiting text, not the last
 /// showing's reading; a hidden overlay stops the sampler, a hidden split row its spans.
+#[allow(clippy::too_many_arguments)]
 fn switch(
     counter: Res<FpsCounter>,
     demand: Res<ProfilerDemand>,

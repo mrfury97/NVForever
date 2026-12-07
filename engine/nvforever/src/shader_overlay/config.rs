@@ -821,7 +821,7 @@ impl CloudConfig {
         self.debug_view = self.debug_view.min(9);
     }
 
-    pub fn to_tune_overrides(&self) -> TuneOverrides {
+    pub fn to_tune_overrides(self) -> TuneOverrides {
         let d = Self::default();
         let diff = |a: f32, b: f32| (a - b).abs() > 1e-4;
         let mut weights = [None; LIGHT_WEIGHTS];
@@ -855,6 +855,7 @@ impl CloudConfig {
             weights,
             sun_colour: diff(self.sun_colour, d.sun_colour).then_some(self.sun_colour),
             night_pull: diff(self.night_pull, d.night_pull).then_some(self.night_pull),
+            wisp: diff(self.wisp, d.wisp).then_some(self.wisp),
             ..TuneOverrides::default()
         }
     }
@@ -2033,5 +2034,93 @@ gamma = 0.92
         tod_only.lut_strength = 1.0;
         tod_only.exposure = 0.2;
         assert!(tod_only.is_tonemapping_dirty(&base_vp));
+    }
+
+    #[test]
+    fn session1_and_2_configs_roundtrip_and_clamp() {
+        let mut cfg = ShaderConfig::default();
+        cfg.clouds.density = 1.6;
+        cfg.clouds.steps = 96;
+        cfg.clouds.shape = 1.25;
+        cfg.clouds.erosion = 0.85;
+        cfg.clouds.wisp = 2.4;
+        cfg.clouds.sun_colour = 0.55;
+        cfg.clouds.night_pull = 0.9;
+        cfg.clouds.forward = 1.4;
+        cfg.clouds.backscatter = 0.7;
+        cfg.clouds.sun_gain = 1.3;
+        cfg.clouds.level_weight = 1.15;
+        cfg.clouds.powder = 1.2;
+        cfg.clouds.forced_type = 2;
+
+        cfg.ssgi.strength_scale = 1.75;
+        cfg.ssgi.radius_scale = 1.3;
+        cfg.ssgi.debug_view = true;
+
+        cfg.ao.radius = 64.0;
+        cfg.ao.strength_scale = 1.5;
+        cfg.ao.fade_start = 4000.0;
+        cfg.ao.fade_end = 9000.0;
+        cfg.ao.lamps = 0.4;
+        cfg.ao.exponent = 1.8;
+        cfg.ao.multibounce = false;
+        cfg.ao.debug_view = true;
+
+        cfg.aerial.strength_scale = 1.4;
+        cfg.aerial.dome_mix_scale = 0.75;
+        cfg.aerial.lobe_scale = 1.6;
+
+        cfg.haze.density_scale = 1.8;
+        cfg.haze.sun_mix = 0.65;
+
+        cfg.heat_haze.amplitude_scale = 1.9;
+        cfg.heat_haze.horizontal_share = 0.45;
+        cfg.heat_haze.far_start = 5000.0;
+        cfg.heat_haze.far_full = 22000.0;
+        cfg.heat_haze.force_strength = true;
+        cfg.heat_haze.mask_view = true;
+
+        cfg.shafts.strength_scale = 1.5;
+        cfg.shafts.length = 0.75;
+        cfg.shafts.source_radius = 0.4;
+
+        cfg.physical_ibl.intensity_scale = 1.35;
+        cfg.night_sky.detail_scale = 2.1;
+        cfg.light_shadows.max_lights = 12;
+        cfg.light_shadows.draws_per_frame = 4;
+
+        cfg.distant_lights.brightness_scale = 1.6;
+        cfg.distant_lights.shimmer_scale = 0.5;
+        cfg.distant_lights.halo_scale = 1.8;
+
+        cfg.post_extra.bloom_knee_scale = 1.35;
+        cfg.post_extra.bright_pass_scale = 0.85;
+        cfg.taa.camera_locked = 16.0;
+        cfg.water.caustic_strength = 1.4;
+        cfg.water.sky_reflect_scale = 1.25;
+        cfg.grass.wind_scale = 1.6;
+        cfg.grass.fade_start_scale = 1.3;
+        cfg.grass.fade_range_scale = 0.8;
+
+        let reparsed = ShaderConfig::from_toml(&cfg.to_toml()).expect("valid session 1+2 toml");
+        assert_eq!(reparsed, cfg);
+
+        // NaN & extreme out-of-range inputs sanitize cleanly and preserve start/end invariants.
+        let mut dirty = ShaderConfig::default();
+        dirty.clouds.density = f32::NAN;
+        dirty.clouds.steps = 999;
+        dirty.ao.fade_start = 6000.0;
+        dirty.ao.fade_end = 2000.0;
+        dirty.heat_haze.far_start = 20000.0;
+        dirty.heat_haze.far_full = 5000.0;
+        dirty.taa.camera_locked = -10.0;
+        dirty.grass.wind_scale = f32::INFINITY;
+        dirty.clamp_all();
+        assert_eq!(dirty.clouds.density, CloudConfig::default().density);
+        assert_eq!(dirty.clouds.steps, CLOUD_STEPS_RANGE.1);
+        assert!(dirty.ao.fade_end >= dirty.ao.fade_start + 500.0);
+        assert!(dirty.heat_haze.far_full >= dirty.heat_haze.far_start + 1000.0);
+        assert!(dirty.taa.camera_locked >= TAA_CAMERA_LOCKED_RANGE.0);
+        assert_eq!(dirty.grass.wind_scale, GrassConfigOverlay::default().wind_scale);
     }
 }
