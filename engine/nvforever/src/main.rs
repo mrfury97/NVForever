@@ -3548,7 +3548,14 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
-fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
+fn sky_follows_game(
+    mut sim: ResMut<nvf_play::sim::SimState>,
+    mut sky: ResMut<sky::SkyState>,
+    args: Res<Args>,
+    mut shown: Local<Option<f32>>,
+    hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>,
+    env_ctrl: Option<Res<crate::shader_overlay::EnvironmentControl>>,
+) {
     // A short fast travel under the player's Improved Weather tweak keeps the weather.
     if let Some(mut h) = hold.filter(|h| h.0) {
         h.0 = false;
@@ -3561,6 +3568,13 @@ fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sk
         }
     }
     if sky.time_scale > 0.0 || args.still_sky {
+        return;
+    }
+    if let Some(ec) = env_ctrl.as_deref().filter(|e| e.freeze_clock) {
+        if (sky.hour - ec.frozen_hour).abs() > 1e-4 {
+            sky.set_hour(ec.frozen_hour, false);
+        }
+        *shown = Some(sky.hour);
         return;
     }
     // The New Game sky follows the calendar. Script startup applies any

@@ -264,10 +264,20 @@ pub fn timestamps_at_start(fps: bool, settings: Option<&GivenSwitches>) -> bool 
 
 /// The clock and its stamping systems in both worlds; the render diagnostics when
 /// `timestamps` (the row on at the start).
+#[allow(dead_code)]
 pub fn build(app: &mut App, timestamps: bool) {
+    build_play(app, timestamps, timestamps);
+}
+
+/// Like [`build`], separating whether the render diagnostics plugin is installed (`diagnostics`,
+/// e.g. for on-demand overlay profiling while gated out at rest) from whether the split row
+/// was on at startup (`log_start`).
+pub fn build_play(app: &mut App, diagnostics: bool, log_start: bool) {
     let mut added = false;
-    if timestamps {
-        info!("fps counter: the frame split row is on: GPU timestamps are taken for its GPU time");
+    if diagnostics {
+        if log_start {
+            info!("fps counter: the frame split row is on: GPU timestamps are taken for its GPU time");
+        }
         added = crate::graphics::add_render_diagnostics(app);
     }
     let clock = SplitClock::default();
@@ -489,7 +499,14 @@ impl SplitInputs<'_> {
     }
 
     /// The window's split: none until the main schedule ran a frame with the row on.
+    #[allow(dead_code)]
     pub fn read(&self) -> Option<Split> {
+        self.read_with_passes().0
+    }
+
+    /// The window's split plus sorted top-level and sub-pass GPU durations (ms) from
+    /// Bevy's render diagnostics store while active.
+    pub fn read_with_passes(&self) -> (Option<Split>, Vec<(String, f32)>) {
         let m = self.clock.0.take();
         let now = Instant::now();
         // The frames of this window recorded since the showing began: the store stamps a
@@ -500,14 +517,31 @@ impl SplitInputs<'_> {
         let window = Duration::from_secs_f32(WINDOW);
         let cut = self.clock.0.began().map(|b| b.max(now.checked_sub(window).unwrap_or(b)));
         let frames = &*self.frames;
+        let mut passes = Vec::new();
         let gpu_ms = self.store.as_deref().zip(cut).and_then(|(store, cut)| {
             let keep = |imported: Instant| frames.recorded_for(imported).is_some_and(|r| r >= cut);
-            gpu_frame_ms(store.iter().filter_map(|d| {
-                let (mean, age) = mean_where(d.measurements().map(|m| (m.time, m.value)), keep, now)?;
-                Some((d.path().as_str(), mean, age))
-            }))
+            let mut rows = Vec::new();
+            for d in store.iter() {
+                let Some((mean, age)) = mean_where(d.measurements().map(|m| (m.time, m.value)), keep, now) else { continue };
+                let path = d.path().as_str();
+                rows.push((path, mean, age));
+                if let Some(pass) = path.strip_prefix("render/").and_then(|p| p.strip_suffix("/elapsed_gpu")) {
+                    if !pass.starts_with("enc:") && !pass.starts_with("zz:") && (0.0..=1.5).contains(&age) && mean.is_finite() {
+                        passes.push((pass.to_string(), mean as f32));
+                    }
+                }
+            }
+            gpu_frame_ms(rows)
         });
-        Some(Split { main_ms: m.main?, render_ms: m.render, wait_ms: m.render.and(m.wait), gpu_ms })
+        passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        passes.truncate(20);
+        let split = m.main.map(|main_ms| Split {
+            main_ms,
+            render_ms: m.render,
+            wait_ms: m.render.and(m.wait),
+            gpu_ms,
+        });
+        (split, passes)
     }
 
     /// Whether the device offers timestamp queries; none before there is a device.

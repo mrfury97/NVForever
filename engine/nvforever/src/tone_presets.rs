@@ -1378,6 +1378,23 @@ impl TonePresets {
         }
     }
 
+    /// Reload every user `.toml` preset from `<EngineHome>\Tonemapping` without resetting the
+    /// active selection if it still exists on disk.
+    pub fn reload_all_from_disk(&mut self) -> Result<(usize, Vec<(PathBuf, String)>), String> {
+        let home = fnv_install::EngineHome::default_root()
+            .ok_or_else(|| "no NVForever home folder found".to_string())?;
+        let dir = presets_dir(&home);
+        let loaded = read_dir_with_sources(&dir);
+        self.presets = loaded.presets;
+        self.sources = loaded.sources;
+        if !TonePreset::is_builtin_name(&self.active)
+            && !self.presets.iter().any(|p| p.name.eq_ignore_ascii_case(&self.active))
+        {
+            self.active = DEFAULT_NAME.into();
+        }
+        Ok((self.presets.len(), loaded.bad))
+    }
+
     /// Flip A/B bypass for the active preset. Returns `None` when `Default` is active (nothing
     /// to compare against); otherwise returns `Some((active_name, now_bypassed))`.
     pub fn toggle_bypass(&mut self) -> Option<(&str, bool)> {

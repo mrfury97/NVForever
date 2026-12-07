@@ -79,6 +79,20 @@ use crate::upscaler::{UpscaleDrawn, UpscalerStatus};
 pub use readings::{Low, Rows};
 use readings::{Frames, Readings};
 
+/// Whether the shader overlay Profiler page currently requests live frame-split & GPU timestamps.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfilerDemand(pub bool);
+
+/// Latest CPU/GPU split and per-pass GPU breakdown sampled for the shader overlay Profiler page.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct ProfilerSnapshot {
+    pub main_ms: Option<f32>,
+    pub render_ms: Option<f32>,
+    pub wait_ms: Option<f32>,
+    pub gpu_ms: Option<f32>,
+    pub passes: Vec<(String, f32)>,
+}
+
 /// Whether the overlay is shown, and its rows.
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct FpsCounter {
@@ -147,10 +161,15 @@ impl Plugin for PerfOverlayPlugin {
     fn build(&self, app: &mut App) {
         // In Update: the panel is drawn at the UI scale, fixed once the INI is read
         // (`nvf_play::interface::fix_ui_scale`, PostStartup).
-        app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
-        // The GPU timestamps are a plugin, added now or not at all: from the INI as the
-        // settings will apply it (`split::timestamps_at_start`).
-        split::build(app, split::timestamps_at_start(self.0, self.1.as_ref()));
+        app.insert_resource(FpsCounter { show: self.0, ..default() })
+            .init_resource::<ProfilerDemand>()
+            .init_resource::<ProfilerSnapshot>()
+            .init_resource::<Overlay>()
+            .add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
+        // The GPU timestamps plugin is installed for play runs too (zero cost at rest: `gate_recorder`
+        // pulls `DiagnosticsRecorder` out of the render world whenever neither Split nor Profiler asks for it).
+        let split_at_start = split::timestamps_at_start(self.0, self.1.as_ref());
+        split::build_play(app, split_at_start || self.1.is_some(), split_at_start);
     }
 
     fn finish(&self, app: &mut App) {
@@ -160,12 +179,27 @@ impl Plugin for PerfOverlayPlugin {
 
 /// A change of the switches: a new showing starts from the waiting text, not the last
 /// showing's reading; a hidden overlay stops the sampler, a hidden split row its spans.
-fn switch(counter: Res<FpsCounter>, mut overlay: ResMut<Overlay>, clock: Res<split::SplitClock>, benchmark: Option<Res<crate::benchmark::Runtime>>, mut was: Local<Option<bool>>, mut split_was: Local<bool>) {
-    if !counter.is_changed() {
+fn switch(
+    counter: Res<FpsCounter>,
+    demand: Res<ProfilerDemand>,
+    mut overlay: ResMut<Overlay>,
+    clock: Res<split::SplitClock>,
+    benchmark: Option<Res<crate::benchmark::Runtime>>,
+    mut profiler: ResMut<ProfilerSnapshot>,
+    mut was: Local<Option<bool>>,
+    mut split_was: Local<bool>,
+) {
+    if !counter.is_changed() && !demand.is_changed() {
         return;
     }
     let split_on = counter.show && counter.rows.split;
-    clock.0.set_on(split_on || benchmark.is_some());
+    clock.0.set_on(split_on || demand.0 || benchmark.is_some());
+    if demand.is_changed() && !demand.0 {
+        *profiler = ProfilerSnapshot::default();
+    }
+    if !counter.is_changed() {
+        return;
+    }
     // A new showing of the split row starts empty, not from the last showing's figures,
     // even when the overlay itself stayed shown [design].
     if split_on && !*split_was {
@@ -254,10 +288,13 @@ fn follow_upscale(o: &mut Overlay, on: bool, now: impl FnOnce() -> Option<readin
 #[allow(clippy::too_many_arguments)]
 fn sample(
     counter: Res<FpsCounter>,
+    demand: Res<ProfilerDemand>,
     time: Res<Time<Real>>,
     generated: Option<Res<GeneratedFrames>>,
     budget: Option<Res<MemoryBudget>>,
     mut overlay: ResMut<Overlay>,
+    mut profiler: ResMut<ProfilerSnapshot>,
+    mut prof_since: Local<f32>,
     timing: split::SplitInputs,
     counts: LoadedCounts,
     upscale: UpscaleInputs,
@@ -267,8 +304,28 @@ fn sample(
     let generated = generated_count(generated.as_deref());
     if !counter.show {
         overlay.frames.note_generated(generated);
+        if demand.0 && !timing.for_benchmark() {
+            let dt = time.delta_secs();
+            if dt.is_finite() && dt > 0.0 {
+                *prof_since += dt;
+            }
+            if *prof_since >= 0.25 {
+                *prof_since = 0.0;
+                let (s, passes) = timing.read_with_passes();
+                *profiler = ProfilerSnapshot {
+                    main_ms: s.map(|v| v.main_ms),
+                    render_ms: s.and_then(|v| v.render_ms),
+                    wait_ms: s.and_then(|v| v.wait_ms),
+                    gpu_ms: s.and_then(|v| v.gpu_ms),
+                    passes,
+                };
+            }
+        } else {
+            *prof_since = 0.0;
+        }
         return;
     }
+    *prof_since = 0.0;
     let rows = counter.rows;
     // The sampler thread only while a row reads it, started the first time one does; with
     // none on (a benchmark's rows), no thread and no system counters opened [design: #5086].
@@ -295,7 +352,21 @@ fn sample(
     }
     let frame = overlay.frames.take();
     let got = u.map_or_else(usage::Usage::default, |u| u.read());
-    let split = (rows.split && !timing.for_benchmark()).then(|| timing.read()).flatten();
+    let (split_raw, prof_passes) = if (rows.split || demand.0) && !timing.for_benchmark() {
+        timing.read_with_passes()
+    } else {
+        (None, Vec::new())
+    };
+    if demand.0 {
+        *profiler = ProfilerSnapshot {
+            main_ms: split_raw.map(|v| v.main_ms),
+            render_ms: split_raw.and_then(|v| v.render_ms),
+            wait_ms: split_raw.and_then(|v| v.wait_ms),
+            gpu_ms: split_raw.and_then(|v| v.gpu_ms),
+            passes: prof_passes,
+        };
+    }
+    let split = rows.split.then_some(split_raw).flatten();
     let loaded = rows.loaded.then(|| counts.read());
     let vram_mb = budget.as_ref().and_then(|b| b.vram_use_mb);
     let ram_share = budget.as_ref().and_then(|b| b.ram_share);

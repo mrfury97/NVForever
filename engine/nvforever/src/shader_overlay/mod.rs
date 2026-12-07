@@ -76,7 +76,7 @@ impl FolderId {
             Self::Atmosphere => &[PageId::Sky, PageId::Clouds, PageId::Fog],
             Self::Lighting => &[PageId::Shadows, PageId::Indirect, PageId::TimeOfDay, PageId::VolumetricLight],
             Self::Post => &[PageId::Tonemapping, PageId::GlowBloom, PageId::DepthOfField, PageId::WaterMisc],
-            Self::Tools => &[PageId::Status],
+            Self::Tools => &[PageId::Status, PageId::Profiler, PageId::DebugViews, PageId::Environment],
         }
     }
 }
@@ -95,6 +95,9 @@ pub enum PageId {
     DepthOfField,
     WaterMisc,
     Status,
+    Profiler,
+    DebugViews,
+    Environment,
 }
 
 impl PageId {
@@ -112,6 +115,9 @@ impl PageId {
             Self::DepthOfField => "Depth of Field",
             Self::WaterMisc => "Water & Misc",
             Self::Status => "Status / Overview",
+            Self::Profiler => "GPU / CPU Profiler",
+            Self::DebugViews => "Debug Views",
+            Self::Environment => "Environment",
         }
     }
 
@@ -129,6 +135,9 @@ impl PageId {
             Self::DepthOfField => "AAA physically based thin-lens Depth of Field: autofocus, polygonal/anamorphic bokeh, HDR scatter, temporal stability, and gameplay masks.",
             Self::WaterMisc => "Controls planar/SSR water reflections, caustics, and terrain surface blending.",
             Self::Status => "Live runtime diagnostics for authored PBR, Bend SSS hook state, weather, and config path.",
+            Self::Profiler => "Live CPU Main/Render/Wait frame split and GPU pass timestamps (zero overhead while closed).",
+            Self::DebugViews => "Exclusive switcher for all shader diagnostic visualizers; picking one clears all others.",
+            Self::Environment => "Session-only game clock scrubber, freeze-clock toggle, and live weather selector (never saved).",
         }
     }
 
@@ -155,6 +164,9 @@ impl PageId {
             "dof" | "depth_of_field" | "pbr_dof" => Some(Self::DepthOfField),
             "water" | "water_misc" => Some(Self::WaterMisc),
             "status" | "overview" => Some(Self::Status),
+            "profiler" | "perf" => Some(Self::Profiler),
+            "debug" | "debug_views" | "debugviews" => Some(Self::DebugViews),
+            "env" | "environment" | "weather" => Some(Self::Environment),
             _ => None,
         }
     }
@@ -176,6 +188,14 @@ pub enum DragMode {
     SplitSidebar { start_w: f32, start_cursor_x: f32 },
 }
 
+/// Session-only environment overrides (never written to `ShaderSettings.toml` or `NVForever.ini`).
+#[derive(Resource, Default, Clone, Debug, PartialEq)]
+pub struct EnvironmentControl {
+    pub freeze_clock: bool,
+    pub frozen_hour: f32,
+    pub selected_weather: Option<u32>,
+}
+
 #[derive(Resource)]
 pub struct ShaderOverlayState {
     pub open: bool,
@@ -186,6 +206,8 @@ pub struct ShaderOverlayState {
     pub collapsed_folders: [bool; 4],
     pub search: String,
     pub search_focused: bool,
+    pub export_name: String,
+    pub export_name_focused: bool,
     pub config: ShaderConfig,
     pub saved_config: ShaderConfig,
     pub session_snapshot: ShaderConfig,
@@ -215,6 +237,8 @@ impl Default for ShaderOverlayState {
             collapsed_folders: [false; 4],
             search: String::new(),
             search_focused: false,
+            export_name: "Overlay Custom".into(),
+            export_name_focused: false,
             config: ShaderConfig::default(),
             saved_config: ShaderConfig::default(),
             session_snapshot: ShaderConfig::default(),
@@ -310,6 +334,7 @@ impl ShaderOverlayState {
         if !open && self.open {
             self.closed_this_frame = true;
             self.search_focused = false;
+            self.export_name_focused = false;
             self.open_dropdown = None;
             self.drag = DragMode::None;
         }
@@ -498,6 +523,7 @@ impl Plugin for ShaderOverlayPlugin {
 
         app.init_resource::<OverlayCapture>()
             .init_resource::<ShaderOverlayFont>()
+            .init_resource::<EnvironmentControl>()
             .insert_resource(state)
             .insert_resource(bend_tuning)
             .insert_resource(fog_tuning)
@@ -578,34 +604,46 @@ fn handle_hotkeys(
         return;
     }
 
-    if state.open && state.search_focused {
+    if state.open && (state.search_focused || state.export_name_focused) {
+        let editing_export = state.export_name_focused && !state.search_focused;
         for ev in typed.read() {
             if ev.state != ButtonState::Pressed {
                 continue;
             }
             match &ev.logical_key {
                 Key::Escape => {
-                    if !state.search.is_empty() {
-                        state.search.clear();
+                    if editing_export {
+                        state.export_name_focused = false;
+                    } else {
+                        if !state.search.is_empty() {
+                            state.search.clear();
+                        }
+                        state.search_focused = false;
                     }
-                    state.search_focused = false;
                 }
                 Key::Enter => {
                     state.search_focused = false;
+                    state.export_name_focused = false;
                 }
                 Key::Backspace => {
-                    state.search.pop();
+                    if editing_export {
+                        state.export_name.pop();
+                    } else {
+                        state.search.pop();
+                    }
                 }
                 Key::Space => {
-                    if state.search.len() < 48 {
-                        state.search.push(' ');
+                    let target = if editing_export { &mut state.export_name } else { &mut state.search };
+                    if target.len() < 48 {
+                        target.push(' ');
                     }
                 }
                 _ => {
                     if let Some(txt) = &ev.text {
+                        let target = if editing_export { &mut state.export_name } else { &mut state.search };
                         for ch in txt.chars() {
-                            if !ch.is_control() && state.search.len() < 48 {
-                                state.search.push(ch);
+                            if !ch.is_control() && target.len() < 48 {
+                                target.push(ch);
                             }
                         }
                     }
@@ -654,6 +692,7 @@ fn update_fps_stats(time: Res<Time<Real>>, mut state: ResMut<ShaderOverlayState>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_live_tuning_a(
     mut state: ResMut<ShaderOverlayState>,
     mut bend: ResMut<BendTuning>,
@@ -664,7 +703,13 @@ fn sync_live_tuning_a(
     mut dof: ResMut<PbrDofTuning>,
     mut cloud_tune: Option<ResMut<CloudTune>>,
     mut presets: Option<ResMut<TonePresets>>,
+    mut profiler_demand: Option<ResMut<crate::perf_overlay::ProfilerDemand>>,
 ) {
+    if let Some(ref mut demand) = profiler_demand {
+        demand.set_if_neq(crate::perf_overlay::ProfilerDemand(
+            state.open && state.active_page == PageId::Profiler,
+        ));
+    }
     if !state.synced_initial_preset {
         if let Some(ref tp) = presets {
             state.synced_initial_preset = true;

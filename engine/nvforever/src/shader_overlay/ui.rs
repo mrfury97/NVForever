@@ -24,7 +24,8 @@ use super::config::{
 };
 use super::skin::{Palette, BUILT_IN_SKINS};
 use super::{
-    DragMode, FolderId, GfxBoolKey, MenuDrop, PageId, ShaderOverlayFont, ShaderOverlayState,
+    DragMode, EnvironmentControl, FolderId, GfxBoolKey, MenuDrop, PageId, ShaderOverlayFont,
+    ShaderOverlayState,
 };
 use crate::bend_shadows::{hook_state, HookState};
 use crate::distant_objects::DistantObjects;
@@ -33,6 +34,7 @@ use crate::graphics::{Graphics, MsaaSetting, ScreenAa, AA_CHOICES, SHADOW_FILTER
 use crate::light_shadows::{LightShadows, CHOICES as LIGHT_SHADOW_CHOICES};
 use crate::lights::linear_tonemap_active;
 use crate::medium_air_demand::{AirStrengthSetting, STRENGTH_MOST};
+use crate::perf_overlay::ProfilerSnapshot;
 use crate::settings::KeptQuality;
 use crate::sky::SkyState;
 use crate::ssao::AoLevel;
@@ -56,6 +58,7 @@ use nvf_play::ui_pointer::{Button as UiButton, PointerState};
 
 const Z_OVERLAY: i32 = 180;
 const Z_POPUP: i32 = 190;
+const PROFILER_PASS_SLOTS: usize = 16;
 
 #[derive(Component)]
 pub(super) struct OverlayRoot;
@@ -79,17 +82,22 @@ pub(super) enum OverlayNode {
 pub(super) enum OverlayText {
     HeaderFps,
     SearchBox,
+    ExportNameBox,
     StatusLeft,
     RowLabelSlider(SliderKey),
     RowLabelToggle(ToggleKey),
     SliderValue(SliderKey),
     ChoiceValue(ChoiceKey),
+    ProfilerSummary(u8),
+    ProfilerPassName(usize),
+    ProfilerPassMs(usize),
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OverlayPaint {
     SaveBtn,
     SearchBox,
+    ExportNameBox,
     ToggleTrack(ToggleKey),
     ToggleKnob(ToggleKey),
     SplitterLine,
@@ -118,6 +126,10 @@ pub(super) enum TopAction {
     Save,
     Reload,
     ExportPreset,
+    ReloadPresetsAndLuts,
+    FocusExportName,
+    ClearDebugView,
+    ResetEnvironment,
     ResetPage,
     ResetAll,
     Close,
@@ -164,6 +176,7 @@ pub(super) enum ToggleKey {
     PbrDofEnable,
     PbrDofScatter,
     PbrDofDistantBlur,
+    EnvFreezeClock,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -187,6 +200,8 @@ pub(super) enum ChoiceKey {
     LutFile,
     PbrDofQuality,
     PbrDofDebugView,
+    DebugViewExclusive,
+    EnvWeather,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -342,6 +357,7 @@ pub(super) enum SliderKey {
     DofDistantStart,
     DofDistantEnd,
     DofDistantStrength,
+    EnvGameHour,
 }
 
 fn section_ref(cfg: &VisualPresetConfig, slot: SectionSlot) -> &SectionGradeConfig {
@@ -484,6 +500,7 @@ impl SliderKey {
             Self::DofDistantStart => (DOF_DISTANT_START_RANGE.0, DOF_DISTANT_START_RANGE.1, 1000.0, false),
             Self::DofDistantEnd => (DOF_DISTANT_END_RANGE.0, DOF_DISTANT_END_RANGE.1, 2000.0, false),
             Self::DofDistantStrength => (DOF_DISTANT_STRENGTH_RANGE.0, DOF_DISTANT_STRENGTH_RANGE.1, 0.05, false),
+            Self::EnvGameHour => (0.0, 23.95, 0.25, false),
         }
     }
 
@@ -620,6 +637,7 @@ impl SliderKey {
             Self::DofDistantStart => cfg.depth_of_field.distant_blur_start,
             Self::DofDistantEnd => cfg.depth_of_field.distant_blur_end,
             Self::DofDistantStrength => cfg.depth_of_field.distant_blur_strength,
+            Self::EnvGameHour => 12.0,
         }
     }
 
@@ -856,6 +874,7 @@ impl SliderKey {
                 }
             }
             Self::DofDistantStrength => cfg.depth_of_field.distant_blur_strength = clamped,
+            Self::EnvGameHour => {}
         }
     }
 
@@ -906,14 +925,14 @@ impl SliderKey {
     }
 
     fn is_dirty(self, cfg: &config::ShaderConfig, snap: &config::ShaderConfig) -> bool {
-        if matches!(self, Self::AirStrength) {
+        if matches!(self, Self::AirStrength | Self::EnvGameHour) {
             return false;
         }
         (self.read(cfg, None) - self.read(snap, None)).abs() > 1e-4
     }
 
     fn revert_from(self, cfg: &mut config::ShaderConfig, snap: &config::ShaderConfig) {
-        if matches!(self, Self::AirStrength) {
+        if matches!(self, Self::AirStrength | Self::EnvGameHour) {
             return;
         }
         let prev = self.read(snap, None);
@@ -924,6 +943,10 @@ impl SliderKey {
 
     fn format(self, v: f32) -> String {
         match self {
+            Self::EnvGameHour => {
+                let total_min = (v.clamp(0.0, 23.999) * 60.0).round() as u32;
+                format!("{:02}:{:02}", (total_min / 60) % 24, total_min % 60)
+            }
             Self::CloudSteps => format!("{:.0}", v.round()),
             Self::LightShadowMaxLights | Self::LightShadowDraws => {
                 let n = v.round() as u32;
@@ -1016,10 +1039,12 @@ pub(super) fn update_overlay_ui(
         Option<ResMut<Graphics>>,
         Option<ResMut<AirStrengthSetting>>,
         Option<ResMut<TonePresets>>,
-        Option<Res<SkyState>>,
+        Option<ResMut<SkyState>>,
         Option<ResMut<MsaaSetting>>,
         Option<ResMut<KeptQuality>>,
         Option<ResMut<LightShadows>>,
+        Option<ResMut<EnvironmentControl>>,
+        Option<Res<ProfilerSnapshot>>,
     ),
     mut wheel: MessageReader<MouseWheel>,
     hosts: (
@@ -1231,8 +1256,14 @@ pub(super) fn update_overlay_ui(
                 state.open_dropdown = None;
             }
             TopAction::ExportPreset => {
+                state.search_focused = false;
+                state.export_name_focused = false;
                 if let Some(ref mut tp) = game_res.2 {
-                    let preset = state.config.visual_preset.to_tone_preset();
+                    let mut preset = state.config.visual_preset.to_tone_preset();
+                    let trimmed = state.export_name.trim();
+                    if !trimmed.is_empty() {
+                        preset.name = trimmed.to_string();
+                    }
                     match tp.save_preset_file(&preset) {
                         Ok(path) => {
                             state.config.visual_preset.enabled = false;
@@ -1262,6 +1293,60 @@ pub(super) fn update_overlay_ui(
                 }
                 state.open_dropdown = None;
             }
+            TopAction::ReloadPresetsAndLuts => {
+                state.search_focused = false;
+                state.export_name_focused = false;
+                if let Some(ref mut tp) = game_res.2 {
+                    match tp.reload_all_from_disk() {
+                        Ok((count, errs)) => {
+                            if !state.config.visual_preset.enabled {
+                                state.config.visual_preset = VisualPresetConfig::from_tone_preset(tp.selected_preset_ref());
+                            }
+                            let luts = available_lut_files(&state.config.visual_preset.lut_file).len().saturating_sub(1);
+                            state.status_line = if errs.is_empty() {
+                                format!("Reloaded {count} preset(s) and {luts} LUT(s) from disk")
+                            } else {
+                                format!(
+                                    "Reloaded {count} preset(s), {luts} LUT(s) ({} error(s))",
+                                    errs.len()
+                                )
+                            };
+                        }
+                        Err(e) => state.status_line = format!("Preset reload failed: {e}"),
+                    }
+                } else {
+                    state.status_line = "Preset reload unavailable in headless test".into();
+                }
+                state.open_dropdown = None;
+            }
+            TopAction::FocusExportName => {
+                state.export_name_focused = true;
+                state.search_focused = false;
+                state.open_dropdown = None;
+            }
+            TopAction::ClearDebugView => {
+                state.search_focused = false;
+                state.export_name_focused = false;
+                apply_debug_view_index(&mut state.config, 0);
+                state.status_line = "Cleared active shader debug view".into();
+                state.open_dropdown = None;
+            }
+            TopAction::ResetEnvironment => {
+                state.search_focused = false;
+                state.export_name_focused = false;
+                if let Some(ref mut ec) = game_res.7 {
+                    ec.freeze_clock = false;
+                    ec.selected_weather = None;
+                    if let Some(ref mut sky) = game_res.3 {
+                        ec.frozen_hour = sky.hour;
+                        sky.select_overlay_weather(None);
+                    }
+                } else if let Some(ref mut sky) = game_res.3 {
+                    sky.select_overlay_weather(None);
+                }
+                state.status_line = "Restored game clock & weather control".into();
+                state.open_dropdown = None;
+            }
             TopAction::ResetPage => {
                 state.reset_page(game_res.1.as_deref_mut());
                 state.open_dropdown = None;
@@ -1276,6 +1361,7 @@ pub(super) fn update_overlay_ui(
             }
             TopAction::FocusSearch => {
                 state.search_focused = true;
+                state.export_name_focused = false;
                 state.open_dropdown = None;
             }
             TopAction::ClearSearch => {
@@ -1325,6 +1411,7 @@ pub(super) fn update_overlay_ui(
             state.active_page = *pid;
             state.search.clear();
             state.search_focused = false;
+            state.export_name_focused = false;
             state.open_dropdown = None;
         }
     }
@@ -1348,6 +1435,8 @@ pub(super) fn update_overlay_ui(
             continue;
         }
         state.open_dropdown = None;
+        state.search_focused = false;
+        state.export_name_focused = false;
         match tk {
             ToggleKey::Gfx(gk) => {
                 if let Some(ref mut g) = game_res.0 {
@@ -1423,6 +1512,21 @@ pub(super) fn update_overlay_ui(
             ToggleKey::PbrDofDistantBlur => {
                 state.config.depth_of_field.distant_blur = !state.config.depth_of_field.distant_blur;
             }
+            ToggleKey::EnvFreezeClock => {
+                if let Some(ref mut ec) = game_res.7 {
+                    let next = !ec.freeze_clock;
+                    ec.freeze_clock = next;
+                    if next {
+                        if let Some(ref sky) = game_res.3 {
+                            ec.frozen_hour = sky.hour;
+                        }
+                    }
+                    state.status_line = format!(
+                        "Session time-of-day clock {}",
+                        if next { "frozen" } else { "resumed" }
+                    );
+                }
+            }
         }
     }
 
@@ -1431,6 +1535,8 @@ pub(super) fn update_overlay_ui(
             continue;
         }
         state.open_dropdown = None;
+        state.search_focused = false;
+        state.export_name_focused = false;
         match key {
             ChoiceKey::CloudLevel => {
                 if let Some(ref mut g) = game_res.0 {
@@ -1584,6 +1690,37 @@ pub(super) fn update_overlay_ui(
                 state.config.depth_of_field.debug_view = next;
                 state.status_line = format!("DoF debug: {}", dof_debug_name(next));
             }
+            ChoiceKey::DebugViewExclusive => {
+                let cur = debug_view_index(&state.config) as isize;
+                let next = (cur + (*dir as isize)).rem_euclid(DEBUG_VIEW_COUNT as isize) as usize;
+                apply_debug_view_index(&mut state.config, next);
+                state.status_line = format!("Debug view: {}", debug_view_name(next));
+            }
+            ChoiceKey::EnvWeather => {
+                if let Some(ref mut sky) = game_res.3 {
+                    let list = sky.available_weathers();
+                    let cur_idx = game_res
+                        .7
+                        .as_deref()
+                        .and_then(|e| e.selected_weather)
+                        .and_then(|id| list.iter().position(|(wid, _)| *wid == id).map(|i| i + 1))
+                        .unwrap_or(0);
+                    let total = list.len() + 1;
+                    let next_idx = (cur_idx as isize + (*dir as isize)).rem_euclid(total as isize) as usize;
+                    let next_id = if next_idx == 0 { None } else { Some(list[next_idx - 1].0) };
+                    sky.select_overlay_weather(next_id);
+                    if let Some(ref mut ec) = game_res.7 {
+                        ec.selected_weather = next_id;
+                    }
+                    state.status_line = if let Some(id) = next_id {
+                        format!("Session weather: {} ({id:08X})", list[next_idx - 1].1)
+                    } else {
+                        "Session weather: Auto (Game)".into()
+                    };
+                } else {
+                    state.status_line = "Weather override unavailable without world sky".into();
+                }
+            }
         }
     }
 
@@ -1592,9 +1729,24 @@ pub(super) fn update_overlay_ui(
         if *p != PointerState::Pressed {
             continue;
         }
-        let cur = key.read(&state.config, game_res.1.as_deref());
+        state.search_focused = false;
+        state.export_name_focused = false;
+        let cur = read_slider_val(
+            *key,
+            &state.config,
+            game_res.1.as_deref(),
+            game_res.7.as_deref(),
+            game_res.3.as_deref(),
+        );
         let next = key.step_value(cur, *dir);
-        key.write(&mut state.config, game_res.1.as_deref_mut(), next);
+        write_slider_val(
+            *key,
+            &mut state.config,
+            game_res.1.as_deref_mut(),
+            game_res.7.as_deref_mut(),
+            game_res.3.as_deref_mut(),
+            next,
+        );
         if *key == SliderKey::AirStrength {
             state.ini_dirty = true;
         }
@@ -1617,11 +1769,20 @@ pub(super) fn update_overlay_ui(
         if *p != PointerState::Pressed {
             continue;
         }
+        state.search_focused = false;
+        state.export_name_focused = false;
         if let Some(norm) = rel.normalized {
             let t = (norm.x + 0.5).clamp(0.0, 1.0);
             let (lo, hi, _, _) = key.bounds();
             let v = lo + t * (hi - lo);
-            key.write(&mut state.config, game_res.1.as_deref_mut(), v);
+            write_slider_val(
+                *key,
+                &mut state.config,
+                game_res.1.as_deref_mut(),
+                game_res.7.as_deref_mut(),
+                game_res.3.as_deref_mut(),
+                v,
+            );
             if *key == SliderKey::AirStrength {
                 state.ini_dirty = true;
             }
@@ -1672,6 +1833,7 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PbrDofEnable => cfg.depth_of_field.enabled,
         ToggleKey::PbrDofScatter => cfg.depth_of_field.scatter_enabled,
         ToggleKey::PbrDofDistantBlur => cfg.depth_of_field.distant_blur,
+        ToggleKey::EnvFreezeClock => game_res.7.as_deref().is_some_and(|e| e.freeze_clock),
     };
     let all_toggle_keys = [
         ToggleKey::Gfx(GfxBoolKey::NightSkyDetail),
@@ -1716,6 +1878,7 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PbrDofEnable,
         ToggleKey::PbrDofScatter,
         ToggleKey::PbrDofDistantBlur,
+        ToggleKey::EnvFreezeClock,
     ];
     for tk in all_toggle_keys {
         let on = is_on(tk, &state.config);
@@ -1764,6 +1927,8 @@ pub(super) fn update_overlay_ui(
                 game_res.4.as_deref(),
                 game_res.5.as_deref(),
                 game_res.6.as_deref(),
+                game_res.7.as_deref(),
+                game_res.8.as_deref(),
             );
             cache.last_open = true;
             cache.last_page = Some(state.active_page);
@@ -1805,7 +1970,13 @@ pub(super) fn update_overlay_ui(
             }
             OverlayNode::SliderThumb(skey) => {
                 let (lo, hi, _, _) = skey.bounds();
-                let v = skey.read(&state.config, game_res.1.as_deref());
+                let v = read_slider_val(
+                    skey,
+                    &state.config,
+                    game_res.1.as_deref(),
+                    game_res.7.as_deref(),
+                    game_res.3.as_deref(),
+                );
                 let frac = ((v - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
                 // Keep 10 px grab thumb inside the track from edge to edge (~93% span).
                 node.left = Val::Percent(frac * 93.0);
@@ -1835,6 +2006,20 @@ pub(super) fn update_overlay_ui(
                 search_label.clone(),
                 if state.search.is_empty() { pal.text_disabled } else { pal.text },
             ),
+            OverlayText::ExportNameBox => {
+                if state.export_name.is_empty() {
+                    (
+                        if state.export_name_focused {
+                            "Type preset name...".into()
+                        } else {
+                            "Preset name...".into()
+                        },
+                        pal.text_disabled,
+                    )
+                } else {
+                    (state.export_name.clone(), pal.text)
+                }
+            }
             OverlayText::StatusLeft => (format!("Vegas Shaders // NVForever | {}", state.status_line), pal.text_disabled),
             OverlayText::RowLabelSlider(skey) => {
                 let base = slider_label(skey);
@@ -1874,12 +2059,18 @@ pub(super) fn update_overlay_ui(
                     ToggleKey::PbrDofDistantBlur => {
                         state.config.depth_of_field.distant_blur != state.saved_config.depth_of_field.distant_blur
                     }
-                    ToggleKey::PresetBypass | ToggleKey::Gfx(_) => false,
+                    ToggleKey::PresetBypass | ToggleKey::Gfx(_) | ToggleKey::EnvFreezeClock => false,
                 };
                 (if dirty { format!("{base} *") } else { base.to_string() }, pal.text)
             }
             OverlayText::SliderValue(skey) => (
-                skey.format(skey.read(&state.config, game_res.1.as_deref())),
+                skey.format(read_slider_val(
+                    skey,
+                    &state.config,
+                    game_res.1.as_deref(),
+                    game_res.7.as_deref(),
+                    game_res.3.as_deref(),
+                )),
                 pal.text,
             ),
             OverlayText::ChoiceValue(ck) => (
@@ -1888,12 +2079,51 @@ pub(super) fn update_overlay_ui(
                     &state.config,
                     game_res.0.as_deref(),
                     game_res.2.as_deref(),
+                    game_res.3.as_deref(),
                     game_res.4.as_deref(),
                     game_res.5.as_deref(),
                     game_res.6.as_deref(),
+                    game_res.7.as_deref(),
                 ),
                 pal.text,
             ),
+            OverlayText::ProfilerSummary(idx) => {
+                let snap = game_res.8.as_deref();
+                let fmt_ms = |v: Option<f32>| match v {
+                    Some(ms) => (
+                        format!("{ms:.2} ms"),
+                        if ms > 16.0 { pal.restart_orange } else { pal.text },
+                    ),
+                    None => ("--".to_string(), pal.text_disabled),
+                };
+                match idx {
+                    0 => fmt_ms(snap.and_then(|s| s.gpu_ms)),
+                    1 => fmt_ms(snap.and_then(|s| s.main_ms)),
+                    2 => fmt_ms(snap.and_then(|s| s.render_ms)),
+                    3 => fmt_ms(snap.and_then(|s| s.wait_ms)),
+                    4 => (fps_str.clone(), pal.text),
+                    _ => ("--".into(), pal.text_disabled),
+                }
+            }
+            OverlayText::ProfilerPassName(i) => {
+                if let Some((name, _)) = game_res.8.as_deref().and_then(|s| s.passes.get(i)) {
+                    (name.clone(), pal.text)
+                } else if i == 0 {
+                    ("Waiting for GPU pass timestamps...".into(), pal.text_disabled)
+                } else {
+                    (String::new(), pal.text_disabled)
+                }
+            }
+            OverlayText::ProfilerPassMs(i) => {
+                if let Some((_, ms)) = game_res.8.as_deref().and_then(|s| s.passes.get(i)) {
+                    (
+                        format!("{ms:.3} ms"),
+                        if *ms > 4.0 { pal.restart_orange } else { pal.text },
+                    )
+                } else {
+                    (String::new(), pal.text_disabled)
+                }
+            }
         };
         if t.0 != desired_str {
             t.0 = desired_str;
@@ -1911,6 +2141,10 @@ pub(super) fn update_overlay_ui(
             OverlayPaint::SearchBox => {
                 *bc = BorderColor::all(if state.search_focused { pal.accent } else { pal.border });
                 bg.0 = if state.search_focused { pal.frame_bg_hovered } else { pal.field };
+            }
+            OverlayPaint::ExportNameBox => {
+                *bc = BorderColor::all(if state.export_name_focused { pal.accent } else { pal.border });
+                bg.0 = if state.export_name_focused { pal.frame_bg_hovered } else { pal.field };
             }
             OverlayPaint::ToggleTrack(tk) => {
                 let slide = state.toggle_slides.get(&tk).copied().unwrap_or_else(|| if is_on(tk, &state.config) { 1.0 } else { 0.0 });
@@ -2617,6 +2851,7 @@ enum RowSpec {
     Slider { label: &'static str, key: SliderKey, revertable: bool },
     Choice { label: &'static str, key: ChoiceKey },
     Action { label: &'static str, button: &'static str, action: TopAction },
+    TextInput { label: &'static str, action: TopAction, text: OverlayText, paint: OverlayPaint },
     SubHeader(&'static str),
     Note(&'static str),
 }
@@ -2763,6 +2998,7 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::DofDistantStart => "Distant blur start",
         SliderKey::DofDistantEnd => "Distant blur end",
         SliderKey::DofDistantStrength => "Distant blur strength",
+        SliderKey::EnvGameHour => "Game hour (00:00-23:57)",
     }
 }
 
@@ -2810,6 +3046,7 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::PbrDofEnable => "Enable Modern PBR DoF",
         ToggleKey::PbrDofScatter => "GPU HDR bokeh scatter",
         ToggleKey::PbrDofDistantBlur => "Distant terrain blur",
+        ToggleKey::EnvFreezeClock => "Freeze time-of-day clock",
     }
 }
 
@@ -2952,7 +3189,14 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
                 RowSpec::Toggle { label: toggle_label(ToggleKey::PresetBypass), key: ToggleKey::PresetBypass, restart: false },
                 RowSpec::Toggle { label: toggle_label(ToggleKey::TonemapEnable), key: ToggleKey::TonemapEnable, restart: false },
                 RowSpec::Choice { label: "Tonemapper curve", key: ChoiceKey::TonemapCurve },
+                RowSpec::TextInput {
+                    label: "Export preset name",
+                    action: TopAction::FocusExportName,
+                    text: OverlayText::ExportNameBox,
+                    paint: OverlayPaint::ExportNameBox,
+                },
                 RowSpec::Action { label: "Share preset file", button: "Export Preset (.toml)", action: TopAction::ExportPreset },
+                RowSpec::Action { label: "Reload disk files", button: "Reload Presets & LUTs", action: TopAction::ReloadPresetsAndLuts },
                 RowSpec::Note("Adjusting any preset slider or curve enables Live preset override."),
                 RowSpec::SubHeader("3D LUT (.cube)"),
                 RowSpec::Choice { label: "LUT file", key: ChoiceKey::LutFile },
@@ -3070,7 +3314,22 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Choice { label: "Full-detail scenery", key: ChoiceKey::FullDetail },
             RowSpec::Choice { label: "Distant objects", key: ChoiceKey::DistantObjects },
         ],
-        PageId::Status => Vec::new(),
+        PageId::DebugViews => vec![
+            RowSpec::SubHeader("Unified Render Debug Switcher"),
+            RowSpec::Choice { label: "Active debug view", key: ChoiceKey::DebugViewExclusive },
+            RowSpec::Action { label: "Restore normal image", button: "Clear Debug View", action: TopAction::ClearDebugView },
+            RowSpec::Note("Selecting a mode automatically turns off all other shader debug flags."),
+        ],
+        PageId::Environment => vec![
+            RowSpec::SubHeader("Time of Day (Session Only)"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::EnvFreezeClock), key: ToggleKey::EnvFreezeClock, restart: false },
+            RowSpec::Slider { label: slider_label(SliderKey::EnvGameHour), key: SliderKey::EnvGameHour, revertable: false },
+            RowSpec::SubHeader("Weather Override (Session Only)"),
+            RowSpec::Choice { label: "Active weather", key: ChoiceKey::EnvWeather },
+            RowSpec::Action { label: "Restore live world", button: "Reset Environment", action: TopAction::ResetEnvironment },
+            RowSpec::Note("Session-only controls: never written to ShaderSettings.toml or NVForever.ini."),
+        ],
+        PageId::Profiler | PageId::Status => Vec::new(),
     }
 }
 
@@ -3085,9 +3344,11 @@ fn spawn_row(
     graphics: Option<&Graphics>,
     air: Option<&AirStrengthSetting>,
     presets: Option<&TonePresets>,
+    sky: Option<&SkyState>,
     msaa: Option<&MsaaSetting>,
     kept_q: Option<&KeptQuality>,
     light_shadows: Option<&LightShadows>,
+    env_ctrl: Option<&EnvironmentControl>,
 ) {
     let label_col_w = Val::Px((185.0 * metrics.scale).min(230.0));
     let row_h = Val::Px(24.0 * metrics.scale);
@@ -3147,6 +3408,49 @@ fn spawn_row(
                 r.spawn(Node { width: Val::Px(22.0), ..default() });
             });
         }
+        RowSpec::TextInput { label, action, text, paint } => {
+            let initial = if *text == OverlayText::ExportNameBox {
+                if state.export_name.is_empty() { "Preset name...".to_string() } else { state.export_name.clone() }
+            } else {
+                String::new()
+            };
+            let focused = *text == OverlayText::ExportNameBox && state.export_name_focused;
+            let text_col = if initial.is_empty() || (*text == OverlayText::ExportNameBox && state.export_name.is_empty()) {
+                pal.text_disabled
+            } else {
+                pal.text
+            };
+            p.spawn(Node {
+                width: Val::Percent(100.0),
+                min_height: row_h,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
+                ..default()
+            })
+            .with_children(|r| {
+                r.spawn(Node { width: label_col_w, ..default() })
+                    .with_children(|l| { l.spawn(txt(*label, metrics.font_px, pal.text, font)); });
+                r.spawn((
+                    UiButton,
+                    TopButton(*action),
+                    *paint,
+                    Node {
+                        flex_grow: 1.0,
+                        height: Val::Px(21.0 * metrics.scale),
+                        padding: UiRect::horizontal(Val::Px(8.0)),
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(pal.frame_rounding)),
+                        ..default()
+                    },
+                    BackgroundColor(if focused { pal.frame_bg_hovered } else { pal.field }),
+                    BorderColor::all(if focused { pal.accent } else { pal.border }),
+                    children![(*text, txt(initial, metrics.font_px, text_col, font))],
+                ));
+                r.spawn(Node { width: Val::Px(22.0), ..default() });
+            });
+        }
         RowSpec::Toggle { label, key, restart } => {
             let on = match key {
                 ToggleKey::Gfx(gk) => graphics.is_some_and(|g| gk.get(g)),
@@ -3161,6 +3465,7 @@ fn spawn_row(
                 ToggleKey::PbrDofEnable => state.config.depth_of_field.enabled,
                 ToggleKey::PbrDofScatter => state.config.depth_of_field.scatter_enabled,
                 ToggleKey::PbrDofDistantBlur => state.config.depth_of_field.distant_blur,
+                ToggleKey::EnvFreezeClock => env_ctrl.is_some_and(|e| e.freeze_clock),
             };
             p.spawn(Node {
                 width: Val::Percent(100.0),
@@ -3196,7 +3501,17 @@ fn spawn_row(
             });
         }
         RowSpec::Choice { label, key } => {
-            let val = choice_display_value(*key, &state.config, graphics, presets, msaa, kept_q, light_shadows);
+            let val = choice_display_value(
+                *key,
+                &state.config,
+                graphics,
+                presets,
+                sky,
+                msaa,
+                kept_q,
+                light_shadows,
+                env_ctrl,
+            );
             p.spawn(Node {
                 width: Val::Percent(100.0),
                 min_height: row_h,
@@ -3236,7 +3551,7 @@ fn spawn_row(
         }
         RowSpec::Slider { label, key, revertable } => {
             let (lo, hi, _, _) = key.bounds();
-            let v = key.read(&state.config, air);
+            let v = read_slider_val(*key, &state.config, air, env_ctrl, sky);
             let frac = ((v - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
             let dirty_snap = *revertable && key.is_dirty(&state.config, &state.session_snapshot);
             p.spawn(Node {
@@ -3352,6 +3667,8 @@ fn build_content(
     msaa: Option<&MsaaSetting>,
     kept_q: Option<&KeptQuality>,
     light_shadows: Option<&LightShadows>,
+    env_ctrl: Option<&EnvironmentControl>,
+    profiler: Option<&ProfilerSnapshot>,
 ) {
     let q = state.search.trim().to_ascii_lowercase();
     commands.entity(host).with_children(|ct| {
@@ -3366,7 +3683,8 @@ fn build_content(
                             RowSpec::Toggle { label, .. }
                             | RowSpec::Slider { label, .. }
                             | RowSpec::Choice { label, .. }
-                            | RowSpec::Action { label, .. } => label.to_ascii_lowercase().contains(&q),
+                            | RowSpec::Action { label, .. }
+                            | RowSpec::TextInput { label, .. } => label.to_ascii_lowercase().contains(&q),
                             RowSpec::SubHeader(_) | RowSpec::Note(_) => false,
                         })
                         .collect();
@@ -3375,7 +3693,7 @@ fn build_content(
                     }
                     ct.spawn(txt(format!("{} > {}", folder.label(), pid.label()), metrics.font_px * 0.92, pal.text_disabled, font));
                     for r in &rows {
-                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q, light_shadows);
+                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl);
                         hits += 1;
                     }
                 }
@@ -3460,6 +3778,93 @@ fn build_content(
             return;
         }
 
+        if state.active_page == PageId::Profiler {
+            let fmt_ms = |v: Option<f32>| match v {
+                Some(ms) => format!("{ms:.2} ms"),
+                None => "--".to_string(),
+            };
+            let fps_init = if state.fps > 0.0 {
+                format!("{:.0} FPS | {:.1} ms", state.fps, state.frame_ms)
+            } else {
+                "-- FPS | -- ms".to_string()
+            };
+            let summary_rows = [
+                (0u8, "Total GPU Frame Time", fmt_ms(profiler.and_then(|s| s.gpu_ms))),
+                (1u8, "Main Thread (CPU)", fmt_ms(profiler.and_then(|s| s.main_ms))),
+                (2u8, "Render Thread (CPU)", fmt_ms(profiler.and_then(|s| s.render_ms))),
+                (3u8, "Main Wait for Render", fmt_ms(profiler.and_then(|s| s.wait_ms))),
+                (4u8, "Overlay Instant FPS", fps_init),
+            ];
+            for (idx, label, init_v) in summary_rows {
+                ct.spawn(Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(22.0 * metrics.scale),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_children(|r| {
+                    r.spawn(txt(label, metrics.font_px, pal.text_disabled, font));
+                    r.spawn((OverlayText::ProfilerSummary(idx), txt(init_v, metrics.font_px, pal.text, font)));
+                });
+            }
+            spawn_row(
+                ct,
+                &RowSpec::SubHeader("Top GPU Render Passes (Slowest First)"),
+                state,
+                pal,
+                metrics,
+                font,
+                graphics,
+                air,
+                presets,
+                sky,
+                msaa,
+                kept_q,
+                light_shadows,
+                env_ctrl,
+            );
+            for i in 0..PROFILER_PASS_SLOTS {
+                let (pname, pms) = if let Some((n, ms)) = profiler.and_then(|s| s.passes.get(i)) {
+                    (n.clone(), format!("{ms:.3} ms"))
+                } else if i == 0 {
+                    ("Waiting for GPU pass timestamps...".into(), String::new())
+                } else {
+                    (String::new(), String::new())
+                };
+                ct.spawn(Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(20.0 * metrics.scale),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_children(|r| {
+                    r.spawn((OverlayText::ProfilerPassName(i), txt(pname, metrics.font_px * 0.94, pal.text, font)));
+                    r.spawn((OverlayText::ProfilerPassMs(i), txt(pms, metrics.font_px * 0.94, pal.text, font)));
+                });
+            }
+            spawn_row(
+                ct,
+                &RowSpec::Note("GPU pass timestamps activate automatically while this Profiler page is open."),
+                state,
+                pal,
+                metrics,
+                font,
+                graphics,
+                air,
+                presets,
+                sky,
+                msaa,
+                kept_q,
+                light_shadows,
+                env_ctrl,
+            );
+            return;
+        }
+
         if state.active_page == PageId::Tonemapping && !linear_tonemap_active() {
             ct.spawn(Node {
                 width: Val::Percent(100.0),
@@ -3477,9 +3882,92 @@ fn build_content(
         }
 
         for r in page_rows(state.active_page) {
-            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, msaa, kept_q, light_shadows);
+            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl);
         }
     });
+}
+
+fn read_slider_val(
+    key: SliderKey,
+    cfg: &config::ShaderConfig,
+    air: Option<&AirStrengthSetting>,
+    env_ctrl: Option<&EnvironmentControl>,
+    sky: Option<&SkyState>,
+) -> f32 {
+    if key == SliderKey::EnvGameHour {
+        if let Some(ec) = env_ctrl.filter(|e| e.freeze_clock) {
+            return ec.frozen_hour;
+        }
+        return sky.map_or(12.0, |s| s.hour);
+    }
+    key.read(cfg, air)
+}
+
+fn write_slider_val(
+    key: SliderKey,
+    cfg: &mut config::ShaderConfig,
+    air: Option<&mut AirStrengthSetting>,
+    env_ctrl: Option<&mut EnvironmentControl>,
+    sky: Option<&mut SkyState>,
+    val: f32,
+) {
+    if key == SliderKey::EnvGameHour {
+        let clamped = val.clamp(0.0, 23.95);
+        if let Some(ec) = env_ctrl {
+            ec.freeze_clock = true;
+            ec.frozen_hour = clamped;
+        }
+        if let Some(s) = sky {
+            s.set_hour(clamped, false);
+        }
+        return;
+    }
+    key.write(cfg, air, val);
+}
+
+const DEBUG_VIEW_COUNT: usize = 17;
+
+pub(super) fn debug_view_index(cfg: &config::ShaderConfig) -> usize {
+    if cfg.bend_sss.debug_view {
+        1
+    } else if cfg.ao.debug_view {
+        2
+    } else if cfg.ssgi.debug_view {
+        3
+    } else if cfg.heat_haze.mask_view {
+        4
+    } else if cfg.depth_of_field.debug_view > 0 {
+        (cfg.depth_of_field.debug_view.min(12) + 4) as usize
+    } else {
+        0
+    }
+}
+
+pub(super) fn apply_debug_view_index(cfg: &mut config::ShaderConfig, idx: usize) {
+    cfg.bend_sss.debug_view = false;
+    cfg.ao.debug_view = false;
+    cfg.ssgi.debug_view = false;
+    cfg.heat_haze.mask_view = false;
+    cfg.depth_of_field.debug_view = 0;
+    match idx % DEBUG_VIEW_COUNT {
+        0 => {}
+        1 => cfg.bend_sss.debug_view = true,
+        2 => cfg.ao.debug_view = true,
+        3 => cfg.ssgi.debug_view = true,
+        4 => cfg.heat_haze.mask_view = true,
+        n => cfg.depth_of_field.debug_view = (n - 4) as u32,
+    }
+}
+
+fn debug_view_name(idx: usize) -> String {
+    match idx % DEBUG_VIEW_COUNT {
+        0 => "Off (Normal Render)".to_string(),
+        1 => "Shadows: Bend SSS Sun Mask".to_string(),
+        2 => "Indirect: AO Greyscale".to_string(),
+        3 => "Indirect: SSGI Isolate".to_string(),
+        4 => "Fog: Heat Haze Mask".to_string(),
+        n => format!("DoF: {}", dof_debug_name((n - 4) as u32)),
+    }
 }
 
 fn dof_debug_name(mode: u32) -> &'static str {
@@ -3571,14 +4059,17 @@ fn available_lut_files(current: &str) -> Vec<String> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choice_display_value(
     ck: ChoiceKey,
     cfg: &config::ShaderConfig,
     graphics: Option<&Graphics>,
     presets: Option<&TonePresets>,
+    sky: Option<&SkyState>,
     msaa: Option<&MsaaSetting>,
     kept_q: Option<&KeptQuality>,
     light_shadows: Option<&LightShadows>,
+    env_ctrl: Option<&EnvironmentControl>,
 ) -> String {
     match ck {
         ChoiceKey::CloudLevel => graphics.map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string(),
@@ -3620,6 +4111,16 @@ fn choice_display_value(
             .label()
             .to_string(),
         ChoiceKey::PbrDofDebugView => dof_debug_name(cfg.depth_of_field.debug_view).to_string(),
+        ChoiceKey::DebugViewExclusive => debug_view_name(debug_view_index(cfg)),
+        ChoiceKey::EnvWeather => {
+            if let Some(id) = env_ctrl.and_then(|e| e.selected_weather) {
+                sky.and_then(|s| s.available_weathers().into_iter().find(|(wid, _)| *wid == id).map(|(_, n)| n))
+                    .unwrap_or_else(|| format!("{id:08X}"))
+            } else {
+                let cur = sky.and_then(|s| s.weather.edid.as_deref()).unwrap_or("Game");
+                format!("Auto ({cur})")
+            }
+        }
     }
 }
 

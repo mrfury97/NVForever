@@ -1354,6 +1354,53 @@ impl SkyState {
         self.changed = true;
     }
 
+    /// Loaded weathers (active, climate choices, and overriding region lists), sorted for UI selection.
+    pub fn available_weathers(&self) -> Vec<(u32, String)> {
+        let mut out: Vec<(u32, String)> = Vec::new();
+        let mut push_w = |w: &Weather| {
+            if !out.iter().any(|(id, _)| *id == w.form_id) {
+                let name = w
+                    .edid
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{:08X}", w.form_id));
+                out.push((w.form_id, name));
+            }
+        };
+        push_w(&self.weather);
+        for c in &self.choices {
+            push_w(&c.weather);
+        }
+        for r in &self.regions {
+            for c in &r.choices {
+                push_w(&c.weather);
+            }
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Select a loaded weather by FormID (or release back to climate/region rules when `None`).
+    pub fn select_overlay_weather(&mut self, form_id: Option<u32>) {
+        let Some(id) = form_id else {
+            self.release_script_weather();
+            return;
+        };
+        let found = self
+            .choices
+            .iter()
+            .chain(self.regions.iter().flat_map(|r| &r.choices))
+            .map(|c| &c.weather)
+            .chain(std::iter::once(&self.weather))
+            .find(|w| w.form_id == id)
+            .cloned();
+        if let Some(w) = found {
+            let adapters = self.adapters.get(&id).copied().unwrap_or_default();
+            self.script_weather(w, adapters, true, true);
+        }
+    }
+
     /// Keep the weather through the next change the sky would make (the Improved Weather
     /// tweak's short trip).
     pub fn keep_weather_once(&mut self) {
