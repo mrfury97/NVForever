@@ -302,6 +302,8 @@ impl ShaderOverlayState {
                 vp.shadows = dvp.shadows;
                 vp.midtones = dvp.midtones;
                 vp.highlights_section = dvp.highlights_section;
+                vp.lut_file = dvp.lut_file.clone();
+                vp.lut_strength = dvp.lut_strength;
             }
             PageId::GlowBloom => {
                 let vp = &mut self.config.visual_preset;

@@ -332,6 +332,8 @@ pub struct VisualPresetConfig {
     pub haze_density: f32,
     pub sky_saturation: f32,
     pub shafts_strength: f32,
+    pub lut_file: String,
+    pub lut_strength: f32,
 }
 
 impl Default for VisualPresetConfig {
@@ -368,6 +370,8 @@ impl VisualPresetConfig {
             haze_density: p.atmosphere.haze,
             sky_saturation: p.atmosphere.sky_saturation,
             shafts_strength: p.atmosphere.shafts,
+            lut_file: p.lut.file.clone().unwrap_or_default(),
+            lut_strength: p.lut.strength,
         }
     }
 
@@ -414,7 +418,14 @@ impl VisualPresetConfig {
                 sky_saturation: c.sky_saturation,
                 shafts: c.shafts_strength,
             },
-            lut: LutPreset::default(),
+            lut: LutPreset {
+                file: if c.lut_file.trim().is_empty() {
+                    None
+                } else {
+                    crate::lut::validate_lut_rel_path(&c.lut_file).ok()
+                },
+                strength: c.lut_strength,
+            },
         }
     }
 
@@ -444,6 +455,13 @@ impl VisualPresetConfig {
         self.haze_density = sanitize_f32(self.haze_density, d.haze_density, HAZE_SCALE_RANGE);
         self.sky_saturation = sanitize_f32(self.sky_saturation, d.sky_saturation, SKY_SATURATION_RANGE);
         self.shafts_strength = sanitize_f32(self.shafts_strength, d.shafts_strength, SHAFTS_SCALE_RANGE);
+        let trimmed_lut = self.lut_file.trim();
+        self.lut_file = if trimmed_lut.is_empty() {
+            String::new()
+        } else {
+            crate::lut::validate_lut_rel_path(trimmed_lut).unwrap_or_default()
+        };
+        self.lut_strength = sanitize_f32(self.lut_strength, 1.0, (0.0, 1.0));
     }
 
     pub fn is_tonemapping_dirty(&self, other: &Self) -> bool {
@@ -455,6 +473,8 @@ impl VisualPresetConfig {
             || (self.temperature - other.temperature).abs() > 1e-4
             || (self.tint - other.tint).abs() > 1e-4
             || (self.post_saturation - other.post_saturation).abs() > 1e-4
+            || self.lut_file != other.lut_file
+            || (self.lut_strength - other.lut_strength).abs() > 1e-4
             || self.shadows != other.shadows
             || self.midtones != other.midtones
             || self.highlights_section != other.highlights_section
@@ -759,6 +779,7 @@ impl ShaderConfig {
                 s.saturation, s.gamma, s.gain, s.lift
             )
         };
+        let lut_file_toml = toml::Value::String(vp.lut_file.clone());
         let d = &c.depth_of_field;
         let dof_toml = format!(
             "\n[depth_of_field]\n\
@@ -851,7 +872,9 @@ impl ShaderConfig {
              fog_density = {:.4}\n\
              haze_density = {:.4}\n\
              sky_saturation = {:.4}\n\
-             shafts_strength = {:.4}\n\n\
+             shafts_strength = {:.4}\n\
+             lut_file = {lut_file_toml}\n\
+             lut_strength = {:.4}\n\n\
              {}{}{}{}{}{}{}\
              [bend_sss]\n\
              sample_multiplier = {}\n\
@@ -894,6 +917,7 @@ impl ShaderConfig {
             vp.haze_density,
             vp.sky_saturation,
             vp.shafts_strength,
+            vp.lut_strength,
             sec_toml("shadows", &vp.shadows),
             sec_toml("midtones", &vp.midtones),
             sec_toml("highlights_section", &vp.highlights_section),
@@ -1022,10 +1046,14 @@ brightness = 0.01
         cfg.visual_preset.lighting.night.ambient = 0.65;
         cfg.visual_preset.fog_density = 1.4;
         cfg.visual_preset.shafts_strength = 1.5;
+        cfg.visual_preset.lut_file = "luts/mojave.cube".into();
+        cfg.visual_preset.lut_strength = 0.65;
 
         let reparsed = ShaderConfig::from_toml(&cfg.to_toml()).expect("valid toml");
         assert!(reparsed.visual_preset.enabled);
         assert_eq!(reparsed.visual_preset.curve, "agx");
+        assert_eq!(reparsed.visual_preset.lut_file, "luts/mojave.cube");
+        assert!((reparsed.visual_preset.lut_strength - 0.65).abs() < 1e-4);
         assert!((reparsed.visual_preset.exposure - 0.35).abs() < 1e-4);
         assert!((reparsed.visual_preset.temperature - 0.08).abs() < 1e-4);
         assert!((reparsed.visual_preset.shadows.gamma - 1.05).abs() < 1e-4);
@@ -1054,6 +1082,18 @@ brightness = 0.01
         let tp = reparsed.visual_preset.to_tone_preset();
         assert_eq!(tp.curve, PresetCurve::AgX);
         assert!((tp.lighting.day.sun - 1.25).abs() < 1e-4);
+        assert_eq!(tp.lut.file.as_deref(), Some("luts/mojave.cube"));
+        assert!((tp.lut.strength - 0.65).abs() < 1e-4);
+
+        // Invalid LUT paths sanitize to empty during clamping.
+        let mut bad_lut = VisualPresetConfig {
+            lut_file: "../escape.cube".into(),
+            lut_strength: 4.0,
+            ..Default::default()
+        };
+        bad_lut.clamp_all();
+        assert!(bad_lut.lut_file.is_empty());
+        assert_eq!(bad_lut.lut_strength, 1.0);
 
         let legacy = "
 [tonemapping]
@@ -1085,6 +1125,12 @@ gamma = 0.92
         tod_only.bloom_intensity = 1.6;
         tod_only.fog_density = 1.4;
         assert!(!tod_only.is_tonemapping_dirty(&base_vp));
+        tod_only.lut_file = "luts/film.cube".into();
+        assert!(tod_only.is_tonemapping_dirty(&base_vp));
+        tod_only.lut_file.clear();
+        tod_only.lut_strength = 0.5;
+        assert!(tod_only.is_tonemapping_dirty(&base_vp));
+        tod_only.lut_strength = 1.0;
         tod_only.exposure = 0.2;
         assert!(tod_only.is_tonemapping_dirty(&base_vp));
     }

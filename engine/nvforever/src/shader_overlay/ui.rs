@@ -155,6 +155,7 @@ pub(super) enum ChoiceKey {
     AoLevel,
     TonemapPreset,
     TonemapCurve,
+    LutFile,
     PbrDofQuality,
     PbrDofDebugView,
 }
@@ -216,6 +217,7 @@ pub(super) enum SliderKey {
     TonemapTemperature,
     TonemapTint,
     TonemapSaturation,
+    LutStrength,
     Section(SectionSlot, SectionField),
     BloomIntensity,
     BloomThreshold,
@@ -322,6 +324,7 @@ impl SliderKey {
             Self::TonemapTemperature => (TEMPERATURE_RANGE.0, TEMPERATURE_RANGE.1, 0.01, false),
             Self::TonemapTint => (TINT_RANGE.0, TINT_RANGE.1, 0.01, false),
             Self::TonemapSaturation => (POST_SATURATION_RANGE.0, POST_SATURATION_RANGE.1, 0.05, false),
+            Self::LutStrength => (0.0, 1.0, 0.02, false),
             Self::Section(_, SectionField::Saturation) => (SECTION_SATURATION_RANGE.0, SECTION_SATURATION_RANGE.1, 0.05, false),
             Self::Section(_, SectionField::Gamma) => (SECTION_GAMMA_RANGE.0, SECTION_GAMMA_RANGE.1, 0.02, false),
             Self::Section(_, SectionField::Gain) => (SECTION_GAIN_RANGE.0, SECTION_GAIN_RANGE.1, 0.05, false),
@@ -389,6 +392,7 @@ impl SliderKey {
             Self::TonemapTemperature => vp.temperature,
             Self::TonemapTint => vp.tint,
             Self::TonemapSaturation => vp.post_saturation,
+            Self::LutStrength => vp.lut_strength,
             Self::Section(slot, field) => {
                 let s = section_ref(vp, slot);
                 match field {
@@ -513,6 +517,10 @@ impl SliderKey {
             Self::TonemapSaturation => {
                 vp.enabled = true;
                 vp.post_saturation = clamped;
+            }
+            Self::LutStrength => {
+                vp.enabled = true;
+                vp.lut_strength = clamped;
             }
             Self::Section(slot, field) => {
                 vp.enabled = true;
@@ -658,6 +666,7 @@ impl SliderKey {
                 | Self::TonemapTemperature
                 | Self::TonemapTint
                 | Self::TonemapSaturation
+                | Self::LutStrength
                 | Self::Section(_, _)
                 | Self::BloomIntensity
                 | Self::BloomThreshold
@@ -698,6 +707,7 @@ impl SliderKey {
             | Self::Section(_, SectionField::Lift) => format!("{v:+.3}"),
             Self::AirStrength => format!("{:.0}%", v * 100.0),
             Self::TonemapExposure | Self::AdaptEvBias => format!("{v:+.2} EV"),
+            Self::LutStrength => format!("{:.0}%", v * 100.0),
             Self::BloomThreshold | Self::PostWarmth => format!("{v:+.2}"),
             Self::DofAperture | Self::DofDialogueAperture => format!("f/{v:.1}"),
             Self::DofFocalLength | Self::DofSensorSize => format!("{v:.0} mm"),
@@ -1205,6 +1215,21 @@ pub(super) fn update_overlay_ui(
                 }
                 state.status_line = format!("Curve: {}", curve_display_name(next_curve));
             }
+            ChoiceKey::LutFile => {
+                let choices = available_lut_files(&state.config.visual_preset.lut_file);
+                let cur = choices
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(&state.config.visual_preset.lut_file))
+                    .unwrap_or(0);
+                let next = (cur as isize + (*dir as isize)).rem_euclid(choices.len() as isize) as usize;
+                let picked = choices[next].clone();
+                state.config.visual_preset.lut_file = picked.clone();
+                state.config.visual_preset.enabled = true;
+                if let Some(ref mut tp) = game_res.2 {
+                    tp.set_bypass(false);
+                }
+                state.status_line = format!("LUT: {}", lut_display_name(&picked));
+            }
             ChoiceKey::PbrDofQuality => {
                 let cur = state.config.depth_of_field.quality.min(2) as isize;
                 let next = (cur + (*dir as isize)).rem_euclid(3) as u32;
@@ -1502,6 +1527,9 @@ pub(super) fn update_overlay_ui(
                     }
                     ChoiceKey::TonemapCurve => {
                         curve_display_name(state.config.visual_preset.parsed_curve()).to_string()
+                    }
+                    ChoiceKey::LutFile => {
+                        lut_display_name(&state.config.visual_preset.lut_file).to_string()
                     }
                     ChoiceKey::PbrDofQuality => {
                         crate::pbr_dof::PbrDofQuality::from_u32(state.config.depth_of_field.quality)
@@ -2261,6 +2289,7 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::TonemapTemperature => "Temperature (white balance)",
         SliderKey::TonemapTint => "Tint (green / magenta)",
         SliderKey::TonemapSaturation => "Post saturation",
+        SliderKey::LutStrength => "LUT strength",
         SliderKey::Section(SectionSlot::Shadows, SectionField::Saturation) => "Shadows saturation",
         SliderKey::Section(SectionSlot::Shadows, SectionField::Gamma) => "Shadows gamma",
         SliderKey::Section(SectionSlot::Shadows, SectionField::Gain) => "Shadows gain",
@@ -2467,6 +2496,10 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
                 RowSpec::Choice { label: "Tonemapper curve", key: ChoiceKey::TonemapCurve },
                 RowSpec::Action { label: "Share preset file", button: "Export Preset (.toml)", action: TopAction::ExportPreset },
                 RowSpec::Note("Adjusting any preset slider or curve enables Live preset override."),
+                RowSpec::SubHeader("3D LUT (.cube)"),
+                RowSpec::Choice { label: "LUT file", key: ChoiceKey::LutFile },
+                slider_row(SliderKey::LutStrength),
+                RowSpec::Note("Place .cube files under <NVForever home>\\Tonemapping\\."),
                 RowSpec::SubHeader("Global Color Grading"),
                 slider_row(SliderKey::TonemapExposure),
                 slider_row(SliderKey::TonemapContrast),
@@ -2689,6 +2722,7 @@ fn spawn_row(
                     }
                 }
                 ChoiceKey::TonemapCurve => curve_display_name(state.config.visual_preset.parsed_curve()).to_string(),
+                ChoiceKey::LutFile => lut_display_name(&state.config.visual_preset.lut_file).to_string(),
                 ChoiceKey::PbrDofQuality => {
                     crate::pbr_dof::PbrDofQuality::from_u32(state.config.depth_of_field.quality)
                         .label()
@@ -3018,6 +3052,55 @@ fn curve_display_name(curve: PresetCurve) -> &'static str {
     }
 }
 
+fn lut_display_name(rel: &str) -> &str {
+    if rel.trim().is_empty() { "None" } else { rel }
+}
+
+fn collect_cube_files(root: &std::path::Path, dir: &std::path::Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(canon) = std::fs::canonicalize(&path) else { continue };
+        if !canon.starts_with(root) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        if canon.is_dir() {
+            collect_cube_files(root, &canon, &rel, depth + 1, out);
+        } else if canon.is_file() {
+            if let Ok(valid) = crate::lut::validate_lut_rel_path(&rel) {
+                out.push(valid);
+            }
+        }
+    }
+}
+
+fn available_lut_files(current: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(home) = fnv_install::EngineHome::default_root() {
+        let dir = crate::tone_presets::presets_dir(&home);
+        if let Ok(canon_root) = std::fs::canonicalize(&dir) {
+            collect_cube_files(&canon_root, &canon_root, "", 0, &mut found);
+        }
+    }
+    if !current.trim().is_empty() {
+        if let Ok(valid) = crate::lut::validate_lut_rel_path(current) {
+            if !found.iter().any(|p| p.eq_ignore_ascii_case(&valid)) {
+                found.push(valid);
+            }
+        }
+    }
+    found.sort_by_key(|a| a.to_ascii_lowercase());
+    let mut out = Vec::with_capacity(found.len() + 1);
+    out.push(String::new());
+    out.extend(found);
+    out
+}
+
 fn cycle_cloud_level(cur: CloudLevel, dir: i8) -> CloudLevel {
     const ALL: [CloudLevel; 3] = [CloudLevel::Performance, CloudLevel::Normal, CloudLevel::High];
     let idx = ALL.iter().position(|&x| x == cur).unwrap_or(1);
@@ -3138,6 +3221,7 @@ mod tests {
 
         // 3. Visual preset slider classification covers all preset sliders and excludes independent ones.
         assert!(SliderKey::TonemapExposure.is_visual_preset());
+        assert!(SliderKey::LutStrength.is_visual_preset());
         assert!(SliderKey::BloomIntensity.is_visual_preset());
         assert!(SliderKey::PostVignette.is_visual_preset());
         assert!(SliderKey::AdaptEvBias.is_visual_preset());

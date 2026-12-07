@@ -1272,10 +1272,14 @@ impl TonePresets {
         SceneVisualValues { bloom: p.bloom, post: p.post, lighting: p.lighting, adaptation: p.adaptation, atmosphere: p.atmosphere }
     }
 
-    /// The active file preset's `[lut]` when it names a `.cube` at a strength above 0, ignoring
-    /// A/B bypass and the creator studio (`lut.rs` keeps that LUT loaded while the pass is off).
-    /// `None` on built-in presets.
+    /// The active preset's `[lut]` (checking [`Self::live_override`] first) when it names a
+    /// `.cube` at a strength above 0, ignoring A/B bypass and the creator studio (`lut.rs`
+    /// keeps that LUT loaded while the pass is off). `None` on built-in presets unless
+    /// `live_override` supplies one.
     pub fn selected_lut(&self) -> Option<&LutPreset> {
+        if let Some(p) = self.live_override.as_ref() {
+            return Some(&p.lut).filter(|l| l.file.is_some() && l.strength > 0.0);
+        }
         if TonePreset::is_builtin_name(&self.active) {
             return None;
         }
