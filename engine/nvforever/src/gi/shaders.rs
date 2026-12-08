@@ -150,11 +150,7 @@ pub fn prepare_wgsl(multisampled: bool) -> String {
     } else {
         "@group(0) @binding(1) var depth_tex: texture_depth_2d;"
     };
-    let load_expr = if multisampled {
-        "textureLoad(depth_tex, clamp(c, vec2<i32>(0), full_max), 0)"
-    } else {
-        "textureLoad(depth_tex, clamp(c, vec2<i32>(0), full_max), 0)"
-    };
+    let load_expr = "textureLoad(depth_tex, clamp(c, vec2<i32>(0), full_max), 0)";
     format!(
         r#"{COMMON_UNIFORMS}
 
@@ -455,13 +451,13 @@ fn cs_main(
     let probe = probes[probe_idx];
     let ray_count = clamp(u32(max(u.settings.x, 1.0)), 1u, 32u);
     let cur_frame = u32(max(u.counts.z, 0.0));
-    let active = probe.pos_depth.w > 1e-6 && lidx < ray_count;
+    let is_active = probe.pos_depth.w > 1e-6 && lidx < ray_count;
 
     var rad = vec3<f32>(0.0);
     var sky_vis = 0.0;
     var ray_dir = probe.normal_pixel.xyz;
 
-    if active {{
+    if is_active {{
         let origin_p = probe.pos_depth.xyz;
         let n = normalize(probe.normal_pixel.xyz);
         let cam_dist = length(origin_p - u.cam_pos.xyz);
@@ -477,7 +473,7 @@ fn cs_main(
         let is_interior = u.sky_zenith.w > 0.5;
         let max_t = select(8000.0, 2400.0, is_interior);
 
-        rayQueryInitialize(&rq, world_tlas, RayDesc(RAY_FLAG_OPAQUE, 0xFFu, 0.5, max_t, ray_origin, ray_dir));
+        rayQueryInitialize(&rq, world_tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.5, max_t, ray_origin, ray_dir));
         while rayQueryProceed(&rq) {{}}
         let hit = rayQueryGetCommittedIntersection(&rq);
 
@@ -530,7 +526,7 @@ fn cs_main(
                 let sun_dir = u.sun_dir.xyz;
                 if u.sun_dir.w > 0.5 && dot(hit_n, sun_dir) > 0.0 {{
                     let sbias = clamp(hit.t * 0.004, 2.0, 24.0);
-                    rayQueryInitialize(&sq, world_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_OPAQUE, 0xFFu, 0.5, 16000.0, hit_pos + hit_n * sbias, sun_dir));
+                    rayQueryInitialize(&sq, world_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.5, 16000.0, hit_pos + hit_n * sbias, sun_dir));
                     while rayQueryProceed(&sq) {{}}
                     let shit = rayQueryGetCommittedIntersection(&sq);
                     if shit.kind == RAY_QUERY_INTERSECTION_NONE {{
@@ -549,7 +545,7 @@ fn cs_main(
         }}
     }}
 
-    if active {{
+    if is_active {{
         wg_r[lidx] = vec4<f32>(rad, sky_vis);
         wg_shx[lidx] = rad * ray_dir.x;
         wg_shy[lidx] = rad * ray_dir.y;

@@ -300,6 +300,7 @@ impl ShaderOverlayState {
             PageId::Indirect => {
                 self.config.ao != self.saved_config.ao
                     || self.config.ssgi != self.saved_config.ssgi
+                    || self.config.gi != self.saved_config.gi
                     || self.config.distant_lights != self.saved_config.distant_lights
             }
             PageId::TimeOfDay => vp.lighting != svp.lighting,
@@ -366,6 +367,7 @@ impl ShaderOverlayState {
             PageId::Indirect => {
                 self.config.ao = def.ao;
                 self.config.ssgi = def.ssgi;
+                self.config.gi = def.gi;
                 self.config.distant_lights = def.distant_lights;
             }
             PageId::TimeOfDay => self.config.visual_preset.lighting = def.visual_preset.lighting,
@@ -485,6 +487,14 @@ impl Plugin for ShaderOverlayPlugin {
             .and_then(|v| PageId::from_env(&v))
             .unwrap_or(PageId::Shadows);
 
+        if crate::dev_aids::var("NVF_GI_ENABLE")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        {
+            cfg.gi.enabled = true;
+        }
+        if let Some(d) = crate::dev_aids::var("NVF_GI_DEBUG").and_then(|v| v.trim().parse::<u32>().ok()) {
+            cfg.gi.debug_view = d.min(5);
+        }
         let mut state = ShaderOverlayState {
             config: cfg.clone(),
             saved_config: cfg.clone(),
@@ -506,6 +516,7 @@ impl Plugin for ShaderOverlayPlugin {
         let fog_tuning: FogTuning = state.config.fog.into();
         let sky_tuning: SkyTuning = state.config.sky.into();
         let ssgi_tuning: SsgiTuning = state.config.ssgi.into();
+        let gi_tuning: crate::gi::GiTuning = state.config.gi.into();
         let ao_tuning: AoTuning = state.config.ao.into();
         let aerial_tuning: AerialTuning = state.config.aerial.into();
         let haze_tuning: HazeTuning = state.config.haze.into();
@@ -529,6 +540,7 @@ impl Plugin for ShaderOverlayPlugin {
             .insert_resource(fog_tuning)
             .insert_resource(sky_tuning)
             .insert_resource(ssgi_tuning)
+            .insert_resource(gi_tuning)
             .insert_resource(ao_tuning)
             .insert_resource(aerial_tuning)
             .insert_resource(haze_tuning)
@@ -699,6 +711,7 @@ fn sync_live_tuning_a(
     mut fog: ResMut<FogTuning>,
     mut sky: ResMut<SkyTuning>,
     mut ssgi: ResMut<SsgiTuning>,
+    mut gi: ResMut<crate::gi::GiTuning>,
     mut ao: ResMut<AoTuning>,
     mut dof: ResMut<PbrDofTuning>,
     mut cloud_tune: Option<ResMut<CloudTune>>,
@@ -727,6 +740,7 @@ fn sync_live_tuning_a(
     fog.set_if_neq(state.config.fog.into());
     sky.set_if_neq(state.config.sky.into());
     ssgi.set_if_neq(state.config.ssgi.into());
+    gi.set_if_neq(state.config.gi.into());
     ao.set_if_neq(state.config.ao.into());
     dof.set_if_neq(state.config.depth_of_field.into());
     if let Some(ref mut ct) = cloud_tune {

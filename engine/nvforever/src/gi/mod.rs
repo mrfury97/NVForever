@@ -566,8 +566,8 @@ fn prepare_gi_bindings(
             continue;
         }
         let half_size = ((render_size + UVec2::ONE) / 2).max(UVec2::ONE);
-        let probe_cols = (half_size.x + 7) / 8;
-        let probe_rows = (half_size.y + 7) / 8;
+        let probe_cols = half_size.x.div_ceil(8);
+        let probe_rows = half_size.y.div_ceil(8);
         let probe_count = (probe_cols * probe_rows).max(1);
 
         let st = states.0.entry(entity).or_default();
@@ -761,9 +761,9 @@ fn gi_pass(
         layout: prep_layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&*depth_only_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&*hd_cur.default_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&*hn.default_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_only_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hd_cur.default_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&hn.default_view) },
         ],
     });
     let bg_place = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -771,8 +771,8 @@ fn gi_pass(
         layout: &pipelines.probes_place_layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&*hd_cur.default_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&*hn.default_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.default_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.default_view) },
             wgpu::BindGroupEntry { binding: 3, resource: probes_buf.as_entire_binding() },
         ],
     });
@@ -787,8 +787,8 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 4, resource: probes_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: sharc_accum.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: sharc_resolved.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&*prev_hdr.default_view) },
-            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&*hd_prev.default_view) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&prev_hdr.default_view) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&hd_prev.default_view) },
         ],
     });
     let bg_hash = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -805,20 +805,20 @@ fn gi_pass(
         layout: &pipelines.resolve_layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&*hd_cur.default_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&*hn.default_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.default_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.default_view) },
             wgpu::BindGroupEntry { binding: 3, resource: probes_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: sharc_resolved.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&*gi_prev.default_view) },
-            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&*hd_prev.default_view) },
-            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&*gi_cur.default_view) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gi_prev.default_view) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&hd_prev.default_view) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&gi_cur.default_view) },
         ],
     });
 
-    let wg_half_x = (st.half_size.x + 7) / 8;
-    let wg_half_y = (st.half_size.y + 7) / 8;
-    let probe_cols = (st.half_size.x + 7) / 8;
-    let probe_rows = (st.half_size.y + 7) / 8;
+    let wg_half_x = st.half_size.x.div_ceil(8);
+    let wg_half_y = st.half_size.y.div_ceil(8);
+    let probe_cols = st.half_size.x.div_ceil(8);
+    let probe_rows = st.half_size.y.div_ceil(8);
 
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -839,7 +839,7 @@ fn gi_pass(
 
         pass.set_pipeline(&pipelines.hash_resolve);
         pass.set_bind_group(0, &bg_hash, &[]);
-        pass.dispatch_workgroups((SHARC_CAPACITY + 63) / 64, 1, 1);
+        pass.dispatch_workgroups(SHARC_CAPACITY.div_ceil(64), 1, 1);
 
         pass.set_pipeline(&pipelines.resolve);
         pass.set_bind_group(0, &bg_resolve, &[]);
@@ -880,8 +880,8 @@ fn gi_history_copy_pass(
         layout: &pipelines.history_copy_layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&*target.main_texture_view()) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&*prev_hdr.default_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(target.main_texture_view()) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&prev_hdr.default_view) },
         ],
     });
 
@@ -896,7 +896,7 @@ fn gi_history_copy_pass(
         });
         pass.set_pipeline(&pipelines.history_copy);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups((st.half_size.x + 7) / 8, (st.half_size.y + 7) / 8, 1);
+        pass.dispatch_workgroups(st.half_size.x.div_ceil(8), st.half_size.y.div_ceil(8), 1);
     }
     span.end(encoder);
 }

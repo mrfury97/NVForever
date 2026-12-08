@@ -143,6 +143,21 @@ fn color_to_linear_rgb(c: Color) -> Vec3 {
     Vec3::new(l.red.max(0.0), l.green.max(0.0), l.blue.max(0.0))
 }
 
+type GiMeshQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Mesh3d,
+        &'static GlobalTransform,
+        &'static ViewVisibility,
+        Option<&'static RenderLayers>,
+        Option<&'static MeshMaterial3d<NifMaterial>>,
+        Option<&'static MeshMaterial3d<StandardMaterial>>,
+        Option<&'static MeshMaterial3d<TerrainMaterial>>,
+    ),
+    (Without<SkyDome>, Without<CloudLayer>),
+>;
+
 /// Extract ray-tracable world meshes, materials, sky/sun, and local lights for GI.
 /// When GI is disabled, clears any cached lists and does no work.
 #[allow(clippy::too_many_arguments)]
@@ -155,20 +170,7 @@ pub fn extract_gi_scene(
     suns: Extract<Query<(&DirectionalLight, &GlobalTransform), With<Sun>>>,
     points: Extract<Query<(&PointLight, &GlobalTransform, &ViewVisibility)>>,
     spots: Extract<Query<(&SpotLight, &GlobalTransform, &ViewVisibility)>>,
-    meshes: Extract<
-        Query<
-            (
-                &Mesh3d,
-                &GlobalTransform,
-                &ViewVisibility,
-                Option<&RenderLayers>,
-                Option<&MeshMaterial3d<NifMaterial>>,
-                Option<&MeshMaterial3d<StandardMaterial>>,
-                Option<&MeshMaterial3d<TerrainMaterial>>,
-            ),
-            (Without<SkyDome>, Without<CloudLayer>),
-        >,
-    >,
+    meshes: Extract<GiMeshQuery<'static, 'static>>,
     nif_mats: Extract<Option<Res<Assets<NifMaterial>>>>,
     std_mats: Extract<Option<Res<Assets<StandardMaterial>>>>,
     terrain_mats: Extract<Option<Res<Assets<TerrainMaterial>>>>,
@@ -439,7 +441,7 @@ fn blas_geometry_valid(render_mesh: &RenderMesh, vertex_start: u32, index_start:
         return None;
     }
     let layout = render_mesh.layout.0.layout();
-    if layout.array_stride < 12 || layout.array_stride % 4 != 0 {
+    if layout.array_stride < 12 || !layout.array_stride.is_multiple_of(4) {
         return None;
     }
     let pos_idx = render_mesh
@@ -459,17 +461,17 @@ fn blas_geometry_valid(render_mesh: &RenderMesh, vertex_start: u32, index_start:
     match &render_mesh.buffer_info {
         RenderMeshBufferInfo::Indexed { count, index_format } => {
             let start = index_start?;
-            if *count < 3 || *count % 3 != 0 {
+            if *count < 3 || !count.is_multiple_of(3) {
                 return None;
             }
-            if *index_format == wgpu::IndexFormat::Uint16 && start % 2 != 0 {
+            if *index_format == wgpu::IndexFormat::Uint16 && !start.is_multiple_of(2) {
                 return None;
             }
             let _ = vertex_start;
             Some((*count, Some(*index_format), start))
         }
         RenderMeshBufferInfo::NonIndexed => {
-            if vcount % 3 != 0 {
+            if !vcount.is_multiple_of(3) {
                 return None;
             }
             Some((vcount, None, 0))
@@ -505,7 +507,7 @@ pub fn prepare_gi_scene(
     }
 
     // Periodically prune stale BLAS entries no longer loaded in RenderAssets<RenderMesh>.
-    if gpu.frame % 120 == 0 {
+    if gpu.frame.is_multiple_of(120) {
         gpu.blases.retain(|id, _| render_meshes.get(*id).is_some());
     }
 
@@ -658,9 +660,9 @@ pub fn prepare_gi_scene(
             let Some(cached) = gpu.blases.get(id) else { continue };
             let Some(vslice) = mesh_allocator.mesh_vertex_slice(id) else { continue };
             let islice = mesh_allocator.mesh_index_slice(id);
-            let idx_buf = if istart.is_some() {
+            let idx_buf: Option<&wgpu::Buffer> = if istart.is_some() {
                 match islice.as_ref() {
-                    Some(s) => Some(&**s.buffer),
+                    Some(s) => Some(s.buffer),
                     None => continue,
                 }
             } else {
@@ -670,7 +672,7 @@ pub fn prepare_gi_scene(
                 blas: &cached.blas,
                 geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
                     size: size_desc,
-                    vertex_buffer: &**vslice.buffer,
+                    vertex_buffer: vslice.buffer,
                     first_vertex: *vstart,
                     vertex_stride: *stride,
                     index_buffer: idx_buf,
@@ -681,10 +683,7 @@ pub fn prepare_gi_scene(
             });
         }
 
-        let tlas_slice: &[wgpu::Tlas] = match gpu.tlas.as_ref() {
-            Some(t) => std::slice::from_ref(t),
-            None => &[],
-        };
+        let tlas_slice: &[wgpu::Tlas] = gpu.tlas.as_slice();
         encoder.build_acceleration_structures(blas_entries.iter(), tlas_slice.iter());
         render_queue.submit(std::iter::once(encoder.finish()));
     }
@@ -716,13 +715,6 @@ fn bytemuck_light_bytes(items: &[GiLightGpu]) -> &[u8] {
     // SAFETY: GiLightGpu is #[repr(C)] of plain Vec4 fields with no padding.
     unsafe {
         std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), std::mem::size_of_val(items))
-    }
-}
-
-#[cfg(test)]
-pub fn trip_validation_error(reason: &str) {
-    if !VALIDATION_ERROR_TRIPPED.swap(true, Ordering::Relaxed) {
-        error!("gi: disabling hardware RTGI for session after validation failure: {reason}");
     }
 }
 
