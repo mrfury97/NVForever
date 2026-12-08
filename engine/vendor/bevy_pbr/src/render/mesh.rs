@@ -397,6 +397,8 @@ pub fn check_views_need_specialization(
             Has<NvfSkinAlbedoBindings>,
             // NVForever Bend screen-space shadows.
             Has<NvfBendShadowsBindings>,
+            // NVForever Two-Level GI-1.0.
+            Has<NvfGiBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -426,6 +428,7 @@ pub fn check_views_need_specialization(
             nvf_rtgi_volume,
             nvf_skin_albedo,
             nvf_bend_shadows,
+            nvf_gi,
         ),
     ) in views.iter_mut()
     {
@@ -510,6 +513,10 @@ pub fn check_views_need_specialization(
         // NVForever Bend screen-space shadows: as ambient occlusion above.
         if nvf_bend_shadows {
             view_key |= MeshPipelineKey::NVF_BEND_SHADOWS;
+        }
+        // NVForever Two-Level GI-1.0: depth-writing world geometry only.
+        if nvf_gi {
+            view_key |= MeshPipelineKey::NVF_GI_RADIANCE;
         }
 
         if view.invert_culling {
@@ -3212,7 +3219,10 @@ bitflags::bitflags! {
         // NVForever Bend screen-space shadows: the view has
         // `NvfBendShadowsBindings` (binding 53).
         const NVF_BEND_SHADOWS                  = 1 << 32;
-        const LAST_FLAG                         = Self::NVF_BEND_SHADOWS.bits();
+        // NVForever Two-Level GI-1.0: the view has
+        // `NvfGiBindings` (bindings 54-55).
+        const NVF_GI_RADIANCE                   = 1 << 33;
+        const LAST_FLAG                         = Self::NVF_GI_RADIANCE.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3841,6 +3851,11 @@ impl SpecializedMeshPipeline for MeshPipeline {
         // layout keeps binding 53 either way.
         if key.contains(MeshPipelineKey::NVF_BEND_SHADOWS) && depth_write_enabled {
             shader_defs.push("NVF_BEND_SHADOWS".into());
+        }
+
+        // NVForever Two-Level GI-1.0: depth-writing world meshes read bindings 54-55 via textureLoad.
+        if key.contains(MeshPipelineKey::NVF_GI_RADIANCE) && depth_write_enabled {
+            shader_defs.push("NVF_GI_RADIANCE".into());
         }
 
         if self.binding_arrays_are_usable {

@@ -260,6 +260,13 @@ impl FromWorld for MeshAllocator {
         let mesh_allocator_settings = world.resource::<MeshAllocatorSettings>();
         let mut slab_allocator = SlabAllocator::new();
         slab_allocator.extra_buffer_usages |= mesh_allocator_settings.extra_buffer_usages;
+        // Zero-copy BLAS builds for NVForever GI-1.0 hardware ray_query when supported.
+        if world
+            .get_resource::<RenderDevice>()
+            .is_some_and(|d| d.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY))
+        {
+            slab_allocator.extra_buffer_usages |= BufferUsages::BLAS_INPUT;
+        }
 
         Self {
             slab_allocator,

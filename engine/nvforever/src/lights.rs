@@ -298,6 +298,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
+        crate::gi::set_hook_state(crate::gi::HookState::Failed);
         if gating {
             reflection_gate_failed();
         }
@@ -309,6 +310,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
+        crate::gi::set_hook_state(crate::gi::HookState::Failed);
         if gating {
             reflection_gate_failed();
         }
@@ -362,6 +364,15 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
             (patched, false)
         }
     };
+    // Hardware Two-Level GI-1.0 radiance cache (gi.rs): acts only under NVF_GI_RADIANCE.
+    let (patched, gi_hooked) = match crate::gi::hook_patched(&patched, physical) {
+        Some(hooked) => (hooked, true),
+        None => {
+            error!("{PBR_FUNCTIONS}: Two-Level GI-1.0 hook anchors not found; hardware RTGI lighting stays off");
+            crate::gi::set_hook_state(crate::gi::HookState::Failed);
+            (patched, false)
+        }
+    };
     // Subsurface scattering (part 6 of #3828's split, sss.rs): skin, eyes, hair and outfits,
     // after the bounce light's hook; it acts only under its shader defs.
     let patched = if nvf_assets::authored::sss_enabled() {
@@ -398,6 +409,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
+        crate::gi::set_hook_state(crate::gi::HookState::Failed);
         if gating {
             reflection_gate_failed();
         }
@@ -419,6 +431,10 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     if rtgi_hooked {
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Installed);
         info!("lights: RTGI volume hook installed");
+    }
+    if gi_hooked {
+        crate::gi::set_hook_state(crate::gi::HookState::Installed);
+        info!("lights: Two-Level GI-1.0 hook installed");
     }
     if gating {
         if gated {
@@ -1783,7 +1799,8 @@ mod tests {
         let sun = crate::sun_visibility::hook_patched(&display).expect("sun hook applies");
         let ao = crate::ssao_lighting::hook::hook_patched(&sun).expect("ambient occlusion hook applies");
         let bend = crate::bend_shadows::hook_patched(&ao, false).expect("bend shadows hook applies");
-        crate::rtgi_volume::hook_patched(&bend).expect("RTGI volume hook applies")
+        let rtgi = crate::rtgi_volume::hook_patched(&bend).expect("RTGI volume hook applies");
+        crate::gi::hook_patched(&rtgi, false).expect("GI hook applies")
     }
 
     /// The installer itself: the whole chain in its order stored and the bounce light's hook

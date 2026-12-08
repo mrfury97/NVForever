@@ -114,6 +114,8 @@ bitflags::bitflags! {
         const NVF_SKIN_ALBEDO                  = 1 << 21;
         // NVForever Bend screen-space shadows: binding 53 ([`NvfBendShadowsBindings`]).
         const NVF_BEND_SHADOWS                 = 1 << 22;
+        // NVForever Two-Level GI-1.0 radiance & sky visibility: bindings 54-55 ([`NvfGiBindings`]).
+        const NVF_GI_RADIANCE                  = 1 << 23;
     }
 }
 
@@ -223,6 +225,17 @@ pub struct NvfBendShadowsBindings {
     pub texture: TextureView,
 }
 
+/// NVForever Two-Level GI-1.0 radiance cache + sky visibility (nvforever `gi.rs`), at bindings
+/// 54 (uniform) and 55 (half-res `Rgba16Float` unfilterable 2D texture read with `textureLoad`:
+/// `.rgb` = multi-bounce indirect diffuse irradiance, `.a` = ray-traced sky visibility `0..1`).
+/// A view with it gets [`MeshPipelineViewLayoutKey::NVF_GI_RADIANCE`] and bindings 54-55, and
+/// its depth-writing pipelines `MeshPipelineKey::NVF_GI_RADIANCE` (`NVF_GI_RADIANCE`).
+#[derive(Component, Clone)]
+pub struct NvfGiBindings {
+    pub uniform: Buffer,
+    pub texture: TextureView,
+}
+
 impl MeshPipelineViewLayoutKey {
     /// Builds a unique label for each layout based on the flags
     pub fn label(&self) -> String {
@@ -325,6 +338,10 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         // NVForever Bend screen-space shadows.
         if value.contains(MeshPipelineKey::NVF_BEND_SHADOWS) {
             result |= MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS;
+        }
+        // NVForever Two-Level GI-1.0.
+        if value.contains(MeshPipelineKey::NVF_GI_RADIANCE) {
+            result |= MeshPipelineViewLayoutKey::NVF_GI_RADIANCE;
         }
 
         result
@@ -740,6 +757,16 @@ fn layout_entries(
             texture_2d(TextureSampleType::Float { filterable: false }),
         ),));
     }
+    // NVForever Two-Level GI-1.0 ([`NvfGiBindings`]).
+    if layout_key.contains(MeshPipelineViewLayoutKey::NVF_GI_RADIANCE) {
+        entries = entries.extend_with_indices((
+            (54, uniform_buffer_sized(false, None)),
+            (
+                55,
+                texture_2d(TextureSampleType::Float { filterable: false }),
+            ),
+        ));
+    }
 
     let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT);
     if layout_key.contains(MeshPipelineViewLayoutKey::ENVIRONMENT_MAP) {
@@ -917,6 +944,8 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&NvfSkinAlbedoBindings>,
             // NVForever Bend screen-space shadows.
             Option<&NvfBendShadowsBindings>,
+            // NVForever Two-Level GI-1.0.
+            Option<&NvfGiBindings>,
         ),
         Has<ExtractedAtmosphere>,
         (
@@ -995,6 +1024,7 @@ pub fn prepare_mesh_view_bind_groups(
                 nvf_rtgi_volume,
                 nvf_skin_albedo,
                 nvf_bend_shadows,
+                nvf_gi,
             ),
             has_atmosphere,
             (
@@ -1244,6 +1274,14 @@ pub fn prepare_mesh_view_bind_groups(
             if let Some(bend) = nvf_bend_shadows {
                 layout_key |= MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS;
                 entries = entries.extend_with_indices(((53, &bend.texture),));
+            }
+
+            // NVForever Two-Level GI-1.0: present exactly when `check_views_need_specialization`
+            // gave the view's pipelines `MeshPipelineKey::NVF_GI_RADIANCE`.
+            if let Some(gi) = nvf_gi {
+                layout_key |= MeshPipelineViewLayoutKey::NVF_GI_RADIANCE;
+                entries = entries
+                    .extend_with_indices(((54, gi.uniform.as_entire_binding()), (55, &gi.texture)));
             }
 
             let environment_map_bind_group_entries =

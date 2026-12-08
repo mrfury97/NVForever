@@ -185,6 +185,7 @@ impl Plugin for SsgiPlugin {
             .add_systems(
                 Core3d,
                 ssgi_pass
+                    .in_set(SsgiPassSet)
                     .in_set(Core3dSystems::EarlyPostProcess)
                     .after(crate::dlss::dlss_pass)
                     .after(crate::fsr::fsr_pass)
@@ -197,12 +198,13 @@ impl Plugin for SsgiPlugin {
 fn follow_ssgi(
     sky: Option<Res<crate::sky::SkyState>>,
     rtgi: Option<Res<crate::rtgi_volume::RtgiRequest>>,
+    gi_tuning: Option<Res<crate::gi::GiTuning>>,
     tuning: Option<Res<SsgiTuning>>,
     mut cams: Query<&mut ScreenSpaceGi, With<FlyCam>>,
 ) {
     let interior = sky.as_ref().is_some_and(|s| s.interior.is_some());
     let physical = nvf_assets::authored::physical_pbr();
-    let rtgi_active = crate::rtgi_volume::is_active(rtgi.as_deref());
+    let rtgi_active = crate::rtgi_volume::is_active(rtgi.as_deref()) || crate::gi::is_active(gi_tuning.as_deref());
     let (base_strength, base_radius) = effective_params(interior, physical, rtgi_active);
     let (s_mult, r_mult) = tuning.as_deref().map_or((1.0, 1.0), |t| (t.strength_scale, t.radius_scale));
     let want_strength = (base_strength * s_mult).clamp(0.0, 6.0);
@@ -311,6 +313,9 @@ struct SsgiViewResources {
 // The layouts and sampler are fixed by init_pipelines. The keys track all
 // per-view bindings, including the buffer identity rather than its contents.
 type DepthUniformKey = (TextureViewId, BufferId);
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SsgiPassSet;
 
 #[derive(Default)]
 struct SsgiBindGroupCache {
