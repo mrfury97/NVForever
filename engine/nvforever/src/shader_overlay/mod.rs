@@ -487,12 +487,16 @@ impl Plugin for ShaderOverlayPlugin {
             .and_then(|v| PageId::from_env(&v))
             .unwrap_or(PageId::Shadows);
 
-        if crate::dev_aids::var("NVF_GI_ENABLE")
+        if std::env::var("NVF_GI_ENABLE")
+            .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         {
             cfg.gi.enabled = true;
         }
-        if let Some(d) = crate::dev_aids::var("NVF_GI_DEBUG").and_then(|v| v.trim().parse::<u32>().ok()) {
+        if let Some(d) = std::env::var("NVF_GI_DEBUG")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
             cfg.gi.debug_view = d.min(5);
         }
         let mut state = ShaderOverlayState {

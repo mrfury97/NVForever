@@ -25,11 +25,10 @@ use bevy::render::camera::{ExtractedCamera, TemporalJitter};
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource::{
-    Buffer, BufferDescriptor, BufferUsages, Extent3d, ShaderType, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureUsages, UniformBuffer,
+    Buffer, BufferDescriptor, BufferUsages, Extent3d, ShaderType, Texture, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureView, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
-use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 
@@ -84,9 +83,11 @@ pub struct GiTuning {
 
 impl Default for GiTuning {
     fn default() -> Self {
-        let env_enable = crate::dev_aids::var("NVF_GI_ENABLE")
+        let env_enable = std::env::var("NVF_GI_ENABLE")
+            .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
-        let env_debug = crate::dev_aids::var("NVF_GI_DEBUG")
+        let env_debug = std::env::var("NVF_GI_DEBUG")
+            .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map_or(0, |d| d.min(5));
         Self {
@@ -181,6 +182,20 @@ struct GiLightingUniform {
     screen: Vec4,
 }
 
+/// Marker component placed in `ExtractSchedule` on the active `FlyCam` render entity
+/// so `gi_pass`, `gi_history_copy_pass`, and `prepare_gi_bindings` touch only world cameras
+/// (never auxiliary lamp-shadow views).
+#[derive(Component)]
+pub struct GiActiveView;
+
+/// Fallback `NvfGiBindings` attached during `ExtractSchedule` until `prepare_gi_bindings`
+/// writes the live per-view uniform and irradiance texture view.
+#[derive(Resource)]
+pub struct GiFallbackBinding {
+    pub uniform: Buffer,
+    pub texture: TextureView,
+}
+
 #[derive(Resource)]
 struct GiPipelines {
     prepare_layout: wgpu::BindGroupLayout,
@@ -198,7 +213,6 @@ struct GiPipelines {
     history_copy: wgpu::ComputePipeline,
     sharc_accum: Option<Buffer>,
     sharc_resolved: Option<Buffer>,
-    fallback_gi_view: bevy::render::render_resource::TextureView,
 }
 
 #[derive(Resource, Default)]
@@ -214,10 +228,10 @@ struct GiPerViewGpu {
     lighting_uniform: Option<UniformBuffer<GiLightingUniform>>,
     scene_uniform_buf: Option<Buffer>,
     scene_uniform_data: GiSceneUniform,
-    half_depth: [Option<CachedTexture>; 2],
-    half_normal: Option<CachedTexture>,
-    gi_irradiance: [Option<CachedTexture>; 2],
-    prev_hdr: Option<CachedTexture>,
+    half_depth: [Option<(Texture, TextureView)>; 2],
+    half_normal: Option<(Texture, TextureView)>,
+    gi_irradiance: [Option<(Texture, TextureView)>; 2],
+    prev_hdr: Option<(Texture, TextureView)>,
     probes_buf: Option<Buffer>,
     probe_count: u32,
 }
@@ -424,8 +438,18 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
         view_formats: &[],
     });
     let fallback_gi_view = fallback_tex.create_view(&Default::default());
+    let fallback_uniform = render_device.create_buffer(&BufferDescriptor {
+        label: Some("gi_fallback_uniform"),
+        size: std::mem::size_of::<GiLightingUniform>() as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
 
     commands.insert_resource(scene_gpu);
+    commands.insert_resource(GiFallbackBinding {
+        uniform: fallback_uniform,
+        texture: fallback_gi_view,
+    });
     commands.insert_resource(GiPipelines {
         prepare_layout: prepare_layout_single,
         probes_place_layout,
@@ -442,7 +466,6 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
         history_copy,
         sharc_accum: None,
         sharc_resolved: None,
-        fallback_gi_view,
     });
     // Store MSAA layout beside pipelines in resource below.
     commands.insert_resource(GiPrepareMsaaLayout(prepare_layout_msaa));
@@ -483,58 +506,59 @@ fn ensure_sharc_buffers(device: &RenderDevice, pipelines: &mut GiPipelines) {
 
 fn ensure_view_tex(
     device: &RenderDevice,
-    cache: &mut TextureCache,
-    slot: &mut Option<CachedTexture>,
+    slot: &mut Option<(Texture, TextureView)>,
     label: &'static str,
     size: UVec2,
     format: TextureFormat,
 ) {
-    if slot.as_ref().is_some_and(|t| t.texture.width() == size.x && t.texture.height() == size.y && t.texture.format() == format) {
+    if slot.as_ref().is_some_and(|(t, _)| t.width() == size.x && t.height() == size.y && t.format() == format) {
         return;
     }
-    *slot = Some(cache.get(
-        device,
-        TextureDescriptor {
-            label: Some(label),
-            size: Extent3d {
-                width: size.x.max(1),
-                height: size.y.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format,
-            usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
+    let tex = device.create_texture(&TextureDescriptor {
+        label: Some(label),
+        size: Extent3d {
+            width: size.x.max(1),
+            height: size.y.max(1),
+            depth_or_array_layers: 1,
         },
-    ));
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    *slot = Some((tex, view));
 }
 
-/// Allocate per-view GI buffers/textures only when GI is active, attach `NvfGiBindings`
-/// onto world camera views, and remove `NvfGiBindings` when GI is turned off.
+/// Allocate per-view GI buffers/textures strictly for `GiActiveView` world cameras and update
+/// `NvfGiBindings` in-place (the component itself is added/removed in `ExtractSchedule`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn prepare_gi_bindings(
-    mut commands: Commands,
     extracted: Res<GiExtractedScene>,
     scene_gpu: Option<Res<GiSceneGpu>>,
     mut pipelines: Option<ResMut<GiPipelines>>,
+    fallback: Option<Res<GiFallbackBinding>>,
     mut states: ResMut<GiViewStates>,
     mut history: ResMut<GiHistoryCache>,
-    mut tex_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
-    views: Query<(
-        Entity,
-        &ExtractedView,
-        Option<&ExtractedCamera>,
-        Option<&MainPassResolutionOverride>,
-        Option<&TemporalJitter>,
-        Option<&NvfGiBindings>,
-    )>,
+    mut views: Query<
+        (
+            Entity,
+            &ExtractedView,
+            Option<&ExtractedCamera>,
+            Option<&MainPassResolutionOverride>,
+            Option<&TemporalJitter>,
+            &mut NvfGiBindings,
+        ),
+        With<GiActiveView>,
+    >,
 ) {
     let Some(scene_gpu) = scene_gpu else { return };
     let Some(pipelines) = pipelines.as_deref_mut() else { return };
+    let Some(fallback) = fallback else { return };
 
     TELEMETRY_BLAS_COUNT.store(scene_gpu.blas_count() as u32, Ordering::Relaxed);
     TELEMETRY_TLAS_INSTANCES.store(scene_gpu.tlas_instance_count, Ordering::Relaxed);
@@ -547,18 +571,14 @@ fn prepare_gi_bindings(
         }
         states.0.clear();
         history.prev_view_proj.clear();
-        for (entity, .., existing) in &views {
-            if existing.is_some() {
-                commands.entity(entity).remove::<NvfGiBindings>();
-            }
-        }
         return;
     }
 
     ensure_sharc_buffers(&render_device, pipelines);
+    states.0.retain(|e, _| views.get(*e).is_ok());
+    history.prev_view_proj.retain(|e, _| views.get(*e).is_ok());
 
-    for (entity, view, cam, res_override, jitter, _) in &views {
-        // World cameras have clip_from_world; skip auxiliary / UI cameras without MainPass size.
+    for (entity, view, cam, res_override, jitter, mut bindings) in &mut views {
         let render_size = res_override
             .map(|r| r.0)
             .unwrap_or_else(|| UVec2::new(view.viewport.z.max(1), view.viewport.w.max(1)));
@@ -576,12 +596,12 @@ fn prepare_gi_bindings(
         st.half_size = half_size;
         st.probe_count = probe_count;
 
-        ensure_view_tex(&render_device, &mut tex_cache, &mut st.half_depth[0], "gi_half_depth_0", half_size, TextureFormat::R32Float);
-        ensure_view_tex(&render_device, &mut tex_cache, &mut st.half_depth[1], "gi_half_depth_1", half_size, TextureFormat::R32Float);
-        ensure_view_tex(&render_device, &mut tex_cache, &mut st.half_normal, "gi_half_normal", half_size, TextureFormat::Rgba16Float);
-        ensure_view_tex(&render_device, &mut tex_cache, &mut st.gi_irradiance[0], "gi_irradiance_0", half_size, TextureFormat::Rgba16Float);
-        ensure_view_tex(&render_device, &mut tex_cache, &mut st.gi_irradiance[1], "gi_irradiance_1", half_size, TextureFormat::Rgba16Float);
-        ensure_view_tex(&render_device, &mut tex_cache, &mut st.prev_hdr, "gi_prev_hdr", half_size, TextureFormat::Rgba16Float);
+        ensure_view_tex(&render_device, &mut st.half_depth[0], "gi_half_depth_0", half_size, TextureFormat::R32Float);
+        ensure_view_tex(&render_device, &mut st.half_depth[1], "gi_half_depth_1", half_size, TextureFormat::R32Float);
+        ensure_view_tex(&render_device, &mut st.half_normal, "gi_half_normal", half_size, TextureFormat::Rgba16Float);
+        ensure_view_tex(&render_device, &mut st.gi_irradiance[0], "gi_irradiance_0", half_size, TextureFormat::Rgba16Float);
+        ensure_view_tex(&render_device, &mut st.gi_irradiance[1], "gi_irradiance_1", half_size, TextureFormat::Rgba16Float);
+        ensure_view_tex(&render_device, &mut st.prev_hdr, "gi_prev_hdr", half_size, TextureFormat::Rgba16Float);
 
         let probe_bytes = (probe_count as u64 * 96).max(256).next_power_of_two();
         if st.probes_buf.as_ref().is_none_or(|b| b.size() < probe_bytes) {
@@ -648,7 +668,7 @@ fn prepare_gi_bindings(
                 extracted.bounce_strength,
                 extracted.sky_occlusion,
                 extracted.debug_view as f32,
-                1.0,
+                if scene_gpu.tlas_instance_count > 0 { 1.0 } else { 0.0 },
             ),
             screen: Vec4::new(
                 half_size.x as f32,
@@ -664,14 +684,12 @@ fn prepare_gi_bindings(
         let cur_idx = st.frame_pong;
         let tex_view = st.gi_irradiance[cur_idx]
             .as_ref()
-            .map(|t| t.default_view.clone())
-            .unwrap_or_else(|| pipelines.fallback_gi_view.clone());
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| fallback.texture.clone());
 
         if let Some(u_buf) = ub.buffer() {
-            commands.entity(entity).insert(NvfGiBindings {
-                uniform: u_buf.clone(),
-                texture: tex_view,
-            });
+            bindings.uniform = u_buf.clone();
+            bindings.texture = tex_view;
         }
     }
 }
@@ -685,7 +703,7 @@ fn bytemuck_scene_uniform(u: &GiSceneUniform) -> &[u8] {
 /// Prepare (half depth/normal) -> ProbesPlace -> Trace (RayQuery + SHaRC) -> HashResolve -> Resolve.
 #[allow(clippy::too_many_arguments)]
 fn gi_pass(
-    view: ViewQuery<(Entity, Option<&ViewPrepassTextures>)>,
+    view: ViewQuery<(Entity, Option<&ViewPrepassTextures>), With<GiActiveView>>,
     extracted: Res<GiExtractedScene>,
     scene_gpu: Option<Res<GiSceneGpu>>,
     pipelines: Option<Res<GiPipelines>>,
@@ -762,8 +780,8 @@ fn gi_pass(
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_only_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hd_cur.default_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&hn.default_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hd_cur.1) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&hn.1) },
         ],
     });
     let bg_place = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -771,8 +789,8 @@ fn gi_pass(
         layout: &pipelines.probes_place_layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.default_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.default_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.1) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.1) },
             wgpu::BindGroupEntry { binding: 3, resource: probes_buf.as_entire_binding() },
         ],
     });
@@ -787,8 +805,8 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 4, resource: probes_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: sharc_accum.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: sharc_resolved.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&prev_hdr.default_view) },
-            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&hd_prev.default_view) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&prev_hdr.1) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&hd_prev.1) },
         ],
     });
     let bg_hash = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -805,13 +823,13 @@ fn gi_pass(
         layout: &pipelines.resolve_layout,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.default_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.default_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.1) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.1) },
             wgpu::BindGroupEntry { binding: 3, resource: probes_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: sharc_resolved.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gi_prev.default_view) },
-            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&hd_prev.default_view) },
-            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&gi_cur.default_view) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gi_prev.1) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&hd_prev.1) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&gi_cur.1) },
         ],
     });
 
@@ -852,7 +870,7 @@ fn gi_pass(
 /// Post-MainPass compute pass capturing exposure-normalized half-res HDR color + depth
 /// so next frame's ray trace can read multi-bounce textured radiance on-screen.
 fn gi_history_copy_pass(
-    view: ViewQuery<(Entity, &ViewTarget)>,
+    view: ViewQuery<(Entity, &ViewTarget), With<GiActiveView>>,
     extracted: Res<GiExtractedScene>,
     scene_gpu: Option<Res<GiSceneGpu>>,
     pipelines: Option<Res<GiPipelines>>,
@@ -881,7 +899,7 @@ fn gi_history_copy_pass(
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(target.main_texture_view()) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&prev_hdr.default_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&prev_hdr.1) },
         ],
     });
 

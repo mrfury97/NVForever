@@ -1027,6 +1027,7 @@ pub(super) struct UiStructure {
     last_scale: f32,
     last_dropdown: Option<MenuDrop>,
     last_dirty_mask: u32,
+    last_gi_status: Option<(bool, bool, u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1948,11 +1949,16 @@ pub(super) fn update_overlay_ui(
         | ((state.page_dirty(PageId::WaterMisc) as u32) << 10);
 
     // 7. Structural rebuild ONLY when hosts exist and page/search/folders/dirty/open changed.
+    let gi_status_key = game_res
+        .9
+        .as_deref()
+        .map(|s| (s.active, s.ray_query_supported, s.blas_count, s.tlas_instances));
     let structure_dirty = !cache.last_open
         || cache.last_page != Some(state.active_page)
         || cache.last_search != state.search
         || cache.last_collapsed != state.collapsed_folders
-        || cache.last_dirty_mask != dirty_mask;
+        || cache.last_dirty_mask != dirty_mask
+        || (state.active_page == PageId::Status && cache.last_gi_status != gi_status_key);
 
     if structure_dirty {
         if let (Ok(sb), Ok(ct)) = (hosts.1.single(), hosts.2.single()) {
@@ -1982,6 +1988,7 @@ pub(super) fn update_overlay_ui(
             cache.last_search = state.search.clone();
             cache.last_collapsed = state.collapsed_folders;
             cache.last_dirty_mask = dirty_mask;
+            cache.last_gi_status = gi_status_key;
         }
     }
 

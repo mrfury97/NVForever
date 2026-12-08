@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::asset::{AssetId, Assets};
 use bevy::camera::visibility::{RenderLayers, ViewVisibility};
-use bevy::pbr::{MeshMaterial3d, StandardMaterial};
+use bevy::pbr::{MeshMaterial3d, NvfGiBindings, StandardMaterial};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::mesh::allocator::MeshAllocator;
@@ -18,6 +18,7 @@ use bevy::render::mesh::{RenderMesh, RenderMeshBufferInfo};
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferUsages, ShaderType, Tlas};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
+use bevy::render::sync_world::RenderEntity;
 use bevy::render::Extract;
 use nvf_assets::nif_material::NifMaterial;
 
@@ -158,39 +159,70 @@ type GiMeshQuery<'w, 's> = Query<
     (Without<SkyDome>, Without<CloudLayer>),
 >;
 
+type GiExtractWorld<'w> = (
+    Option<Res<'w, GiTuning>>,
+    Option<Res<'w, SkyState>>,
+    Option<Res<'w, GlobalAmbientLight>>,
+    Option<Res<'w, Assets<NifMaterial>>>,
+    Option<Res<'w, Assets<StandardMaterial>>>,
+    Option<Res<'w, Assets<TerrainMaterial>>>,
+);
+
 /// Extract ray-tracable world meshes, materials, sky/sun, and local lights for GI.
-/// When GI is disabled, clears any cached lists and does no work.
+/// Also manages `NvfGiBindings` & `GiActiveView` on the main `FlyCam` render entity in
+/// `ExtractSchedule` so `check_views_need_specialization` and `prepare_mesh_view_bind_groups`
+/// stay in sync.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_gi_scene(
     mut commands: Commands,
-    tuning: Extract<Option<Res<GiTuning>>>,
-    sky: Extract<Option<Res<SkyState>>>,
-    ambient: Extract<Option<Res<GlobalAmbientLight>>>,
-    cams: Extract<Query<&GlobalTransform, With<FlyCam>>>,
+    world_res: Extract<GiExtractWorld<'static>>,
+    cams: Extract<Query<(RenderEntity, &GlobalTransform), With<FlyCam>>>,
     suns: Extract<Query<(&DirectionalLight, &GlobalTransform), With<Sun>>>,
     points: Extract<Query<(&PointLight, &GlobalTransform, &ViewVisibility)>>,
     spots: Extract<Query<(&SpotLight, &GlobalTransform, &ViewVisibility)>>,
     meshes: Extract<GiMeshQuery<'static, 'static>>,
-    nif_mats: Extract<Option<Res<Assets<NifMaterial>>>>,
-    std_mats: Extract<Option<Res<Assets<StandardMaterial>>>>,
-    terrain_mats: Extract<Option<Res<Assets<TerrainMaterial>>>>,
+    scene_gpu: Option<Res<GiSceneGpu>>,
+    fallback: Option<Res<super::GiFallbackBinding>>,
+    bound: Query<Entity, With<NvfGiBindings>>,
     mut prev_instances: Local<Vec<ExtractedInstance>>,
     mut prev_lights: Local<Vec<GiLightGpu>>,
 ) {
+    let (tuning, sky, ambient, nif_mats, std_mats, terrain_mats) = &*world_res;
     let mut out = GiExtractedScene::default();
-    let Some(tuning) = tuning.as_deref() else {
+    let ray_query_ok = scene_gpu.as_ref().is_some_and(|g| g.ray_query_supported);
+    let Some(tuning) = tuning.as_deref().filter(|t| super::is_active(Some(t))) else {
+        for e in &bound {
+            commands.entity(e).remove::<(NvfGiBindings, super::GiActiveView)>();
+        }
         commands.insert_resource(out);
         return;
     };
-    if !super::is_active(Some(tuning)) || hardware_validation_tripped() {
+    if !ray_query_ok || hardware_validation_tripped() {
+        for e in &bound {
+            commands.entity(e).remove::<(NvfGiBindings, super::GiActiveView)>();
+        }
         commands.insert_resource(out);
         return;
     }
 
-    let Ok(cam_gt) = cams.single() else {
+    let Ok((cam_render_entity, cam_gt)) = cams.single() else {
+        for e in &bound {
+            commands.entity(e).remove::<(NvfGiBindings, super::GiActiveView)>();
+        }
         commands.insert_resource(out);
         return;
     };
+
+    commands.entity(cam_render_entity).insert(super::GiActiveView);
+    if bound.get(cam_render_entity).is_err() {
+        if let Some(fb) = fallback.as_deref() {
+            commands.entity(cam_render_entity).insert(NvfGiBindings {
+                uniform: fb.uniform.clone(),
+                texture: fb.texture.clone(),
+            });
+        }
+    }
+
     let cam_pos = cam_gt.translation();
     let physical = nvf_assets::authored::physical_pbr();
 
@@ -354,10 +386,8 @@ pub fn extract_gi_scene(
         ));
     }
 
-    if ranked_lights.len() > MAX_GI_LIGHTS {
-        ranked_lights.select_nth_unstable_by(MAX_GI_LIGHTS, |a, b| a.0.total_cmp(&b.0));
-        ranked_lights.truncate(MAX_GI_LIGHTS);
-    }
+    ranked_lights.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranked_lights.truncate(MAX_GI_LIGHTS);
     for (_, l) in ranked_lights {
         prev_lights.push(l);
     }
@@ -597,10 +627,14 @@ pub fn prepare_gi_scene(
 
     // Ensure fixed-capacity TLAS exists.
     if gpu.tlas.is_none() {
+        let mut tlas_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+        if vertex_return {
+            tlas_flags |= wgpu::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN;
+        }
         let tlas = wgpu_device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("gi_world_tlas"),
             max_instances: MAX_TLAS_INSTANCES as u32,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            flags: tlas_flags,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         gpu.tlas = Some(tlas);

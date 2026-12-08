@@ -433,7 +433,7 @@ fn eval_local_lights(hit_pos: vec3<f32>, hit_n: vec3<f32>, light_count: u32) -> 
             spot_atten = clamp((cos_a - l.dir_outer.w) / max(l.spot_params.x - l.dir_outer.w, 1e-4), 0.0, 1.0);
         }}
         let win = max(0.0, 1.0 - (d2 / r2) * (d2 / r2));
-        let atten = (win * win) / max(d2, 2500.0);
+        let atten = (win * win) / max(d2, 400.0);
         sum += l.color_type.xyz * (atten * spot_atten * ndl);
     }}
     return sum;
@@ -483,7 +483,7 @@ fn cs_main(
             rad = vec3<f32>(0.0);
         }} else {{
             if is_interior {{
-                sky_vis = smoothstep(140.0, 700.0, hit.t);
+                sky_vis = mix(0.35, 1.0, smoothstep(30.0, 320.0, hit.t));
             }} else {{
                 sky_vis = 0.0;
             }}
@@ -699,40 +699,40 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let uv = (vec2<f32>(coord) + 0.5) / max(u.dims.xy, vec2<f32>(1.0));
     let world_pos = reconstruct_world(uv, d, u.inv_view_proj);
     let cam_dist = length(world_pos - u.cam_pos.xyz);
-    let plane_sigma = max(cam_dist * 0.08, 18.0);
+    let plane_sigma = max(cam_dist * 0.14, 32.0);
     let cur_frame = u32(max(u.counts.z, 0.0));
 
     let cols = i32(max(u.counts.x, 1.0));
     let rows = i32(max(u.counts.y, 1.0));
-    let p_f = vec2<f32>(coord) / 8.0 - vec2<f32>(0.5);
-    let base_tile = vec2<i32>(floor(p_f));
-    let frac = clamp(p_f - vec2<f32>(base_tile), vec2<f32>(0.0), vec2<f32>(1.0));
+    let p_pos = vec2<f32>(coord) / 8.0;
+    let center_tile = vec2<i32>(floor(p_pos));
 
     var sum_rad = vec3<f32>(0.0);
     var sum_sky = 0.0;
     var sum_w = 0.0;
+    var min_nbr = vec3<f32>(1e9);
+    var max_nbr = vec3<f32>(0.0);
     var fallback_rad = vec3<f32>(0.0);
     var fallback_sky = 1.0;
     var best_fb_w = 0.0;
 
-    for (var dy = 0; dy <= 1; dy = dy + 1) {{
-        for (var dx = 0; dx <= 1; dx = dx + 1) {{
-            let tx = clamp(base_tile.x + dx, 0, cols - 1);
-            let ty = clamp(base_tile.y + dy, 0, rows - 1);
+    for (var dy = -1; dy <= 1; dy = dy + 1) {{
+        for (var dx = -1; dx <= 1; dx = dx + 1) {{
+            let tx = clamp(center_tile.x + dx, 0, cols - 1);
+            let ty = clamp(center_tile.y + dy, 0, rows - 1);
             let p_idx = u32(ty * cols + tx);
             let pr = probes[p_idx];
             if pr.pos_depth.w <= 1e-6 {{
                 continue;
             }}
-            let wx = select(1.0 - frac.x, frac.x, dx == 1);
-            let wy = select(1.0 - frac.y, frac.y, dy == 1);
-            let bil_w = wx * wy;
+            let delta = (vec2<f32>(center_tile + vec2<i32>(dx, dy)) + vec2<f32>(0.5)) - p_pos;
+            let gauss_w = exp(-0.55 * dot(delta, delta));
 
             let plane_dist = abs(dot(pr.pos_depth.xyz - world_pos, n));
             let w_plane = exp(-plane_dist / plane_sigma);
             let n_dot = max(dot(pr.normal_pixel.xyz, n), 0.0);
-            let w_norm = n_dot * n_dot * n_dot * n_dot;
-            let w = bil_w * w_plane * w_norm;
+            let w_norm = n_dot * n_dot;
+            let w = gauss_w * w_plane * w_norm;
 
             // Directional SH reconstruction (L0 + damped L1 toward fragment normal).
             let sh_rad = max(
@@ -742,8 +742,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             sum_rad += sh_rad * w;
             sum_sky += pr.sh0.a * w;
             sum_w += w;
+            min_nbr = min(min_nbr, sh_rad);
+            max_nbr = max(max_nbr, sh_rad);
 
-            let fb_w = bil_w * max(n_dot, 0.1);
+            let fb_w = gauss_w * max(n_dot, 0.1);
             if fb_w > best_fb_w {{
                 best_fb_w = fb_w;
                 fallback_rad = sh_rad;
@@ -764,9 +766,15 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let sc = sharc_lookup_resolve(world_pos, n, cur_frame);
         cur_rad = sc.rgb * 0.4;
         cur_sky = 1.0;
+        min_nbr = cur_rad;
+        max_nbr = cur_rad;
+    }}
+    if min_nbr.x > 1e8 {{
+        min_nbr = cur_rad;
+        max_nbr = cur_rad;
     }}
 
-    // Temporal reprojection + soft clamp.
+    // Temporal reprojection + 3x3 probe neighborhood AABB clamp.
     var out_rad = cur_rad;
     var out_sky = clamp(cur_sky, 0.0, 1.0);
     if u.cam_pos.w > 0.5 {{
@@ -779,7 +787,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 let pz = textureLoad(prev_depth, pc, 0).x;
                 if pz > 1e-6 && abs(p_ndc.z - pz) < max(0.02 * pz, 0.0006) {{
                     let hist = textureLoad(prev_gi, pc, 0);
-                    let hist_rad = clamp(hist.rgb, cur_rad * 0.25, max(cur_rad * 2.5, vec3<f32>(0.15)));
+                    let hist_rad = clamp(hist.rgb, min_nbr * 0.65, max(max_nbr * 1.35, vec3<f32>(0.02)));
                     let alpha = clamp(u.settings.y, 0.5, 0.95);
                     out_rad = mix(cur_rad, hist_rad, alpha);
                     out_sky = mix(out_sky, clamp(hist.a, 0.0, 1.0), alpha * 0.85);
