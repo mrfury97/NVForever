@@ -593,7 +593,7 @@ fn cs_main(
                         let pc = clamp(vec2<i32>(p_uv * vec2<f32>(pd_dim)), vec2<i32>(0), max(pd_dim - vec2<i32>(1), vec2<i32>(0)));
                         let pz = textureLoad(prev_depth, pc, 0).x;
                         if pz > 1e-6 && abs(ndc.z - pz) < max(0.025 * pz, 0.0008) {{
-                            screen_rad = clamp(textureLoad(prev_hdr, pc, 0).xyz, vec3<f32>(0.0), vec3<f32>(32.0));
+                            screen_rad = clamp(textureLoad(prev_hdr, pc, 0).xyz, vec3<f32>(0.0), vec3<f32>(16.0));
                             screen_hit_valid = true;
                         }}
                     }}
@@ -626,7 +626,7 @@ fn cs_main(
                     }}
 
                     let l_cnt = u32(max(u.counts.w, 0.0));
-                    let local_rad = select(vec3<f32>(0.0), eval_local_lights(hit_pos, hit_n, l_cnt), l_cnt > 0u);
+                    let local_rad = select(vec3<f32>(0.0), eval_local_lights(hit_pos, hit_n, l_cnt) * u.sky_horizon.w, l_cnt > 0u);
                     let sky_seed = mix(u.sky_horizon.xyz, u.sky_zenith.xyz, clamp(hit_n.y * 0.5 + 0.5, 0.0, 1.0)) * 0.35;
                     let incoming_bounce = max(sharc_hit.rgb * 0.72, sky_seed);
                     rad = emissive + albedo * (direct_sun + local_rad + incoming_bounce);
@@ -1019,7 +1019,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let key = sharc_quantize_key(world_pos, n, u.cam_pos.xyz, u.settings.z);
         let tint = probe_cell_color(key.x ^ key.y);
         let sc = sharc_lookup_resolve(world_pos, n, cur_frame);
-        let rad_tm = (sc.rgb * max(u.sky_horizon.w, 1e-4) * 1.5);
+        let rad_tm = sc.rgb * 1.5;
         let mapped = rad_tm / (vec3<f32>(1.0) + rad_tm);
         out_rad = mix(tint * 0.25, tint * (0.35 + mapped * 1.4), select(0.25, 1.0, sc.a > 0.5));
     }} else if dbg == 4u {{
@@ -1027,7 +1027,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let tile = vec2<i32>(coord) / 8;
         let t_idx = u32(clamp(tile.y, 0, rows - 1) * cols + clamp(tile.x, 0, cols - 1));
         let pr = probes[t_idx];
-        let rad_tm = pr.sh0.rgb * max(u.sky_horizon.w, 1e-4) * 2.0;
+        let rad_tm = pr.sh0.rgb * 2.0;
         let mapped = rad_tm / (vec3<f32>(1.0) + rad_tm);
         let lp = u32(max(pr.normal_pixel.w, 0.0) + 0.5);
         let px = tile * 8 + vec2<i32>(i32(lp & 7u), i32((lp >> 4u) & 7u));
@@ -1146,10 +1146,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let uv = (vec2<f32>(coord) + 0.5) / max(u.dims.xy, vec2<f32>(1.0));
     let src_c = clamp(vec2<i32>(uv * vec2<f32>(src_dim)), vec2<i32>(0), src_max);
     let exposed = textureLoad(scene_hdr, src_c, 0).rgb;
-    let exposure = max(u.sky_horizon.w, 1e-6);
-    let pre_exp = clamp(exposed / exposure, vec3<f32>(0.0), vec3<f32>(64.0));
+    let clamped = clamp(exposed, vec3<f32>(0.0), vec3<f32>(16.0));
 
-    textureStore(prev_hdr_out, coord, vec4<f32>(pre_exp, 1.0));
+    textureStore(prev_hdr_out, coord, vec4<f32>(clamped, 1.0));
 }}
 "#
     )

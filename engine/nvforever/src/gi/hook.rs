@@ -27,8 +27,9 @@ const PHYSICAL_GI_TEXT: &str = "    // NVForever Two-Level GI-1.0 (Physical PBR)
         let nvf_gi_val = nvf_gi_sample(in.frag_coord.xy);
         let nvf_gi_sky = mix(1.0, clamp(nvf_gi_val.a, 0.0, 1.0), nvf_gi_sky_occlusion());
         let nvf_gi_w = pow(max(nvf_weights.x, 0.0), 2.2);
+        let nvf_gi_pre = max(nvf_gi_val.rgb, vec3<f32>(0.0)) / max(view_bindings::view.exposure, 1e-6);
         indirect_light = indirect_light * nvf_gi_sky
-            + diffuse_color * max(nvf_gi_val.rgb, vec3<f32>(0.0)) * (nvf_gi_bounce_strength() * nvf_gi_w);
+            + diffuse_color * nvf_gi_pre * (nvf_gi_bounce_strength() * nvf_gi_w);
     }
 ";
 
@@ -38,8 +39,9 @@ const DISPLAY_GI_TEXT: &str = "    // NVForever Two-Level GI-1.0 (Display): modu
         let nvf_gi_val = nvf_gi_sample(in.frag_coord.xy);
         let nvf_gi_sky = mix(1.0, clamp(nvf_gi_val.a, 0.0, 1.0), nvf_gi_sky_occlusion());
         let nvf_gi_w = pow(max(nvf_weights.x, 0.0), 2.2);
+        let nvf_gi_pre = max(nvf_gi_val.rgb, vec3<f32>(0.0)) / max(view_bindings::view.exposure, 1e-6);
         indirect_light *= nvf_gi_sky;
-        direct_light += diffuse_color * max(nvf_gi_val.rgb, vec3<f32>(0.0)) * (nvf_gi_bounce_strength() * nvf_gi_w);
+        direct_light += diffuse_color * nvf_gi_pre * (nvf_gi_bounce_strength() * nvf_gi_w);
     }
 ";
 
@@ -52,7 +54,7 @@ const DEBUG_TEXT: &str = "    // NVForever Two-Level GI-1.0 debug visualizers (1
         let nvf_gi_dbg = nvf_gi_debug_mode();
         if nvf_gi_dbg == 1u {
             let nvf_gi_dbg_s = nvf_gi_sample(pbr_input.frag_coord.xy);
-            output_color = vec4<f32>(max(nvf_gi_dbg_s.rgb, vec3<f32>(0.0)) * view_bindings::view.exposure, output_color.a);
+            output_color = vec4<f32>(max(nvf_gi_dbg_s.rgb, vec3<f32>(0.0)), output_color.a);
         } else if nvf_gi_dbg == 3u || nvf_gi_dbg == 4u {
             let nvf_gi_dbg_s = nvf_gi_sample(pbr_input.frag_coord.xy);
             output_color = vec4<f32>(max(nvf_gi_dbg_s.rgb, vec3<f32>(0.0)), output_color.a);

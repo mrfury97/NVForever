@@ -688,7 +688,7 @@ fn prepare_gi_bindings(
             prev_view_proj: prev_vp.unwrap_or(clip_from_world),
             cam_pos: extracted.cam_pos.extend(if prev_vp.is_some() { 1.0 } else { 0.0 }),
             sun_dir: extracted.sun_dir.extend(if extracted.sun_enabled { 1.0 } else { 0.0 }),
-            sun_rad: extracted.sun_rad.extend(if extracted.physical_pbr { 1.0 } else { 0.0 }),
+            sun_rad: (extracted.sun_rad * exposure).extend(if extracted.physical_pbr { 1.0 } else { 0.0 }),
             sky_zenith: extracted.sky_zenith.extend(if extracted.is_interior { 1.0 } else { 0.0 }),
             sky_horizon: extracted.sky_horizon.extend(exposure),
             dims: Vec4::new(half_size.x as f32, half_size.y as f32, render_size.x as f32, render_size.y as f32),

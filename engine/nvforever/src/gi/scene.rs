@@ -330,16 +330,20 @@ pub fn extract_gi_scene(
             }
 
             let (albedo, emissive, roughness, metallic) = if let Some(m) = nif_h.and_then(|h| nif_assets.and_then(|a| a.get(&h.0))) {
+                let ew = m.base.emissive_exposure_weight.clamp(0.0, 1.0);
+                let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
                 (
                     color_to_linear_rgb(m.base.base_color),
-                    color_to_linear_rgb(Color::LinearRgba(m.base.emissive)),
+                    color_to_linear_rgb(Color::LinearRgba(m.base.emissive)) * e_scale,
                     m.base.perceptual_roughness.clamp(0.05, 1.0),
                     m.base.metallic.clamp(0.0, 1.0),
                 )
             } else if let Some(m) = std_h.and_then(|h| std_assets.and_then(|a| a.get(&h.0))) {
+                let ew = m.emissive_exposure_weight.clamp(0.0, 1.0);
+                let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
                 (
                     color_to_linear_rgb(m.base_color),
-                    color_to_linear_rgb(Color::LinearRgba(m.emissive)),
+                    color_to_linear_rgb(Color::LinearRgba(m.emissive)) * e_scale,
                     m.perceptual_roughness.clamp(0.05, 1.0),
                     m.metallic.clamp(0.0, 1.0),
                 )
