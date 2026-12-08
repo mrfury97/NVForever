@@ -1,13 +1,15 @@
 //! Runtime-compiled WGSL compute shaders for Two-Level Radiance Caching GI-1.0:
 //! 1. `prepare_wgsl(multisampled)` - Half-res depth downsample + edge-preserving world normal
-//! 2. `PROBES_PLACE_WGSL` - 8x8 half-res tile screen-probe placement
-//! 3. `trace_wgsl(vertex_return)` - Cosine-weighted probe ray trace + HW sun shadow + SHaRC accum
-//! 4. `HASH_RESOLVE_WGSL` - Lock-free SHaRC fixed-point resolve + 120-frame LRU eviction
-//! 5. `RESOLVE_WGSL` - Screen-probe L0/L1 SH + bilateral filter + temporal history + debug views
-//! 6. `HISTORY_COPY_WGSL` - Exposure-normalized half-res HDR history copy for multi-bounce
+//! 2. `probes_place_wgsl()` - 8x8 half-res tile placement + temporal probe reprojection
+//! 3. `trace_wgsl(vertex_return)` - Warp-packed ray trace + SHaRC skip + temporal probe accum
+//! 4. `hash_resolve_wgsl()` - Lock-free SHaRC fixed-point resolve + 120-frame LRU eviction
+//! 5. `probe_filter_wgsl()` - 3x3 bilateral probe-to-probe spatial filter
+//! 6. `resolve_wgsl()` - Seam-free C1 probe L0/L1 SH + bilinear temporal history + debug views
+//! 7. `denoise_wgsl()` - Separable 5-tap edge-stopping bilateral filter (H+V x 2)
+//! 8. `history_copy_wgsl()` - Exposure-normalized half-res HDR history copy for multi-bounce
 
-/// Number of slots in the Level-2 world-space SHaRC hash table (`2^20`, ~64 MB total across accum+resolved).
-pub const SHARC_CAPACITY: u32 = 1_048_576;
+/// Number of slots in the Level-2 world-space SHaRC hash table (`2^18`, ~16 MB total across accum+resolved).
+pub const SHARC_CAPACITY: u32 = 262_144;
 
 const COMMON_UNIFORMS: &str = r#"
 struct GiSceneUniform {
@@ -68,8 +70,8 @@ struct SharcResolved {
     _pad: u32,
 };
 
-const SHARC_CAPACITY: u32 = 1048576u;
-const SHARC_MASK: u32 = 1048575u;
+const SHARC_CAPACITY: u32 = 262144u;
+const SHARC_MASK: u32 = 262143u;
 const SHARC_SCALE: f32 = 1024.0;
 const PI: f32 = 3.14159265359;
 
@@ -234,7 +236,8 @@ pub fn probes_place_wgsl() -> String {
 @group(0) @binding(0) var<uniform> u: GiSceneUniform;
 @group(0) @binding(1) var half_depth: texture_2d<f32>;
 @group(0) @binding(2) var half_normal: texture_2d<f32>;
-@group(0) @binding(3) var<storage, read_write> probes: array<ScreenProbe>;
+@group(0) @binding(3) var<storage, read> probes_prev: array<ScreenProbe>;
+@group(0) @binding(4) var<storage, read_write> probes_cur: array<ScreenProbe>;
 
 var<workgroup> wg_best_score: atomic<u32>;
 
@@ -258,10 +261,10 @@ fn cs_main(
         valid = d > 1e-6;
     }}
 
-    // Slight frame-jittered target center within the 8x8 tile for temporal coverage.
+    // Tight 2x2 center jitter inside each 8x8 tile for stable temporal coverage.
     let frame = u32(max(u.counts.z, 0.0));
-    let jx = i32((pcg_hash(frame + wid.x * 17u) & 3u)) + 2;
-    let jy = i32((pcg_hash(frame * 7u + wid.y * 31u) & 3u)) + 2;
+    let jx = i32(pcg_hash(frame + wid.x * 17u) & 1u) + 3;
+    let jy = i32(pcg_hash(frame * 7u + wid.y * 31u) & 1u) + 3;
     let dist_score = u32(abs(i32(lid.x) - jx) + abs(i32(lid.y) - jy));
 
     if valid {{
@@ -271,17 +274,18 @@ fn cs_main(
     workgroupBarrier();
 
     let best = atomicLoad(&wg_best_score);
-    let cols = u32(max(u.counts.x, 1.0));
-    let probe_idx = wid.y * cols + wid.x;
+    let cols = i32(max(u.counts.x, 1.0));
+    let rows = i32(max(u.counts.y, 1.0));
+    let probe_idx = wid.y * u32(cols) + wid.x;
 
     if best == 0xFFFFFFFFu {{
         if lidx == 0u {{
-            probes[probe_idx].pos_depth = vec4<f32>(0.0);
-            probes[probe_idx].normal_pixel = vec4<f32>(0.0, 1.0, 0.0, 0.0);
-            probes[probe_idx].sh0 = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-            probes[probe_idx].sh_x = vec4<f32>(0.0);
-            probes[probe_idx].sh_y = vec4<f32>(0.0);
-            probes[probe_idx].sh_z = vec4<f32>(0.0);
+            probes_cur[probe_idx].pos_depth = vec4<f32>(0.0);
+            probes_cur[probe_idx].normal_pixel = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+            probes_cur[probe_idx].sh0 = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            probes_cur[probe_idx].sh_x = vec4<f32>(0.0);
+            probes_cur[probe_idx].sh_y = vec4<f32>(0.0);
+            probes_cur[probe_idx].sh_z = vec4<f32>(0.0);
         }}
         return;
     }}
@@ -291,14 +295,78 @@ fn cs_main(
         let n = oct_decode(oct);
         let uv = (vec2<f32>(p_coord) + 0.5) / max(u.dims.xy, vec2<f32>(1.0));
         let world_pos = reconstruct_world(uv, d, u.inv_view_proj);
-        let packed_px = f32((p_coord.x & 0xFFFFu) | ((p_coord.y & 0xFFFFu) << 16u));
+        let cam_dist = length(world_pos - u.cam_pos.xyz);
+        // Local offset inside tile fits in 0..119 (exact in f32, no >255 precision loss).
+        let packed_local = f32((lid.x & 7u) | ((lid.y & 7u) << 4u));
 
-        probes[probe_idx].pos_depth = vec4<f32>(world_pos, d);
-        probes[probe_idx].normal_pixel = vec4<f32>(n, packed_px);
-        probes[probe_idx].sh0 = vec4<f32>(0.0);
-        probes[probe_idx].sh_x = vec4<f32>(0.0);
-        probes[probe_idx].sh_y = vec4<f32>(0.0);
-        probes[probe_idx].sh_z = vec4<f32>(0.0);
+        // Reproject into previous frame's 3x3 probe neighborhood to retain temporal SH radiance.
+        var rep_sh0 = vec4<f32>(0.0);
+        var rep_shx = vec3<f32>(0.0);
+        var rep_shy = vec3<f32>(0.0);
+        var rep_shz = vec3<f32>(0.0);
+        var rep_hist = 0.0;
+        var sum_w = 0.0;
+
+        if u.cam_pos.w > 0.5 {{
+            let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
+            if prev_clip.w > 1e-4 {{
+                let p_ndc = prev_clip.xyz / prev_clip.w;
+                let p_uv = vec2<f32>(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5);
+                if p_uv.x > 0.002 && p_uv.x < 0.998 && p_uv.y > 0.002 && p_uv.y < 0.998 && p_ndc.z > 1e-5 {{
+                    let prev_px = p_uv * u.dims.xy;
+                    let pt = vec2<i32>(floor(prev_px / 8.0));
+                    let plane_sigma = max(cam_dist * 0.07, 22.0);
+                    let dist_sigma = max(cam_dist * 0.22, 88.0);
+                    for (var dy = -1; dy <= 1; dy = dy + 1) {{
+                        for (var dx = -1; dx <= 1; dx = dx + 1) {{
+                            let tx = clamp(pt.x + dx, 0, cols - 1);
+                            let ty = clamp(pt.y + dy, 0, rows - 1);
+                            let pr = probes_prev[u32(ty * cols + tx)];
+                            if pr.pos_depth.w <= 1e-6 || pr.sh_x.a <= 0.0 {{
+                                continue;
+                            }}
+                            let n_dot = dot(pr.normal_pixel.xyz, n);
+                            if n_dot < 0.72 {{
+                                continue;
+                            }}
+                            let delta_p = pr.pos_depth.xyz - world_pos;
+                            let plane_d = abs(dot(delta_p, n));
+                            let world_d = length(delta_p);
+                            let w_norm = n_dot * n_dot * n_dot * n_dot;
+                            let w = exp(-plane_d / plane_sigma) * exp(-world_d / dist_sigma) * w_norm;
+                            if w > 1e-5 {{
+                                rep_sh0 += pr.sh0 * w;
+                                rep_shx += pr.sh_x.rgb * w;
+                                rep_shy += pr.sh_y.rgb * w;
+                                rep_shz += pr.sh_z.rgb * w;
+                                rep_hist += pr.sh_x.a * w;
+                                sum_w += w;
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+        }}
+
+        var hist_frames = 0.0;
+        if sum_w > 1e-5 {{
+            let inv_w = 1.0 / sum_w;
+            rep_sh0 *= inv_w;
+            rep_shx *= inv_w;
+            rep_shy *= inv_w;
+            rep_shz *= inv_w;
+            hist_frames = clamp(rep_hist * inv_w, 0.0, 16.0);
+        }}
+
+        let ray_count = u32(max(u.settings.x, 1.0));
+        let should_trace = hist_frames < 2.0 || ray_count >= 32u || ((wid.x + wid.y + frame) & 1u) == 0u;
+
+        probes_cur[probe_idx].pos_depth = vec4<f32>(world_pos, d);
+        probes_cur[probe_idx].normal_pixel = vec4<f32>(n, packed_local);
+        probes_cur[probe_idx].sh0 = rep_sh0;
+        probes_cur[probe_idx].sh_x = vec4<f32>(rep_shx, hist_frames);
+        probes_cur[probe_idx].sh_y = vec4<f32>(rep_shy, 1.0);
+        probes_cur[probe_idx].sh_z = vec4<f32>(rep_shz, select(0.0, 1.0, should_trace));
     }}
 }}
 "#
@@ -366,17 +434,17 @@ fn cosine_hemisphere(u1: f32, u2: f32, n: vec3<f32>) -> vec3<f32> {{
     return normalize(t * x + b * y + n * z);
 }}
 
-fn sharc_lookup(pos: vec3<f32>, n: vec3<f32>, cur_frame: u32) -> vec3<f32> {{
+fn sharc_lookup_with_samples(pos: vec3<f32>, n: vec3<f32>, cur_frame: u32) -> vec4<f32> {{
     let key = sharc_quantize_key(pos, n, u.cam_pos.xyz, u.settings.z);
     let base = sharc_hash(key);
     for (var i = 0u; i < 4u; i = i + 1u) {{
         let slot = (base + i) & SHARC_MASK;
         let entry = sharc_resolved[slot];
         if entry.key_lo == key.x && entry.key_hi == key.y && (cur_frame - entry.last_frame) <= 120u {{
-            return vec3<f32>(entry.rad_r, entry.rad_g, entry.rad_b);
+            return vec4<f32>(entry.rad_r, entry.rad_g, entry.rad_b, f32(entry.samples));
         }}
     }}
-    return vec3<f32>(0.0);
+    return vec4<f32>(0.0);
 }}
 
 fn sharc_insert(pos: vec3<f32>, n: vec3<f32>, rad: vec3<f32>, cur_frame: u32) {{
@@ -447,11 +515,25 @@ fn cs_main(
     // Declare all ray queries at function scope, outside any loop or conditional block.
     {rq_decl}
 
-    let probe_idx = wid.x;
-    let probe = probes[probe_idx];
     let ray_count = clamp(u32(max(u.settings.x, 1.0)), 1u, 32u);
+    let probes_per_wg = max(32u / ray_count, 1u);
+    let local_probe = lidx / ray_count;
+    let ray_idx = lidx % ray_count;
+
+    // Same-parity packing: workgroups alternate even/odd probe columns so a full
+    // 32-thread warp stays busy (e.g. 4 probes x 8 rays = 32 active lanes) and can skip
+    // checkerboard inactive probes cleanly without losing occupancy.
+    let parity = wid.x & 1u;
+    let group_in_parity = wid.x >> 1u;
+    let col = (group_in_parity * probes_per_wg + local_probe) * 2u + parity;
+    let row = wid.y;
+    let cols = u32(max(u.counts.x, 1.0));
+    let rows = u32(max(u.counts.y, 1.0));
+    let in_bounds = col < cols && row < rows && local_probe < probes_per_wg;
+    let probe_idx = select(0u, row * cols + col, in_bounds);
+    let probe = probes[probe_idx];
     let cur_frame = u32(max(u.counts.z, 0.0));
-    let is_active = probe.pos_depth.w > 1e-6 && lidx < ray_count;
+    let is_active = in_bounds && probe.pos_depth.w > 1e-6 && probe.sh_z.a > 0.5;
 
     var rad = vec3<f32>(0.0);
     var sky_vis = 0.0;
@@ -465,8 +547,8 @@ fn cs_main(
         let ray_origin = origin_p + n * bias;
 
         // Stratified Fibonacci-like jitter per ray slot + temporal frame permutation.
-        var seed = pcg_hash(probe_idx * 97u + lidx * 193u + cur_frame * 1237u);
-        let u1 = (f32(lidx) + rand01(&seed)) / f32(ray_count);
+        var seed = pcg_hash(probe_idx * 97u + ray_idx * 193u + cur_frame * 1237u);
+        let u1 = (f32(ray_idx) + rand01(&seed)) / f32(ray_count);
         let u2 = rand01(&seed);
         ray_dir = cosine_hemisphere(u1, u2, n);
 
@@ -520,28 +602,37 @@ fn cs_main(
 
             if screen_hit_valid {{
                 rad = screen_rad;
-            }} else {{
-                // Analytical sun (with hardware shadow ray) + nearest local lights + Level-2 SHaRC multi-bounce.
-                var direct_sun = vec3<f32>(0.0);
-                let sun_dir = u.sun_dir.xyz;
-                if u.sun_dir.w > 0.5 && dot(hit_n, sun_dir) > 0.0 {{
-                    let sbias = clamp(hit.t * 0.004, 2.0, 24.0);
-                    rayQueryInitialize(&sq, world_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.5, 16000.0, hit_pos + hit_n * sbias, sun_dir));
-                    while rayQueryProceed(&sq) {{}}
-                    let shit = rayQueryGetCommittedIntersection(&sq);
-                    if shit.kind == RAY_QUERY_INTERSECTION_NONE {{
-                        direct_sun = u.sun_rad.xyz * max(dot(hit_n, sun_dir), 0.0);
-                    }}
+                if ((cur_frame + probe_idx + ray_idx) & 1u) == 0u {{
+                    sharc_insert(hit_pos, hit_n, rad, cur_frame);
                 }}
+            }} else {{
+                let sharc_hit = sharc_lookup_with_samples(hit_pos, hit_n, cur_frame);
+                let refresh_cache = ((cur_frame + probe_idx + ray_idx) & 3u) == 0u;
+                if sharc_hit.a >= 4.0 && !refresh_cache {{
+                    // Converged SHaRC cell: reuse cached world-space radiance and skip sun shadow ray.
+                    rad = sharc_hit.rgb;
+                }} else {{
+                    // Analytical sun (with hardware shadow ray) + nearest local lights + Level-2 SHaRC multi-bounce.
+                    var direct_sun = vec3<f32>(0.0);
+                    let sun_dir = u.sun_dir.xyz;
+                    if u.sun_dir.w > 0.5 && dot(hit_n, sun_dir) > 0.0 {{
+                        let sbias = clamp(hit.t * 0.004, 2.0, 24.0);
+                        rayQueryInitialize(&sq, world_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.5, 16000.0, hit_pos + hit_n * sbias, sun_dir));
+                        while rayQueryProceed(&sq) {{}}
+                        let shit = rayQueryGetCommittedIntersection(&sq);
+                        if shit.kind == RAY_QUERY_INTERSECTION_NONE {{
+                            direct_sun = u.sun_rad.xyz * max(dot(hit_n, sun_dir), 0.0);
+                        }}
+                    }}
 
-                let local_rad = eval_local_lights(hit_pos, hit_n, u32(max(u.counts.w, 0.0)));
-                let sharc_cached = sharc_lookup(hit_pos, hit_n, cur_frame);
-                let sky_seed = mix(u.sky_horizon.xyz, u.sky_zenith.xyz, clamp(hit_n.y * 0.5 + 0.5, 0.0, 1.0)) * 0.35;
-                let incoming_bounce = max(sharc_cached * 0.72, sky_seed);
-                rad = emissive + albedo * (direct_sun + local_rad + incoming_bounce);
+                    let l_cnt = u32(max(u.counts.w, 0.0));
+                    let local_rad = select(vec3<f32>(0.0), eval_local_lights(hit_pos, hit_n, l_cnt), l_cnt > 0u);
+                    let sky_seed = mix(u.sky_horizon.xyz, u.sky_zenith.xyz, clamp(hit_n.y * 0.5 + 0.5, 0.0, 1.0)) * 0.35;
+                    let incoming_bounce = max(sharc_hit.rgb * 0.72, sky_seed);
+                    rad = emissive + albedo * (direct_sun + local_rad + incoming_bounce);
+                    sharc_insert(hit_pos, hit_n, rad, cur_frame);
+                }}
             }}
-
-            sharc_insert(hit_pos, hit_n, rad, cur_frame);
         }}
     }}
 
@@ -558,23 +649,35 @@ fn cs_main(
     }}
     workgroupBarrier();
 
-    if lidx == 0u {{
+    if ray_idx == 0u && is_active {{
+        let base = local_probe * ray_count;
         var sum = vec4<f32>(0.0);
         var sx = vec3<f32>(0.0);
         var sy = vec3<f32>(0.0);
         var sz = vec3<f32>(0.0);
         for (var i = 0u; i < ray_count; i = i + 1u) {{
-            sum += wg_r[i];
-            sx += wg_shx[i];
-            sy += wg_shy[i];
-            sz += wg_shz[i];
+            let slot = base + i;
+            sum += wg_r[slot];
+            sx += wg_shx[slot];
+            sy += wg_shy[slot];
+            sz += wg_shz[slot];
         }}
         let inv_n = 1.0 / f32(ray_count);
         let mean = sum * inv_n;
-        probes[probe_idx].sh0 = mean;
-        probes[probe_idx].sh_x = vec4<f32>(sx * inv_n, 1.0);
-        probes[probe_idx].sh_y = vec4<f32>(sy * inv_n, 1.0);
-        probes[probe_idx].sh_z = vec4<f32>(sz * inv_n, 1.0);
+        let mean_x = sx * inv_n;
+        let mean_y = sy * inv_n;
+        let mean_z = sz * inv_n;
+
+        // Blend fresh ray estimate with reprojected probe history (accumulates smoothly across frames).
+        let hist = probe.sh_x.a;
+        let max_alpha = clamp(u.settings.y, 0.5, 0.95);
+        let w_new = select(max(1.0 / (hist + 1.0), 1.0 - max_alpha), 1.0, hist < 0.5);
+        let new_hist = min(hist + 1.0, 16.0);
+
+        probes[probe_idx].sh0 = mix(probe.sh0, mean, w_new);
+        probes[probe_idx].sh_x = vec4<f32>(mix(probe.sh_x.rgb, mean_x, w_new), new_hist);
+        probes[probe_idx].sh_y = vec4<f32>(mix(probe.sh_y.rgb, mean_y, w_new), 1.0);
+        probes[probe_idx].sh_z = vec4<f32>(mix(probe.sh_z.rgb, mean_z, w_new), 1.0);
     }}
 }}
 "#
@@ -634,13 +737,102 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         sharc_resolved[slot] = SharcResolved(0u, 0u, 0.0, 0.0, 0.0, 0u, 0u, 0u);
     }}
 
-    // Reset accumulation bucket for next frame.
-    atomicStore(&sharc_accum[slot].key_lo, 0u);
-    atomicStore(&sharc_accum[slot].key_hi, 0u);
-    atomicStore(&sharc_accum[slot].r_fp, 0u);
-    atomicStore(&sharc_accum[slot].g_fp, 0u);
-    atomicStore(&sharc_accum[slot].b_fp, 0u);
-    atomicStore(&sharc_accum[slot].count, 0u);
+    // Reset accumulation bucket only if touched this frame (avoids ~6M empty atomic stores).
+    if key_lo != 0u || key_hi != 0u || cnt > 0u {{
+        atomicStore(&sharc_accum[slot].key_lo, 0u);
+        atomicStore(&sharc_accum[slot].key_hi, 0u);
+        atomicStore(&sharc_accum[slot].r_fp, 0u);
+        atomicStore(&sharc_accum[slot].g_fp, 0u);
+        atomicStore(&sharc_accum[slot].b_fp, 0u);
+        atomicStore(&sharc_accum[slot].count, 0u);
+    }}
+}}
+"#
+    )
+}
+
+pub fn probe_filter_wgsl() -> String {
+    format!(
+        r#"{COMMON_UNIFORMS}
+
+@group(0) @binding(0) var<uniform> u: GiSceneUniform;
+@group(0) @binding(1) var<storage, read> probes_in: array<ScreenProbe>;
+@group(0) @binding(2) var<storage, read_write> probes_out: array<ScreenProbe>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let cols = i32(max(u.counts.x, 1.0));
+    let rows = i32(max(u.counts.y, 1.0));
+    if gid.x >= u32(cols) || gid.y >= u32(rows) {{
+        return;
+    }}
+    let cx = i32(gid.x);
+    let cy = i32(gid.y);
+    let idx = u32(cy * cols + cx);
+    let c = probes_in[idx];
+    if c.pos_depth.w <= 1e-6 {{
+        probes_out[idx] = c;
+        return;
+    }}
+
+    let cam_dist = length(c.pos_depth.xyz - u.cam_pos.xyz);
+    let plane_sigma = max(cam_dist * 0.06, 20.0);
+    let dist_sigma = max(cam_dist * 0.25, 100.0);
+    let nbr_scale = select(1.0, 0.55, c.sh_x.a >= 8.0);
+
+    var sum_sh0 = vec4<f32>(0.0);
+    var sum_shx = vec3<f32>(0.0);
+    var sum_shy = vec3<f32>(0.0);
+    var sum_shz = vec3<f32>(0.0);
+    var sum_w = 0.0;
+
+    for (var dy = -1; dy <= 1; dy = dy + 1) {{
+        for (var dx = -1; dx <= 1; dx = dx + 1) {{
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if nx < 0 || nx >= cols || ny < 0 || ny >= rows {{
+                continue;
+            }}
+            let nb = probes_in[u32(ny * cols + nx)];
+            if nb.pos_depth.w <= 1e-6 {{
+                continue;
+            }}
+
+            let is_center = dx == 0 && dy == 0;
+            let manhattan = abs(dx) + abs(dy);
+            let k_spatial = select(select(0.40, 0.65, manhattan == 1) * nbr_scale, 1.0, is_center);
+
+            let diff = nb.pos_depth.xyz - c.pos_depth.xyz;
+            let plane_dist = max(
+                abs(dot(diff, c.normal_pixel.xyz)),
+                abs(dot(-diff, nb.normal_pixel.xyz)),
+            );
+            let w_plane = exp(-plane_dist / plane_sigma);
+            let w_dist = exp(-length(diff) / dist_sigma);
+            let n_dot = max(dot(nb.normal_pixel.xyz, c.normal_pixel.xyz), 0.0);
+            let w_norm = n_dot * n_dot * n_dot * n_dot;
+            let conf = select(clamp(nb.sh_x.a / 4.0, 0.35, 1.0), 1.0, is_center);
+
+            let w = k_spatial * w_plane * w_dist * w_norm * conf;
+            if w > 1e-6 {{
+                sum_sh0 += nb.sh0 * w;
+                sum_shx += nb.sh_x.rgb * w;
+                sum_shy += nb.sh_y.rgb * w;
+                sum_shz += nb.sh_z.rgb * w;
+                sum_w += w;
+            }}
+        }}
+    }}
+
+    var out_probe = c;
+    if sum_w > 1e-6 {{
+        let inv_w = 1.0 / sum_w;
+        out_probe.sh0 = sum_sh0 * inv_w;
+        out_probe.sh_x = vec4<f32>(sum_shx * inv_w, c.sh_x.a);
+        out_probe.sh_y = vec4<f32>(sum_shy * inv_w, c.sh_y.a);
+        out_probe.sh_z = vec4<f32>(sum_shz * inv_w, c.sh_z.a);
+    }}
+    probes_out[idx] = out_probe;
 }}
 "#
     )
@@ -699,12 +891,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let uv = (vec2<f32>(coord) + 0.5) / max(u.dims.xy, vec2<f32>(1.0));
     let world_pos = reconstruct_world(uv, d, u.inv_view_proj);
     let cam_dist = length(world_pos - u.cam_pos.xyz);
-    let plane_sigma = max(cam_dist * 0.14, 32.0);
+    let plane_sigma = max(cam_dist * 0.10, 24.0);
+    let fb_plane_sigma = max(cam_dist * 0.30, 72.0);
     let cur_frame = u32(max(u.counts.z, 0.0));
 
     let cols = i32(max(u.counts.x, 1.0));
     let rows = i32(max(u.counts.y, 1.0));
-    let p_pos = vec2<f32>(coord) / 8.0;
+    let p_pos = (vec2<f32>(coord) + 0.5) / 8.0;
     let center_tile = vec2<i32>(floor(p_pos));
 
     var sum_rad = vec3<f32>(0.0);
@@ -726,13 +919,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 continue;
             }}
             let delta = (vec2<f32>(center_tile + vec2<i32>(dx, dy)) + vec2<f32>(0.5)) - p_pos;
-            let gauss_w = exp(-0.55 * dot(delta, delta));
+            // C1 continuous window reaching exact 0 at |delta| == 1.5 so tile borders stay seamless.
+            let wx = smoothstep(1.5, 0.0, abs(delta.x));
+            let wy = smoothstep(1.5, 0.0, abs(delta.y));
+            let spatial_w = wx * wy;
+            if spatial_w <= 1e-5 {{
+                continue;
+            }}
 
             let plane_dist = abs(dot(pr.pos_depth.xyz - world_pos, n));
             let w_plane = exp(-plane_dist / plane_sigma);
             let n_dot = max(dot(pr.normal_pixel.xyz, n), 0.0);
-            let w_norm = n_dot * n_dot;
-            let w = gauss_w * w_plane * w_norm;
+            let w_norm = n_dot * n_dot * n_dot;
+            let w = spatial_w * w_plane * w_norm;
 
             // Directional SH reconstruction (L0 + damped L1 toward fragment normal).
             let sh_rad = max(
@@ -745,7 +944,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             min_nbr = min(min_nbr, sh_rad);
             max_nbr = max(max_nbr, sh_rad);
 
-            let fb_w = gauss_w * max(n_dot, 0.1);
+            let fb_w = spatial_w * exp(-plane_dist / fb_plane_sigma) * max(n_dot, 0.15);
             if fb_w > best_fb_w {{
                 best_fb_w = fb_w;
                 fallback_rad = sh_rad;
@@ -774,7 +973,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         max_nbr = cur_rad;
     }}
 
-    // Temporal reprojection + 3x3 probe neighborhood AABB clamp.
+    // Depth-aware bilinear temporal reprojection + 3x3 probe neighborhood AABB clamp.
     var out_rad = cur_rad;
     var out_sky = clamp(cur_sky, 0.0, 1.0);
     if u.cam_pos.w > 0.5 {{
@@ -783,11 +982,29 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let p_ndc = prev_clip.xyz / prev_clip.w;
             let p_uv = vec2<f32>(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5);
             if p_uv.x > 0.005 && p_uv.x < 0.995 && p_uv.y > 0.005 && p_uv.y < 0.995 && p_ndc.z > 1e-5 {{
-                let pc = clamp(vec2<i32>(p_uv * vec2<f32>(half_dim)), vec2<i32>(0), vec2<i32>(half_dim) - vec2<i32>(1));
-                let pz = textureLoad(prev_depth, pc, 0).x;
-                if pz > 1e-6 && abs(p_ndc.z - pz) < max(0.02 * pz, 0.0006) {{
-                    let hist = textureLoad(prev_gi, pc, 0);
-                    let hist_rad = clamp(hist.rgb, min_nbr * 0.65, max(max_nbr * 1.35, vec3<f32>(0.02)));
+                let max_c = max(vec2<i32>(half_dim) - vec2<i32>(1), vec2<i32>(0));
+                let prev_px = p_uv * u.dims.xy - vec2<f32>(0.5);
+                let base_c = vec2<i32>(floor(prev_px));
+                let frac = clamp(prev_px - vec2<f32>(base_c), vec2<f32>(0.0), vec2<f32>(1.0));
+                let depth_tol = max(0.04 * p_ndc.z, 0.0015);
+
+                var h_sum = vec4<f32>(0.0);
+                var h_w = 0.0;
+                for (var oy = 0; oy <= 1; oy = oy + 1) {{
+                    for (var ox = 0; ox <= 1; ox = ox + 1) {{
+                        let tc = clamp(base_c + vec2<i32>(ox, oy), vec2<i32>(0), max_c);
+                        let pz = textureLoad(prev_depth, tc, 0).x;
+                        if pz > 1e-6 && abs(p_ndc.z - pz) < depth_tol {{
+                            let bw = select(1.0 - frac.x, frac.x, ox == 1) * select(1.0 - frac.y, frac.y, oy == 1);
+                            h_sum += textureLoad(prev_gi, tc, 0) * bw;
+                            h_w += bw;
+                        }}
+                    }}
+                }}
+
+                if h_w > 0.15 {{
+                    let hist = h_sum / h_w;
+                    let hist_rad = clamp(hist.rgb, min_nbr * 0.5, max(max_nbr * 1.5, cur_rad * 1.5 + vec3<f32>(0.03)));
                     let alpha = clamp(u.settings.y, 0.5, 0.95);
                     out_rad = mix(cur_rad, hist_rad, alpha);
                     out_sky = mix(out_sky, clamp(hist.a, 0.0, 1.0), alpha * 0.85);
@@ -812,14 +1029,98 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let pr = probes[t_idx];
         let rad_tm = pr.sh0.rgb * max(u.sky_horizon.w, 1e-4) * 2.0;
         let mapped = rad_tm / (vec3<f32>(1.0) + rad_tm);
-        let px_packed = u32(max(pr.normal_pixel.w, 0.0));
-        let px = vec2<i32>(i32(px_packed & 0xFFFFu), i32((px_packed >> 16u) & 0xFFFFu));
+        let lp = u32(max(pr.normal_pixel.w, 0.0) + 0.5);
+        let px = tile * 8 + vec2<i32>(i32(lp & 7u), i32((lp >> 4u) & 7u));
         let dist_px = abs(coord.x - px.x) + abs(coord.y - px.y);
         let dot_col = select(mapped, vec3<f32>(0.25, 0.95, 0.85), pr.pos_depth.w > 1e-6 && dist_px <= 1);
         out_rad = dot_col;
     }}
 
     textureStore(out_gi, coord, vec4<f32>(max(out_rad, vec3<f32>(0.0)), clamp(out_sky, 0.0, 1.0)));
+}}
+"#
+    )
+}
+
+pub fn denoise_wgsl() -> String {
+    format!(
+        r#"{COMMON_UNIFORMS}
+
+struct GiDenoiseParams {{
+    dir_step: vec4<i32>,
+}};
+
+@group(0) @binding(0) var<uniform> u: GiSceneUniform;
+@group(0) @binding(1) var<uniform> p: GiDenoiseParams;
+@group(0) @binding(2) var half_depth: texture_2d<f32>;
+@group(0) @binding(3) var half_normal: texture_2d<f32>;
+@group(0) @binding(4) var in_gi: texture_2d<f32>;
+@group(0) @binding(5) var out_gi: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let half_dim = vec2<u32>(u32(max(u.dims.x, 1.0)), u32(max(u.dims.y, 1.0)));
+    if gid.x >= half_dim.x || gid.y >= half_dim.y {{
+        return;
+    }}
+    let coord = vec2<i32>(gid.xy);
+    let max_c = max(vec2<i32>(half_dim) - vec2<i32>(1), vec2<i32>(0));
+    let d0 = textureLoad(half_depth, coord, 0).x;
+    let gi0 = textureLoad(in_gi, coord, 0);
+    if d0 <= 1e-6 {{
+        textureStore(out_gi, coord, gi0);
+        return;
+    }}
+
+    let inv_half = 1.0 / max(u.dims.xy, vec2<f32>(1.0));
+    let n0 = oct_decode(textureLoad(half_normal, coord, 0).xy);
+    let p0 = reconstruct_world((vec2<f32>(coord) + 0.5) * inv_half, d0, u.inv_view_proj);
+    let cam_dist = length(p0 - u.cam_pos.xyz);
+    let plane_sigma = max(cam_dist * 0.035, 8.0);
+    let lum0 = dot(gi0.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+
+    let k_weights = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
+    let step_vec = p.dir_step.xy * max(p.dir_step.z, 1);
+
+    var sum_rad = gi0.rgb * k_weights[2];
+    var sum_w_rad = k_weights[2];
+    var sum_sky = gi0.a * k_weights[2];
+    var sum_w_sky = k_weights[2];
+
+    for (var i = 0; i < 5; i = i + 1) {{
+        let k = i - 2;
+        if k == 0 {{
+            continue;
+        }}
+        let tc = clamp(coord + step_vec * k, vec2<i32>(0), max_c);
+        let dk = textureLoad(half_depth, tc, 0).x;
+        if dk <= 1e-6 {{
+            continue;
+        }}
+        let nk = oct_decode(textureLoad(half_normal, tc, 0).xy);
+        let pk = reconstruct_world((vec2<f32>(tc) + 0.5) * inv_half, dk, u.inv_view_proj);
+        let gik = textureLoad(in_gi, tc, 0);
+
+        let w_plane = exp(-abs(dot(pk - p0, n0)) / plane_sigma);
+        let n_dot = max(dot(nk, n0), 0.0);
+        let w_norm = n_dot * n_dot * n_dot * n_dot * n_dot * n_dot * n_dot * n_dot;
+        let kw = k_weights[i];
+        let w_geom = kw * w_plane * w_norm;
+
+        let lumk = dot(gik.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let lum_sigma = max(max(lum0, lumk) * 0.85, 0.15);
+        let w_lum = exp(-abs(lumk - lum0) / lum_sigma);
+
+        let w_rad = w_geom * w_lum;
+        sum_rad += gik.rgb * w_rad;
+        sum_w_rad += w_rad;
+        sum_sky += gik.a * w_geom;
+        sum_w_sky += w_geom;
+    }}
+
+    let final_rad = sum_rad / max(sum_w_rad, 1e-6);
+    let final_sky = sum_sky / max(sum_w_sky, 1e-6);
+    textureStore(out_gi, coord, vec4<f32>(max(final_rad, vec3<f32>(0.0)), clamp(final_sky, 0.0, 1.0)));
 }}
 "#
     )

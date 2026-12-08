@@ -4073,10 +4073,10 @@ fn debug_view_name(idx: usize) -> String {
 
 fn gi_quality_name(q: u32) -> &'static str {
     match q {
-        0 => "Low (4 rays/probe)",
-        1 => "Medium (8 rays/probe)",
-        2 => "High (16 rays/probe)",
-        _ => "Ultra (32 rays/probe)",
+        0 => "Low (4 rays, half-rate)",
+        1 => "Medium (8 rays, half-rate)",
+        2 => "High (16 rays, half-rate)",
+        _ => "Ultra (32 rays, full-rate)",
     }
 }
 

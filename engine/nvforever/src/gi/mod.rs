@@ -196,21 +196,33 @@ pub struct GiFallbackBinding {
     pub texture: TextureView,
 }
 
+/// GPU uniform layout matching `GiDenoiseParams` in `gi_lighting` denoise shader (`@group(0) @binding(1)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+#[repr(C)]
+struct GiDenoiseParams {
+    dir_step: IVec4,
+}
+
 #[derive(Resource)]
 struct GiPipelines {
     prepare_layout: wgpu::BindGroupLayout,
     probes_place_layout: wgpu::BindGroupLayout,
     trace_layout: Option<wgpu::BindGroupLayout>,
     hash_resolve_layout: wgpu::BindGroupLayout,
+    probe_filter_layout: wgpu::BindGroupLayout,
     resolve_layout: wgpu::BindGroupLayout,
+    denoise_layout: wgpu::BindGroupLayout,
     history_copy_layout: wgpu::BindGroupLayout,
     prepare_single: wgpu::ComputePipeline,
     prepare_msaa: wgpu::ComputePipeline,
     probes_place: wgpu::ComputePipeline,
     trace: Option<wgpu::ComputePipeline>,
     hash_resolve: wgpu::ComputePipeline,
+    probe_filter: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
+    denoise: wgpu::ComputePipeline,
     history_copy: wgpu::ComputePipeline,
+    denoise_param_bufs: [Buffer; 4],
     sharc_accum: Option<Buffer>,
     sharc_resolved: Option<Buffer>,
 }
@@ -231,8 +243,10 @@ struct GiPerViewGpu {
     half_depth: [Option<(Texture, TextureView)>; 2],
     half_normal: Option<(Texture, TextureView)>,
     gi_irradiance: [Option<(Texture, TextureView)>; 2],
+    gi_scratch: Option<(Texture, TextureView)>,
     prev_hdr: Option<(Texture, TextureView)>,
-    probes_buf: Option<Buffer>,
+    probes_raw: Option<Buffer>,
+    probes_filtered: [Option<Buffer>; 2],
     probe_count: u32,
 }
 
@@ -329,7 +343,7 @@ fn bgl_storage_tex(binding: u32, format: TextureFormat) -> wgpu::BindGroupLayout
     }
 }
 
-fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
+fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>, render_queue: Res<RenderQueue>) {
     let scene_gpu = GiSceneGpu::new(&render_device);
     let rq = scene_gpu.ray_query_supported;
     let vr = scene_gpu.vertex_return_supported;
@@ -363,12 +377,17 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
             bgl_uniform(0),
             bgl_tex_float(1),
             bgl_tex_float(2),
-            bgl_storage(3, false),
+            bgl_storage(3, true),
+            bgl_storage(4, false),
         ],
     });
     let hash_resolve_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gi_hash_resolve_layout"),
         entries: &[bgl_uniform(0), bgl_storage(1, false), bgl_storage(2, false)],
+    });
+    let probe_filter_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gi_probe_filter_layout"),
+        entries: &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
     });
     let resolve_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gi_resolve_layout"),
@@ -381,6 +400,17 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
             bgl_tex_float(5),
             bgl_tex_float(6),
             bgl_storage_tex(7, TextureFormat::Rgba16Float),
+        ],
+    });
+    let denoise_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gi_denoise_layout"),
+        entries: &[
+            bgl_uniform(0),
+            bgl_uniform(1),
+            bgl_tex_float(2),
+            bgl_tex_float(3),
+            bgl_tex_float(4),
+            bgl_storage_tex(5, TextureFormat::Rgba16Float),
         ],
     });
     let history_copy_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -396,8 +426,22 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
     let prepare_msaa = build_compute_pipeline(dev, "gi_prepare_msaa", &shaders::prepare_wgsl(true), &prepare_layout_msaa);
     let probes_place = build_compute_pipeline(dev, "gi_probes_place", &shaders::probes_place_wgsl(), &probes_place_layout);
     let hash_resolve = build_compute_pipeline(dev, "gi_hash_resolve", &shaders::hash_resolve_wgsl(), &hash_resolve_layout);
+    let probe_filter = build_compute_pipeline(dev, "gi_probe_filter", &shaders::probe_filter_wgsl(), &probe_filter_layout);
     let resolve = build_compute_pipeline(dev, "gi_resolve", &shaders::resolve_wgsl(), &resolve_layout);
+    let denoise = build_compute_pipeline(dev, "gi_denoise", &shaders::denoise_wgsl(), &denoise_layout);
     let history_copy = build_compute_pipeline(dev, "gi_history_copy", &shaders::history_copy_wgsl(), &history_copy_layout);
+
+    let make_denoise_buf = |dx: i32, dy: i32, step: i32| -> Buffer {
+        let mut ub = UniformBuffer::from(GiDenoiseParams { dir_step: IVec4::new(dx, dy, step, 0) });
+        ub.write_buffer(&render_device, &render_queue);
+        ub.buffer().expect("denoise param uniform buffer allocated").clone()
+    };
+    let denoise_param_bufs = [
+        make_denoise_buf(1, 0, 1),
+        make_denoise_buf(0, 1, 1),
+        make_denoise_buf(1, 0, 2),
+        make_denoise_buf(0, 1, 2),
+    ];
 
     // Note: keep both single & MSAA prepare layouts or note prepare_layout only differs in entry 1.
     // Wait: we used separate layouts above for prepare_single vs prepare_msaa — store prepare_layout for single and track msaa separately!
@@ -455,15 +499,20 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
         probes_place_layout,
         trace_layout,
         hash_resolve_layout,
+        probe_filter_layout,
         resolve_layout,
+        denoise_layout,
         history_copy_layout,
         prepare_single,
         prepare_msaa,
         probes_place,
         trace,
         hash_resolve,
+        probe_filter,
         resolve,
+        denoise,
         history_copy,
+        denoise_param_bufs,
         sharc_accum: None,
         sharc_resolved: None,
     });
@@ -502,6 +551,18 @@ fn ensure_sharc_buffers(device: &RenderDevice, pipelines: &mut GiPipelines) {
             mapped_at_creation: false,
         }));
     }
+}
+
+fn ensure_probe_buf(device: &RenderDevice, slot: &mut Option<Buffer>, label: &'static str, needed_bytes: u64) {
+    if slot.as_ref().is_some_and(|b| b.size() >= needed_bytes) {
+        return;
+    }
+    *slot = Some(device.create_buffer(&BufferDescriptor {
+        label: Some(label),
+        size: needed_bytes,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
 }
 
 fn ensure_view_tex(
@@ -601,17 +662,13 @@ fn prepare_gi_bindings(
         ensure_view_tex(&render_device, &mut st.half_normal, "gi_half_normal", half_size, TextureFormat::Rgba16Float);
         ensure_view_tex(&render_device, &mut st.gi_irradiance[0], "gi_irradiance_0", half_size, TextureFormat::Rgba16Float);
         ensure_view_tex(&render_device, &mut st.gi_irradiance[1], "gi_irradiance_1", half_size, TextureFormat::Rgba16Float);
+        ensure_view_tex(&render_device, &mut st.gi_scratch, "gi_irradiance_scratch", half_size, TextureFormat::Rgba16Float);
         ensure_view_tex(&render_device, &mut st.prev_hdr, "gi_prev_hdr", half_size, TextureFormat::Rgba16Float);
 
         let probe_bytes = (probe_count as u64 * 96).max(256).next_power_of_two();
-        if st.probes_buf.as_ref().is_none_or(|b| b.size() < probe_bytes) {
-            st.probes_buf = Some(render_device.create_buffer(&BufferDescriptor {
-                label: Some("gi_screen_probes"),
-                size: probe_bytes,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
+        ensure_probe_buf(&render_device, &mut st.probes_raw, "gi_probes_raw", probe_bytes);
+        ensure_probe_buf(&render_device, &mut st.probes_filtered[0], "gi_probes_filt_0", probe_bytes);
+        ensure_probe_buf(&render_device, &mut st.probes_filtered[1], "gi_probes_filt_1", probe_bytes);
 
         let mut clip_from_view = view.clip_from_view;
         if let Some(j) = jitter {
@@ -700,7 +757,8 @@ fn bytemuck_scene_uniform(u: &GiSceneUniform) -> &[u8] {
 }
 
 /// Core3d pre-MainPass compute graph:
-/// Prepare (half depth/normal) -> ProbesPlace -> Trace (RayQuery + SHaRC) -> HashResolve -> Resolve.
+/// Prepare -> ProbesPlace (with reprojection) -> Trace (warp-packed RayQuery + SHaRC) ->
+/// HashResolve -> ProbeFilter (3x3 probe bilateral) -> Resolve -> Denoise (H1/V1/H2/V2).
 #[allow(clippy::too_many_arguments)]
 fn gi_pass(
     view: ViewQuery<(Entity, Option<&ViewPrepassTextures>), With<GiActiveView>>,
@@ -745,8 +803,11 @@ fn gi_pass(
         Some(hn),
         Some(gi_cur),
         Some(gi_prev),
+        Some(gi_scratch),
         Some(prev_hdr),
-        Some(probes_buf),
+        Some(probes_raw),
+        Some(probes_filt_cur),
+        Some(probes_filt_prev),
     ) = (
         &st.scene_uniform_buf,
         &st.half_depth[cur_idx],
@@ -754,8 +815,11 @@ fn gi_pass(
         &st.half_normal,
         &st.gi_irradiance[cur_idx],
         &st.gi_irradiance[prev_idx],
+        &st.gi_scratch,
         &st.prev_hdr,
-        &st.probes_buf,
+        &st.probes_raw,
+        &st.probes_filtered[cur_idx],
+        &st.probes_filtered[prev_idx],
     )
     else {
         return;
@@ -791,7 +855,8 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.1) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.1) },
-            wgpu::BindGroupEntry { binding: 3, resource: probes_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: probes_filt_prev.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: probes_raw.as_entire_binding() },
         ],
     });
     let bg_trace = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -802,7 +867,7 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 1, resource: tlas.as_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: inst_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: light_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: probes_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: probes_raw.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: sharc_accum.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: sharc_resolved.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&prev_hdr.1) },
@@ -818,6 +883,15 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 2, resource: sharc_resolved.as_entire_binding() },
         ],
     });
+    let bg_probe_filter = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gi_bg_probe_filter"),
+        layout: &pipelines.probe_filter_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: probes_raw.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: probes_filt_cur.as_entire_binding() },
+        ],
+    });
     let bg_resolve = dev.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("gi_bg_resolve"),
         layout: &pipelines.resolve_layout,
@@ -825,7 +899,7 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hd_cur.1) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.1) },
-            wgpu::BindGroupEntry { binding: 3, resource: probes_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: probes_filt_cur.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: sharc_resolved.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gi_prev.1) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&hd_prev.1) },
@@ -833,10 +907,40 @@ fn gi_pass(
         ],
     });
 
+    let run_denoise = extracted.debug_view != 3 && extracted.debug_view != 4;
+    let denoise_bgs = if run_denoise {
+        let make_bg = |param_idx: usize, in_view: &TextureView, out_view: &TextureView| {
+            dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gi_bg_denoise"),
+                layout: &pipelines.denoise_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: su_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: pipelines.denoise_param_bufs[param_idx].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hd_cur.1) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&hn.1) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(in_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(out_view) },
+                ],
+            })
+        };
+        Some([
+            make_bg(0, &gi_cur.1, &gi_scratch.1),
+            make_bg(1, &gi_scratch.1, &gi_cur.1),
+            make_bg(2, &gi_cur.1, &gi_scratch.1),
+            make_bg(3, &gi_scratch.1, &gi_cur.1),
+        ])
+    } else {
+        None
+    };
+
     let wg_half_x = st.half_size.x.div_ceil(8);
     let wg_half_y = st.half_size.y.div_ceil(8);
     let probe_cols = st.half_size.x.div_ceil(8);
     let probe_rows = st.half_size.y.div_ceil(8);
+    let probes_per_wg = (32 / quality_ray_count(extracted.quality)).max(1);
+    let trace_wg_x = (probe_cols.div_ceil(2)).div_ceil(probes_per_wg) * 2;
+    let pf_wg_x = probe_cols.div_ceil(8);
+    let pf_wg_y = probe_rows.div_ceil(8);
 
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -853,15 +957,27 @@ fn gi_pass(
 
         pass.set_pipeline(trace_pipe);
         pass.set_bind_group(0, &bg_trace, &[]);
-        pass.dispatch_workgroups(st.probe_count, 1, 1);
+        pass.dispatch_workgroups(trace_wg_x, probe_rows, 1);
 
         pass.set_pipeline(&pipelines.hash_resolve);
         pass.set_bind_group(0, &bg_hash, &[]);
         pass.dispatch_workgroups(SHARC_CAPACITY.div_ceil(64), 1, 1);
 
+        pass.set_pipeline(&pipelines.probe_filter);
+        pass.set_bind_group(0, &bg_probe_filter, &[]);
+        pass.dispatch_workgroups(pf_wg_x, pf_wg_y, 1);
+
         pass.set_pipeline(&pipelines.resolve);
         pass.set_bind_group(0, &bg_resolve, &[]);
         pass.dispatch_workgroups(wg_half_x, wg_half_y, 1);
+
+        if let Some(bgs) = &denoise_bgs {
+            pass.set_pipeline(&pipelines.denoise);
+            for bg in bgs {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(wg_half_x, wg_half_y, 1);
+            }
+        }
     }
 
     span.end(encoder);

@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::asset::{AssetId, Assets};
+use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::{RenderLayers, ViewVisibility};
 use bevy::pbr::{MeshMaterial3d, NvfGiBindings, StandardMaterial};
 use bevy::platform::collections::HashMap;
@@ -33,7 +34,7 @@ pub const MAX_TLAS_INSTANCES: usize = 16_384;
 /// Maximum dynamic local point/spot lights extracted into the trace uniform/storage list.
 pub const MAX_GI_LIGHTS: usize = 128;
 /// World-space cutoff radius around the main camera for TLAS instance collection (game units).
-pub const MAX_INSTANCE_RANGE: f32 = 25_000.0;
+pub const MAX_INSTANCE_RANGE: f32 = 10_000.0;
 /// Cap on new BLAS builds per frame to prevent streaming hitches.
 const MAX_BLAS_BUILDS_PER_FRAME: usize = 64;
 
@@ -120,6 +121,7 @@ pub struct ExtractedInstance {
 #[derive(Resource, Default)]
 pub struct GiExtractedScene {
     pub enabled: bool,
+    pub instances_updated: bool,
     pub quality: u32,
     pub bounce_strength: f32,
     pub sky_occlusion: f32,
@@ -151,6 +153,7 @@ type GiMeshQuery<'w, 's> = Query<
         &'static Mesh3d,
         &'static GlobalTransform,
         &'static ViewVisibility,
+        Option<&'static Aabb>,
         Option<&'static RenderLayers>,
         Option<&'static MeshMaterial3d<NifMaterial>>,
         Option<&'static MeshMaterial3d<StandardMaterial>>,
@@ -186,11 +189,15 @@ pub fn extract_gi_scene(
     bound: Query<Entity, With<NvfGiBindings>>,
     mut prev_instances: Local<Vec<ExtractedInstance>>,
     mut prev_lights: Local<Vec<GiLightGpu>>,
+    mut extract_frame: Local<u64>,
+    mut last_extract_cam: Local<Vec3>,
+    mut was_enabled: Local<bool>,
 ) {
     let (tuning, sky, ambient, nif_mats, std_mats, terrain_mats) = &*world_res;
     let mut out = GiExtractedScene::default();
     let ray_query_ok = scene_gpu.as_ref().is_some_and(|g| g.ray_query_supported);
     let Some(tuning) = tuning.as_deref().filter(|t| super::is_active(Some(t))) else {
+        *was_enabled = false;
         for e in &bound {
             commands.entity(e).remove::<(NvfGiBindings, super::GiActiveView)>();
         }
@@ -198,6 +205,7 @@ pub fn extract_gi_scene(
         return;
     };
     if !ray_query_ok || hardware_validation_tripped() {
+        *was_enabled = false;
         for e in &bound {
             commands.entity(e).remove::<(NvfGiBindings, super::GiActiveView)>();
         }
@@ -206,6 +214,7 @@ pub fn extract_gi_scene(
     }
 
     let Ok((cam_render_entity, cam_gt)) = cams.single() else {
+        *was_enabled = false;
         for e in &bound {
             commands.entity(e).remove::<(NvfGiBindings, super::GiActiveView)>();
         }
@@ -273,72 +282,103 @@ pub fn extract_gi_scene(
         }
     }
 
-    // Collect nearest world-layer meshes within MAX_INSTANCE_RANGE.
-    let layer0 = RenderLayers::layer(0);
-    let max_dist_sq = MAX_INSTANCE_RANGE * MAX_INSTANCE_RANGE;
-    prev_instances.clear();
-    let nif_assets = nif_mats.as_deref();
-    let std_assets = std_mats.as_deref();
-    let ter_assets = terrain_mats.as_deref();
+    // Collect nearest world-layer meshes within MAX_INSTANCE_RANGE (throttled to every 4 frames,
+    // >128 unit camera move, startup, or while BLASes are still catching up).
+    let need_mesh_scan = !*was_enabled
+        || (*extract_frame).is_multiple_of(4)
+        || cam_pos.distance_squared(*last_extract_cam) > 128.0 * 128.0
+        || scene_gpu.as_ref().is_some_and(|g| g.has_pending_blases || g.tlas.is_none());
 
-    for (mesh3d, gt, vis, layers, nif_h, std_h, ter_h) in &meshes {
-        if !vis.get() && gt.translation().distance_squared(cam_pos) > 3000.0 * 3000.0 {
-            continue;
-        }
-        if let Some(l) = layers {
-            if !l.intersects(&layer0) {
+    let max_dist_sq = MAX_INSTANCE_RANGE * MAX_INSTANCE_RANGE;
+    if need_mesh_scan {
+        let layer0 = RenderLayers::layer(0);
+        prev_instances.clear();
+        let nif_assets = nif_mats.as_deref();
+        let std_assets = std_mats.as_deref();
+        let ter_assets = terrain_mats.as_deref();
+
+        for (mesh3d, gt, vis, aabb, layers, nif_h, std_h, ter_h) in &meshes {
+            if let Some(l) = layers {
+                if !l.intersects(&layer0) {
+                    continue;
+                }
+            }
+            let world_center = aabb.map_or_else(|| gt.translation(), |b| gt.transform_point(Vec3::from(b.center)));
+            let dist_sq = world_center.distance_squared(cam_pos);
+            if dist_sq > max_dist_sq || !dist_sq.is_finite() {
                 continue;
             }
-        }
-        let dist_sq = gt.translation().distance_squared(cam_pos);
-        if dist_sq > max_dist_sq || !dist_sq.is_finite() {
-            continue;
-        }
+            if !vis.get() && dist_sq > 3000.0 * 3000.0 {
+                continue;
+            }
+            if let Some(b) = aabb {
+                let af = gt.affine();
+                let max_scale = af
+                    .matrix3
+                    .x_axis
+                    .length_squared()
+                    .max(af.matrix3.y_axis.length_squared())
+                    .max(af.matrix3.z_axis.length_squared())
+                    .sqrt()
+                    .max(1e-4);
+                let radius = Vec3::from(b.half_extents).length() * max_scale;
+                if (radius < 18.0 && dist_sq > 1600.0 * 1600.0)
+                    || (radius < 48.0 && dist_sq > 4000.0 * 4000.0)
+                {
+                    continue;
+                }
+            }
 
-        let (albedo, emissive, roughness, metallic) = if let Some(m) = nif_h.and_then(|h| nif_assets.and_then(|a| a.get(&h.0))) {
-            (
-                color_to_linear_rgb(m.base.base_color),
-                color_to_linear_rgb(Color::LinearRgba(m.base.emissive)),
-                m.base.perceptual_roughness.clamp(0.05, 1.0),
-                m.base.metallic.clamp(0.0, 1.0),
-            )
-        } else if let Some(m) = std_h.and_then(|h| std_assets.and_then(|a| a.get(&h.0))) {
-            (
-                color_to_linear_rgb(m.base_color),
-                color_to_linear_rgb(Color::LinearRgba(m.emissive)),
-                m.perceptual_roughness.clamp(0.05, 1.0),
-                m.metallic.clamp(0.0, 1.0),
-            )
-        } else if let Some(m) = ter_h.and_then(|h| ter_assets.and_then(|a| a.get(&h.0))) {
-            let base = color_to_linear_rgb(m.base.base_color);
-            // Terrain quad base materials often hold white base_color while textures supply earth tone;
-            // bias pure-white terrain base down slightly toward neutral Mojave ground reflectance.
-            let tinted = if base.x > 0.92 && base.y > 0.92 && base.z > 0.92 {
-                Vec3::new(0.42, 0.36, 0.29)
+            let (albedo, emissive, roughness, metallic) = if let Some(m) = nif_h.and_then(|h| nif_assets.and_then(|a| a.get(&h.0))) {
+                (
+                    color_to_linear_rgb(m.base.base_color),
+                    color_to_linear_rgb(Color::LinearRgba(m.base.emissive)),
+                    m.base.perceptual_roughness.clamp(0.05, 1.0),
+                    m.base.metallic.clamp(0.0, 1.0),
+                )
+            } else if let Some(m) = std_h.and_then(|h| std_assets.and_then(|a| a.get(&h.0))) {
+                (
+                    color_to_linear_rgb(m.base_color),
+                    color_to_linear_rgb(Color::LinearRgba(m.emissive)),
+                    m.perceptual_roughness.clamp(0.05, 1.0),
+                    m.metallic.clamp(0.0, 1.0),
+                )
+            } else if let Some(m) = ter_h.and_then(|h| ter_assets.and_then(|a| a.get(&h.0))) {
+                let base = color_to_linear_rgb(m.base.base_color);
+                // Terrain quad base materials often hold white base_color while textures supply earth tone;
+                // bias pure-white terrain base down slightly toward neutral Mojave ground reflectance.
+                let tinted = if base.x > 0.92 && base.y > 0.92 && base.z > 0.92 {
+                    Vec3::new(0.42, 0.36, 0.29)
+                } else {
+                    base
+                };
+                (tinted, Vec3::ZERO, m.base.perceptual_roughness.clamp(0.2, 1.0), 0.0)
             } else {
-                base
+                (Vec3::splat(0.45), Vec3::ZERO, 0.75, 0.0)
             };
-            (tinted, Vec3::ZERO, m.base.perceptual_roughness.clamp(0.2, 1.0), 0.0)
-        } else {
-            (Vec3::splat(0.45), Vec3::ZERO, 0.75, 0.0)
-        };
 
-        prev_instances.push(ExtractedInstance {
-            mesh_id: mesh3d.0.id(),
-            transform: affine_to_row_major_3x4(gt),
-            dist_sq,
-            gpu: GiInstanceGpu {
-                albedo_roughness: albedo.clamp(Vec3::ZERO, Vec3::splat(1.0)).extend(roughness),
-                emissive_metallic: emissive.max(Vec3::ZERO).extend(metallic),
-            },
-        });
+            prev_instances.push(ExtractedInstance {
+                mesh_id: mesh3d.0.id(),
+                transform: affine_to_row_major_3x4(gt),
+                dist_sq,
+                gpu: GiInstanceGpu {
+                    albedo_roughness: albedo.clamp(Vec3::ZERO, Vec3::splat(1.0)).extend(roughness),
+                    emissive_metallic: emissive.max(Vec3::ZERO).extend(metallic),
+                },
+            });
+        }
+
+        if prev_instances.len() > MAX_TLAS_INSTANCES {
+            prev_instances.select_nth_unstable_by(MAX_TLAS_INSTANCES, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
+            prev_instances.truncate(MAX_TLAS_INSTANCES);
+        }
+        std::mem::swap(&mut out.instances, &mut prev_instances);
+        out.instances_updated = true;
+        *last_extract_cam = cam_pos;
     }
 
-    if prev_instances.len() > MAX_TLAS_INSTANCES {
-        prev_instances.select_nth_unstable_by(MAX_TLAS_INSTANCES, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
-        prev_instances.truncate(MAX_TLAS_INSTANCES);
-    }
-    std::mem::swap(&mut out.instances, &mut prev_instances);
+    *extract_frame = extract_frame.wrapping_add(1);
+    *was_enabled = true;
 
     // Collect up to MAX_GI_LIGHTS nearest active PointLight + SpotLight sources.
     prev_lights.clear();
@@ -417,6 +457,7 @@ pub struct GiSceneGpu {
     pub fallback_light_buffer: Buffer,
     pub vertex_return_supported: bool,
     pub ray_query_supported: bool,
+    pub has_pending_blases: bool,
     pub frame: u64,
 }
 
@@ -448,6 +489,7 @@ impl GiSceneGpu {
             fallback_light_buffer,
             vertex_return_supported,
             ray_query_supported,
+            has_pending_blases: false,
             frame: 0,
         }
     }
@@ -462,6 +504,7 @@ impl GiSceneGpu {
         self.tlas_instance_count = 0;
         self.instance_buffer = None;
         self.light_buffer = None;
+        self.has_pending_blases = false;
     }
 }
 
@@ -531,9 +574,31 @@ pub fn prepare_gi_scene(
         return;
     };
 
+    // Upload local light storage buffer every frame so moving lamps stay responsive even on TLAS-reuse frames.
+    let lights_slice: &[GiLightGpu] = if extracted.lights.is_empty() {
+        &[GiLightGpu::default()]
+    } else {
+        &extracted.lights
+    };
+    let light_bytes = bytemuck_light_bytes(lights_slice);
+    ensure_storage_buffer(&render_device, &mut gpu.light_buffer, "gi_lights", light_bytes.len() as u64);
+    if let Some(buf) = &gpu.light_buffer {
+        render_queue.write_buffer(buf, 0, light_bytes);
+    }
+
     // Invalidate any BLAS relocated when its MeshAllocator slab grew.
+    let mut displaced_any = false;
     for displaced in mesh_allocator.meshes_displaced_by_slab_growth() {
-        gpu.blases.remove(&displaced);
+        if gpu.blases.remove(&displaced).is_some() {
+            displaced_any = true;
+        }
+    }
+    if displaced_any && !extracted.instances_updated {
+        gpu.has_pending_blases = true;
+    }
+
+    if !extracted.instances_updated && gpu.tlas.is_some() {
+        return;
     }
 
     // Periodically prune stale BLAS entries no longer loaded in RenderAssets<RenderMesh>.
@@ -547,6 +612,7 @@ pub fn prepare_gi_scene(
 
     // Collect distinct meshes needed this frame that do not yet have an up-to-date BLAS.
     let mut pending_ids: Vec<AssetId<Mesh>> = Vec::new();
+    let mut has_remaining_pending = false;
     for inst in &extracted.instances {
         let id = inst.mesh_id;
         let Some(rm) = render_meshes.get(id) else { continue };
@@ -565,10 +631,17 @@ pub fn prepare_gi_scene(
             if let Some(c) = gpu.blases.get_mut(&id) {
                 c.last_seen_frame = frame;
             }
-        } else if pending_ids.len() < MAX_BLAS_BUILDS_PER_FRAME && !pending_ids.contains(&id) {
-            pending_ids.push(id);
+        } else if blas_geometry_valid(rm, vslice.range.start, islice.as_ref().map(|s| s.range.start)).is_some()
+            && !pending_ids.contains(&id)
+        {
+            if pending_ids.len() < MAX_BLAS_BUILDS_PER_FRAME {
+                pending_ids.push(id);
+            } else {
+                has_remaining_pending = true;
+            }
         }
     }
+    gpu.has_pending_blases = has_remaining_pending;
 
     // Build missing BLASes inside a validation error scope (no compaction, avoids wgpu-core 30 lock hazard).
     let scope = wgpu_device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -627,7 +700,7 @@ pub fn prepare_gi_scene(
 
     // Ensure fixed-capacity TLAS exists.
     if gpu.tlas.is_none() {
-        let mut tlas_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+        let mut tlas_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD;
         if vertex_return {
             tlas_flags |= wgpu::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN;
         }
@@ -665,22 +738,11 @@ pub fn prepare_gi_scene(
         }
     }
 
-    // Upload GiInstanceGpu and GiLightGpu storage buffers before TLAS dispatch.
+    // Upload GiInstanceGpu storage buffer before TLAS dispatch.
     let inst_bytes = bytemuck_instance_bytes(&instance_payload);
     ensure_storage_buffer(&render_device, &mut gpu.instance_buffer, "gi_instances", inst_bytes.len() as u64);
     if let Some(buf) = &gpu.instance_buffer {
         render_queue.write_buffer(buf, 0, inst_bytes);
-    }
-
-    let lights_slice: &[GiLightGpu] = if extracted.lights.is_empty() {
-        &[GiLightGpu::default()]
-    } else {
-        &extracted.lights
-    };
-    let light_bytes = bytemuck_light_bytes(lights_slice);
-    ensure_storage_buffer(&render_device, &mut gpu.light_buffer, "gi_lights", light_bytes.len() as u64);
-    if let Some(buf) = &gpu.light_buffer {
-        render_queue.write_buffer(buf, 0, light_bytes);
     }
 
     // Encode BLAS builds (for newly created BLASes this frame) and the TLAS rebuild.

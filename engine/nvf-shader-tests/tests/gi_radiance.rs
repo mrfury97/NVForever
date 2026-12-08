@@ -50,7 +50,9 @@ fn compute_shaders_validate_with_naga_ray_query() {
     validate_wgsl("trace_fallback", &production_gi_shaders::trace_wgsl(false), rq_caps);
     validate_wgsl("trace_vertex_return", &production_gi_shaders::trace_wgsl(true), vr_caps);
     validate_wgsl("hash_resolve", &production_gi_shaders::hash_resolve_wgsl(), base_caps);
+    validate_wgsl("probe_filter", &production_gi_shaders::probe_filter_wgsl(), base_caps);
     validate_wgsl("resolve", &production_gi_shaders::resolve_wgsl(), base_caps);
+    validate_wgsl("denoise", &production_gi_shaders::denoise_wgsl(), base_caps);
     validate_wgsl("history_copy", &production_gi_shaders::history_copy_wgsl(), base_caps);
 }
 
