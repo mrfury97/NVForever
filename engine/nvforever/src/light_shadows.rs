@@ -556,10 +556,27 @@ pub fn skeleton_key(joints: &[Entity]) -> u64 {
     bevy::platform::hash::FixedHasher.hash_one(joints)
 }
 
+/// Distance-scaled skeleton dirtying threshold (game units) so distant NPCs do not dirty
+/// point-light shadow cube maps on tiny idle breathing / micro-motion while close actors stay exact.
+pub fn skeleton_move_eps(cam_dist: f32) -> f32 {
+    if cam_dist <= 1000.0 {
+        MOVE_EPS
+    } else if cam_dist <= 2500.0 {
+        3.0
+    } else {
+        10.0
+    }
+}
+
+/// Whether any joint moved more than `eps` between two poses of a skeleton (or the skeleton changed).
+pub fn joints_moved_eps(last: &[Vec3], now: &[Vec3], eps: f32) -> bool {
+    last.len() != now.len() || last.iter().zip(now).any(|(a, b)| a.distance_squared(*b) > eps * eps)
+}
+
 /// Whether any joint moved more than [`MOVE_EPS`] between two poses of a skeleton (or the
 /// skeleton changed).
 pub fn joints_moved(last: &[Vec3], now: &[Vec3]) -> bool {
-    last.len() != now.len() || last.iter().zip(now).any(|(a, b)| a.distance_squared(*b) > MOVE_EPS * MOVE_EPS)
+    joints_moved_eps(last, now, MOVE_EPS)
 }
 
 /// A light's place in the frame's draws by how many frames its marked faces have waited:
@@ -714,6 +731,8 @@ struct LampState {
     /// renderer drew nothing ([`Pass::lost`]).
     drew: u8,
     drew_fresh: bool,
+    /// Last frame a dynamic-only shadow composite drew for this light.
+    last_dynamic_draw_frame: u64,
 }
 
 impl LampState {
@@ -1970,6 +1989,7 @@ fn shadow_lights(
             build_waits: 0,
             drew: 0,
             drew_fresh: false,
+            last_dynamic_draw_frame: 0,
         });
         // Its shadow fades out over the last stretch of the reach (not a transient's: it is
         // chosen within a shorter reach and lasts a moment).
@@ -2274,6 +2294,7 @@ fn shadow_lights(
         // The joints' box, grown by a limb's thickness [engineering choice].
         let box_sphere = |lo: Vec3, hi: Vec3| Sphere { center: ((lo + hi) * 0.5).into(), radius: (hi - lo).length() * 0.5 + 16.0 };
         let mut now: Vec<Vec3> = Vec::new();
+        let cam_at = at;
         for (mesh, skin, t, seen, rl) in &skinned {
             if !seen.get() || rl.is_some_and(|l| !l.intersects(&layers)) {
                 continue;
@@ -2307,7 +2328,8 @@ fn shadow_lights(
                 (lo, hi) = (lo.min(at), hi.max(at));
                 now.push(at);
             }
-            if now.is_empty() || !(recounted || changed && last.is_none_or(|l| joints_moved(&l.joints, &now))) {
+            let eps = cam_at.map_or(MOVE_EPS, |c| skeleton_move_eps(c.distance(root)));
+            if now.is_empty() || !(recounted || changed && last.is_none_or(|l| joints_moved_eps(&l.joints, &now, eps))) {
                 continue;
             }
             let old = last.map(|l| box_sphere(l.lo, l.hi));
@@ -2546,10 +2568,19 @@ fn shadow_lights(
         // Only a light the camera saw last frame (a transient: sees this frame) is drawn by
         // Bevy this frame.
         let budget = if l.transient { &mut transient_draws } else { &mut draws };
+        // Throttle pure dynamic-only composites on distant (>1500 u) settled lights to at most once every 3 frames.
+        let far_dynamic_cooldown = !hold_all
+            && !predraw
+            && !s.fresh
+            && !s.reslot
+            && s.static_dirty == 0
+            && s.pending == 0
+            && at.is_some_and(|c| c.distance(l.at) > 1500.0)
+            && frame.saturating_sub(s.last_dynamic_draw_frame) < 3;
         // A light that changed cube texture draws whatever the frame's draws: until it has,
         // its new cubes cast nothing.
-        let draw = if want != 0 && l.seen && takes_budget(budget, hold_all || predraw || s.reslot) { want } else { 0 };
-        s.waiting = if want != 0 && draw == 0 { s.waiting.saturating_add(1) } else { 0 };
+        let draw = if !far_dynamic_cooldown && want != 0 && l.seen && takes_budget(budget, hold_all || predraw || s.reslot) { want } else { 0 };
+        s.waiting = if !far_dynamic_cooldown && want != 0 && draw == 0 { s.waiting.saturating_add(1) } else { 0 };
         if s.waiting > 0 && l.seen {
             state.pass.waited += 1;
             state.pass.waited_longest = state.pass.waited_longest.max(s.waiting);
@@ -2595,6 +2626,9 @@ fn shadow_lights(
             s.dirty = (s.dirty & !draw) | quiet | (s.static_dirty & draw);
             (s.drew, s.drew_fresh) = (draw, s.fresh || s.reslot);
             (s.fresh, s.reslot) = (false, false);
+            if composite != 0 && to_static == 0 {
+                s.last_dynamic_draw_frame = frame;
+            }
             if draw == all {
                 s.at = l.at;
             }
@@ -3083,6 +3117,13 @@ mod tests {
         sway[1].x += MOVE_EPS * 0.5;
         assert!(!joints_moved(&pose, &sway), "under the threshold");
         assert!(joints_moved(&pose, &pose[..3]), "another skeleton");
+        assert_eq!(skeleton_move_eps(500.0), MOVE_EPS);
+        assert_eq!(skeleton_move_eps(1500.0), 3.0);
+        assert_eq!(skeleton_move_eps(3000.0), 10.0);
+        let mut mid = pose.clone();
+        mid[1].x += 2.0;
+        assert!(joints_moved_eps(&pose, &mid, skeleton_move_eps(500.0)));
+        assert!(!joints_moved_eps(&pose, &mid, skeleton_move_eps(1500.0)));
     }
 
     #[test]
@@ -3479,6 +3520,7 @@ mod tests {
             build_waits: 0,
             drew: 0,
             drew_fresh: false,
+            last_dynamic_draw_frame: 0,
         }
     }
 

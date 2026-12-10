@@ -74,6 +74,12 @@ pub struct DistantTrees {
     reading: HashMap<Grid, Task<Vec<Placed>>>,
     bases: HashMap<u32, Board>,
     drawn: HashMap<Grid, DrawnCell>,
+    /// Last seen [`crate::world::LoadedCellsGen`] for skipping idle fade passes.
+    loaded_gen: Option<u64>,
+    /// True while any exterior cell fades in/out so the fade-step loop runs until settled.
+    fades_active: bool,
+    /// True once every cell in `want` has been drawn and `reading` is empty.
+    all_want_drawn: bool,
     /// Trees drawn as distant billboards.
     pub count: usize,
 }
@@ -96,6 +102,8 @@ impl DistantTrees {
         self.centre = None;
         self.want.clear();
         self.reading.clear();
+        self.all_want_drawn = false;
+        self.fades_active = false;
         self.count = 0;
     }
 
@@ -274,6 +282,7 @@ pub fn update_distant_trees(
     mut materials: ResMut<Assets<BillboardMaterial>>,
     pace: Res<crate::stream_pace::StreamPace>,
     distances: Option<Res<DrawDistances>>,
+    loaded_gen: Option<Res<crate::world::LoadedCellsGen>>,
 ) {
     let (flag, far) = (lod.settings.trees, lod.settings.far);
     let dist = reach(flag, far, distances.map_or_else(|| start_part(flag, far), |d| d.trees));
@@ -290,9 +299,15 @@ pub fn update_distant_trees(
     let c = cell_of(g.x, g.y);
     if let Some(was) = trees.follow_reach(dist).filter(|was| *was > 0.0) {
         info!("distant trees: reach {was:.0} -> {dist:.0} units");
+        trees.all_want_drawn = false;
+    }
+    let gen_changed = loaded_gen.as_deref().is_none_or(|gen| trees.loaded_gen != Some(gen.0));
+    if let Some(gen) = loaded_gen.as_deref() {
+        trees.loaded_gen = Some(gen.0);
     }
     if trees.centre != Some(c) {
         trees.centre = Some(c);
+        trees.all_want_drawn = false;
         trees.want = cells_within(g.truncate(), dist);
         let keep: HashSet<Grid> = trees.want.iter().copied().collect();
         let gone: Vec<Grid> = trees.drawn.keys().filter(|g| !keep.contains(g)).copied().collect();
@@ -310,14 +325,21 @@ pub fn update_distant_trees(
         trees.reading.retain(|g, _| (g.0 - c.0).abs() <= r && (g.1 - c.1).abs() <= r);
     }
     // Fade steps of the drawn cells follow their cells (culled when fully drawn).
-    for (g, d) in trees.drawn.iter_mut() {
-        let k = fade::step(drawn.tree_level(*g));
-        if k != d.step {
-            d.step = k;
-            for &e in &d.entities {
-                commands.entity(e).insert(fade::complement(k));
+    let stream_fading = !drawn.streamer.fades.is_empty();
+    if stream_fading || trees.fades_active || gen_changed {
+        for (g, d) in trees.drawn.iter_mut() {
+            let k = fade::step(drawn.tree_level(*g));
+            if k != d.step {
+                d.step = k;
+                for &e in &d.entities {
+                    commands.entity(e).insert(fade::complement(k));
+                }
             }
         }
+        trees.fades_active = stream_fading;
+    }
+    if trees.all_want_drawn && trees.reading.is_empty() {
+        return;
     }
     // The cells' TREE references are read on the read pool, nearest first; a cell's cards
     // are built once its list is in.
@@ -336,7 +358,9 @@ pub fn update_distant_trees(
     let per_frame = pace.count(CELLS_PER_FRAME);
     let mut missing: Vec<Grid> = Vec::new();
     let on_read_threads = crate::stream_pace::on_read_threads();
+    let mut any_undrawn = false;
     for &g in trees.want.iter().filter(|g| !trees.drawn.contains_key(g)) {
+        any_undrawn = true;
         if !on_read_threads && missing.len() < per_frame {
             // As before: read here, within the frame's count.
             trees.cells.entry(g).or_insert_with(|| Arc::new(trees_of(world.lo, world.schema, world.index, &cell_refs(&world, g))));
@@ -354,6 +378,9 @@ pub fn update_distant_trees(
                 }
             }
         }
+    }
+    if !any_undrawn && trees.reading.is_empty() {
+        trees.all_want_drawn = true;
     }
     let _spending = (!missing.is_empty()).then(|| pace.spending());
     for g in missing {

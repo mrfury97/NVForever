@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::asset::{AssetId, Assets};
 use bevy::camera::primitives::Aabb;
-use bevy::camera::visibility::{RenderLayers, ViewVisibility};
+use bevy::camera::visibility::{InheritedVisibility, RenderLayers, ViewVisibility};
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::pbr::{MeshMaterial3d, NvfGiBindings, StandardMaterial};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -160,40 +161,374 @@ fn material_albedo(
     base: Color,
     tex: Option<&Handle<Image>>,
     textures: Option<&nvf_assets::TextureCache>,
-) -> Vec3 {
+) -> (Vec3, Option<AssetId<Image>>) {
     let mut rgb = color_to_linear_rgb(base);
+    let mut pending = None;
     if let (Some(h), Some(cache)) = (tex, textures) {
         if let Some(mean) = cache.mean_rgb(h.id()) {
             rgb *= Vec3::from_array(mean);
+        } else {
+            pending = Some(h.id());
         }
     }
-    rgb.clamp(Vec3::splat(0.03), Vec3::splat(0.95))
+    (rgb.clamp(Vec3::splat(0.03), Vec3::splat(0.95)), pending)
 }
 
-type GiMeshQuery<'w, 's> = Query<
-    'w,
-    's,
+/// Spatial bucket size (Bevy world units) for incremental GI scene lookup.
+const GI_CELL_SIZE: f32 = 4096.0;
+/// Minimum transform shift (units) before an already-cached entity bumps the GI scene revision.
+const GI_POS_MOVE_EPS_SQ: f32 = 4.0 * 4.0;
+
+#[inline]
+fn gi_cell_of(pos: Vec3) -> (i32, i32) {
     (
-        &'static Mesh3d,
-        &'static GlobalTransform,
-        &'static ViewVisibility,
-        Option<&'static Aabb>,
-        Option<&'static RenderLayers>,
-        Option<&'static MeshMaterial3d<NifMaterial>>,
-        Option<&'static MeshMaterial3d<StandardMaterial>>,
-        Option<&'static MeshMaterial3d<TerrainMaterial>>,
-    ),
-    (Without<SkyDome>, Without<CloudLayer>),
->;
+        (pos.x / GI_CELL_SIZE).floor() as i32,
+        (pos.z / GI_CELL_SIZE).floor() as i32,
+    )
+}
+
+#[inline]
+fn compute_world_center_and_radius(gt: &GlobalTransform, aabb: Option<&Aabb>) -> (Vec3, Option<f32>) {
+    let world_center = aabb.map_or_else(|| gt.translation(), |b| gt.transform_point(Vec3::from(b.center)));
+    let world_radius = aabb.map(|b| {
+        let af = gt.affine();
+        let max_scale = af
+            .matrix3
+            .x_axis
+            .length_squared()
+            .max(af.matrix3.y_axis.length_squared())
+            .max(af.matrix3.z_axis.length_squared())
+            .sqrt()
+            .max(1e-4);
+        Vec3::from(b.half_extents).length() * max_scale
+    });
+    (world_center, world_radius)
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedGiEntry {
+    pub mesh_id: AssetId<Mesh>,
+    pub world_center: Vec3,
+    pub world_radius: Option<f32>,
+    pub transform: [f32; 12],
+    pub gpu: GiInstanceGpu,
+    pub cell: (i32, i32),
+    pub is_far_candidate: bool,
+    pub pending_tex: Option<AssetId<Image>>,
+}
+
+/// Persistent main-world index of ray-tracable GI scene meshes, maintained incrementally via
+/// ECS change detection (`Added`/`Changed`/`RemovedComponents`) so `ExtractSchedule` never scans
+/// all world meshes every few frames.
+#[derive(Resource, Default)]
+pub struct GiSceneCache {
+    pub entries: EntityHashMap<CachedGiEntry>,
+    pub cells: HashMap<(i32, i32), Vec<Entity>>,
+    pub far_candidates: Vec<Entity>,
+    pub tex_pending: Vec<Entity>,
+    pub seeded: bool,
+    pub revision: u64,
+    frame: u64,
+}
+
+impl GiSceneCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cells.clear();
+        self.far_candidates.clear();
+        self.tex_pending.clear();
+        self.seeded = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn remove_from_bucket(bucket: &mut Vec<Entity>, e: Entity) {
+        if let Some(idx) = bucket.iter().position(|&x| x == e) {
+            bucket.swap_remove(idx);
+        }
+    }
+
+    fn remove_entity(&mut self, e: Entity) -> bool {
+        let Some(old) = self.entries.remove(&e) else {
+            return false;
+        };
+        if let Some(bucket) = self.cells.get_mut(&old.cell) {
+            Self::remove_from_bucket(bucket, e);
+            if bucket.is_empty() {
+                self.cells.remove(&old.cell);
+            }
+        }
+        if old.is_far_candidate {
+            Self::remove_from_bucket(&mut self.far_candidates, e);
+        }
+        if old.pending_tex.is_some() {
+            Self::remove_from_bucket(&mut self.tex_pending, e);
+        }
+        true
+    }
+
+    fn upsert_entry(&mut self, e: Entity, new: CachedGiEntry) -> bool {
+        let mut changed = false;
+        if let Some(old) = self.entries.get_mut(&e) {
+            if old.mesh_id != new.mesh_id || old.gpu != new.gpu {
+                changed = true;
+            } else if old.world_center.distance_squared(new.world_center) > GI_POS_MOVE_EPS_SQ {
+                changed = true;
+            }
+            if old.cell != new.cell {
+                let old_cell = old.cell;
+                if let Some(bucket) = self.cells.get_mut(&old_cell) {
+                    Self::remove_from_bucket(bucket, e);
+                    if bucket.is_empty() {
+                        self.cells.remove(&old_cell);
+                    }
+                }
+                self.cells.entry(new.cell).or_default().push(e);
+            }
+            if old.is_far_candidate != new.is_far_candidate {
+                if new.is_far_candidate {
+                    self.far_candidates.push(e);
+                } else {
+                    Self::remove_from_bucket(&mut self.far_candidates, e);
+                }
+            }
+            if old.pending_tex != new.pending_tex {
+                if old.pending_tex.is_none() && new.pending_tex.is_some() {
+                    self.tex_pending.push(e);
+                } else if old.pending_tex.is_some() && new.pending_tex.is_none() {
+                    Self::remove_from_bucket(&mut self.tex_pending, e);
+                }
+            }
+            *old = new;
+        } else {
+            self.cells.entry(new.cell).or_default().push(e);
+            if new.is_far_candidate {
+                self.far_candidates.push(e);
+            }
+            if new.pending_tex.is_some() {
+                self.tex_pending.push(e);
+            }
+            self.entries.insert(e, new);
+            changed = true;
+        }
+        changed
+    }
+}
+
+type GiCacheItem<'w, 's> = (
+    Entity,
+    &'static Mesh3d,
+    &'static GlobalTransform,
+    Option<&'static Aabb>,
+    Option<&'static RenderLayers>,
+    Option<&'static MeshMaterial3d<NifMaterial>>,
+    Option<&'static MeshMaterial3d<StandardMaterial>>,
+    Option<&'static MeshMaterial3d<TerrainMaterial>>,
+);
+
+type GiChangedFilter = Or<(
+    Added<Mesh3d>,
+    Changed<Mesh3d>,
+    Changed<GlobalTransform>,
+    Changed<MeshMaterial3d<NifMaterial>>,
+    Changed<MeshMaterial3d<StandardMaterial>>,
+    Changed<MeshMaterial3d<TerrainMaterial>>,
+    Changed<RenderLayers>,
+    Changed<Aabb>,
+)>;
+
+fn resolve_entry_material(
+    nif_h: Option<&MeshMaterial3d<NifMaterial>>,
+    std_h: Option<&MeshMaterial3d<StandardMaterial>>,
+    ter_h: Option<&MeshMaterial3d<TerrainMaterial>>,
+    nif_assets: Option<&Assets<NifMaterial>>,
+    std_assets: Option<&Assets<StandardMaterial>>,
+    ter_assets: Option<&Assets<TerrainMaterial>>,
+    textures: Option<&nvf_assets::TextureCache>,
+) -> (GiInstanceGpu, Option<AssetId<Image>>) {
+    let mut pending_tex = None;
+    let (albedo, emissive, roughness, metallic) = if let Some(m) = nif_h.and_then(|h| nif_assets.and_then(|a| a.get(&h.0))) {
+        let ew = m.base.emissive_exposure_weight.clamp(0.0, 1.0);
+        let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
+        let (alb, pend) = material_albedo(m.base.base_color, m.base.base_color_texture.as_ref(), textures);
+        pending_tex = pend;
+        (
+            alb,
+            color_to_linear_rgb(Color::LinearRgba(m.base.emissive)) * e_scale,
+            m.base.perceptual_roughness.clamp(0.05, 1.0),
+            m.base.metallic.clamp(0.0, 1.0),
+        )
+    } else if let Some(m) = std_h.and_then(|h| std_assets.and_then(|a| a.get(&h.0))) {
+        let ew = m.emissive_exposure_weight.clamp(0.0, 1.0);
+        let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
+        let (alb, pend) = material_albedo(m.base_color, m.base_color_texture.as_ref(), textures);
+        pending_tex = pend;
+        (
+            alb,
+            color_to_linear_rgb(Color::LinearRgba(m.emissive)) * e_scale,
+            m.perceptual_roughness.clamp(0.05, 1.0),
+            m.metallic.clamp(0.0, 1.0),
+        )
+    } else if let Some(m) = ter_h.and_then(|h| ter_assets.and_then(|a| a.get(&h.0))) {
+        let base = color_to_linear_rgb(m.base.base_color);
+        let tinted = if base.x > 0.92 && base.y > 0.92 && base.z > 0.92 {
+            Vec3::new(0.30, 0.23, 0.16)
+        } else {
+            base
+        };
+        (tinted, Vec3::ZERO, m.base.perceptual_roughness.clamp(0.2, 1.0), 0.0)
+    } else {
+        (Vec3::splat(0.45), Vec3::ZERO, 0.75, 0.0)
+    };
+    (
+        GiInstanceGpu {
+            albedo_roughness: albedo.clamp(Vec3::ZERO, Vec3::splat(1.0)).extend(roughness),
+            emissive_metallic: emissive.max(Vec3::ZERO).extend(metallic),
+        },
+        pending_tex,
+    )
+}
+
+/// Maintain `GiSceneCache` incrementally in `PostUpdate` after transform propagation.
+/// When GI is off, this clears once and returns immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn update_gi_scene_cache(
+    mut cache: ResMut<GiSceneCache>,
+    tuning: Option<Res<GiTuning>>,
+    mut removed: RemovedComponents<Mesh3d>,
+    all_meshes: Query<GiCacheItem<'static, 'static>, (Without<SkyDome>, Without<CloudLayer>)>,
+    changed_meshes: Query<GiCacheItem<'static, 'static>, (Without<SkyDome>, Without<CloudLayer>, GiChangedFilter)>,
+    changed_materials_only: Query<(), (Or<(Added<Mesh3d>, Changed<Mesh3d>, Changed<MeshMaterial3d<NifMaterial>>, Changed<MeshMaterial3d<StandardMaterial>>, Changed<MeshMaterial3d<TerrainMaterial>>)>,)>,
+    nif_mats: Option<Res<Assets<NifMaterial>>>,
+    std_mats: Option<Res<Assets<StandardMaterial>>>,
+    terrain_mats: Option<Res<Assets<TerrainMaterial>>>,
+    tex_cache: Option<Res<nvf_assets::TextureCache>>,
+) {
+    if !super::is_active(tuning.as_deref()) {
+        if cache.seeded || !cache.entries.is_empty() {
+            cache.clear();
+        }
+        let _ = removed.read().count();
+        return;
+    }
+
+    cache.frame = cache.frame.wrapping_add(1);
+    let layer0 = RenderLayers::layer(0);
+    let nif_assets = nif_mats.as_deref();
+    let std_assets = std_mats.as_deref();
+    let ter_assets = terrain_mats.as_deref();
+    let textures = tex_cache.as_deref();
+    let mut dirty = false;
+
+    for e in removed.read() {
+        if cache.remove_entity(e) {
+            dirty = true;
+        }
+    }
+
+    if !cache.seeded {
+        cache.entries.clear();
+        cache.cells.clear();
+        cache.far_candidates.clear();
+        cache.tex_pending.clear();
+        for (e, mesh3d, gt, aabb, layers, nif_h, std_h, ter_h) in &all_meshes {
+            if layers.is_some_and(|l| !l.intersects(&layer0)) {
+                continue;
+            }
+            let (world_center, world_radius) = compute_world_center_and_radius(gt, aabb);
+            if !world_center.is_finite() {
+                continue;
+            }
+            let (gpu, pending_tex) = resolve_entry_material(nif_h, std_h, ter_h, nif_assets, std_assets, ter_assets, textures);
+            let entry = CachedGiEntry {
+                mesh_id: mesh3d.0.id(),
+                world_center,
+                world_radius,
+                transform: affine_to_row_major_3x4(gt),
+                gpu,
+                cell: gi_cell_of(world_center),
+                is_far_candidate: world_radius.is_some_and(|r| r >= FAR_LOD_MIN_RADIUS),
+                pending_tex,
+            };
+            cache.upsert_entry(e, entry);
+        }
+        cache.seeded = true;
+        cache.revision = cache.revision.wrapping_add(1);
+        return;
+    }
+
+    for (e, mesh3d, gt, aabb, layers, nif_h, std_h, ter_h) in &changed_meshes {
+        if layers.is_some_and(|l| !l.intersects(&layer0)) {
+            if cache.remove_entity(e) {
+                dirty = true;
+            }
+            continue;
+        }
+        let (world_center, world_radius) = compute_world_center_and_radius(gt, aabb);
+        if !world_center.is_finite() {
+            continue;
+        }
+        let mat_changed = !cache.entries.contains_key(&e) || changed_materials_only.contains(e);
+        let (gpu, pending_tex) = if mat_changed {
+            resolve_entry_material(nif_h, std_h, ter_h, nif_assets, std_assets, ter_assets, textures)
+        } else {
+            let prev = &cache.entries[&e];
+            (prev.gpu, prev.pending_tex)
+        };
+        let entry = CachedGiEntry {
+            mesh_id: mesh3d.0.id(),
+            world_center,
+            world_radius,
+            transform: affine_to_row_major_3x4(gt),
+            gpu,
+            cell: gi_cell_of(world_center),
+            is_far_candidate: world_radius.is_some_and(|r| r >= FAR_LOD_MIN_RADIUS),
+            pending_tex,
+        };
+        if cache.upsert_entry(e, entry) {
+            dirty = true;
+        }
+    }
+
+    // Resolve streamed textures whose mean albedo was not ready yet on spawn frame.
+    if !cache.tex_pending.is_empty() && cache.frame.is_multiple_of(16) {
+        if let Some(textures) = textures {
+            let mut still_pending = Vec::new();
+            let pending_list = std::mem::take(&mut cache.tex_pending);
+            for e in pending_list {
+                let Some(entry) = cache.entries.get(&e) else { continue };
+                let Some(tex_id) = entry.pending_tex else { continue };
+                if textures.mean_rgb(tex_id).is_some() {
+                    if let Ok((_, _, _, _, _, nif_h, std_h, ter_h)) = all_meshes.get(e) {
+                        let (gpu, new_pending) = resolve_entry_material(nif_h, std_h, ter_h, nif_assets, std_assets, ter_assets, Some(textures));
+                        if let Some(entry_mut) = cache.entries.get_mut(&e) {
+                            if entry_mut.gpu != gpu {
+                                entry_mut.gpu = gpu;
+                                dirty = true;
+                            }
+                            entry_mut.pending_tex = new_pending;
+                            if new_pending.is_some() {
+                                still_pending.push(e);
+                            }
+                        }
+                    }
+                } else {
+                    still_pending.push(e);
+                }
+            }
+            cache.tex_pending = still_pending;
+        }
+    }
+
+    if dirty {
+        cache.revision = cache.revision.wrapping_add(1);
+    }
+}
 
 type GiExtractWorld<'w> = (
     Option<Res<'w, GiTuning>>,
     Option<Res<'w, SkyState>>,
     Option<Res<'w, GlobalAmbientLight>>,
-    Option<Res<'w, Assets<NifMaterial>>>,
-    Option<Res<'w, Assets<StandardMaterial>>>,
-    Option<Res<'w, Assets<TerrainMaterial>>>,
-    Option<Res<'w, nvf_assets::TextureCache>>,
+    Option<Res<'w, GiSceneCache>>,
 );
 
 /// Extract ray-tracable world meshes, materials, sky/sun, and local lights for GI.
@@ -208,7 +543,7 @@ pub fn extract_gi_scene(
     suns: Extract<Query<(&DirectionalLight, &GlobalTransform), With<Sun>>>,
     points: Extract<Query<(&PointLight, &GlobalTransform, &ViewVisibility)>>,
     spots: Extract<Query<(&SpotLight, &GlobalTransform, &ViewVisibility)>>,
-    meshes: Extract<GiMeshQuery<'static, 'static>>,
+    vis_q: Extract<Query<(&ViewVisibility, Option<&InheritedVisibility>)>>,
     scene_gpu: Option<Res<GiSceneGpu>>,
     fallback: Option<Res<super::GiFallbackBinding>>,
     bound: Query<Entity, With<NvfGiBindings>>,
@@ -216,9 +551,10 @@ pub fn extract_gi_scene(
     mut prev_lights: Local<Vec<GiLightGpu>>,
     mut extract_frame: Local<u64>,
     mut last_extract_cam: Local<Vec3>,
+    mut last_revision: Local<u64>,
     mut was_enabled: Local<bool>,
 ) {
-    let (tuning, sky, ambient, nif_mats, std_mats, terrain_mats, tex_cache) = &*world_res;
+    let (tuning, sky, ambient, cache) = &*world_res;
     let mut out = GiExtractedScene::default();
     let ray_query_ok = scene_gpu.as_ref().is_some_and(|g| g.ray_query_supported);
     let Some(tuning) = tuning.as_deref().filter(|t| super::is_active(Some(t))) else {
@@ -328,127 +664,101 @@ pub fn extract_gi_scene(
         }
     }
 
-    // Collect nearest world-layer meshes within MAX_INSTANCE_RANGE (+ large far-field LODs out to MAX_FAR_LOD_RANGE),
-    // throttled to every 4 frames, >128 unit camera move, startup, or while BLASes are still catching up.
-    let need_mesh_scan = !*was_enabled
-        || (*extract_frame).is_multiple_of(4)
-        || cam_pos.distance_squared(*last_extract_cam) > 128.0 * 128.0
-        || scene_gpu.as_ref().is_some_and(|g| g.has_pending_blases || g.tlas.is_none());
+    // Collect nearest world-layer meshes from `GiSceneCache` spatial buckets instead of scanning
+    // all entities every frame.
+    let cache_rev = cache.as_deref().map_or(0, |c| c.revision);
+    let cache_seeded = cache.as_deref().is_some_and(|c| c.seeded);
+    let need_mesh_scan = cache_seeded
+        && (!*was_enabled
+            || scene_gpu.as_ref().is_some_and(|g| g.has_pending_blases || g.tlas.is_none())
+            || cam_pos.distance_squared(*last_extract_cam) > 256.0 * 256.0
+            || ((*extract_frame).is_multiple_of(8) && cache_rev != *last_revision));
 
     let max_dist_sq = MAX_INSTANCE_RANGE * MAX_INSTANCE_RANGE;
     let max_far_dist_sq = MAX_FAR_LOD_RANGE * MAX_FAR_LOD_RANGE;
     if need_mesh_scan {
-        let layer0 = RenderLayers::layer(0);
-        prev_instances.clear();
-        let mut far_instances: Vec<ExtractedInstance> = Vec::new();
-        let nif_assets = nif_mats.as_deref();
-        let std_assets = std_mats.as_deref();
-        let ter_assets = terrain_mats.as_deref();
-        let textures = tex_cache.as_deref();
+        if let Some(cache) = cache.as_deref() {
+            prev_instances.clear();
+            let mut far_instances: Vec<ExtractedInstance> = Vec::new();
+            let mut seen_far: EntityHashSet = EntityHashSet::default();
+            let cam_cell = gi_cell_of(cam_pos);
+            let cell_rad = (MAX_INSTANCE_RANGE / GI_CELL_SIZE).ceil() as i32;
 
-        for (mesh3d, gt, vis, aabb, layers, nif_h, std_h, ter_h) in &meshes {
-            if let Some(l) = layers {
-                if !l.intersects(&layer0) {
-                    continue;
-                }
-            }
-            let world_center = aabb.map_or_else(|| gt.translation(), |b| gt.transform_point(Vec3::from(b.center)));
-            let dist_sq = world_center.distance_squared(cam_pos);
-            let limit_sq = if is_interior { max_dist_sq } else { max_far_dist_sq };
-            if dist_sq > limit_sq || !dist_sq.is_finite() {
-                continue;
-            }
-            let world_radius = aabb.map(|b| {
-                let af = gt.affine();
-                let max_scale = af
-                    .matrix3
-                    .x_axis
-                    .length_squared()
-                    .max(af.matrix3.y_axis.length_squared())
-                    .max(af.matrix3.z_axis.length_squared())
-                    .sqrt()
-                    .max(1e-4);
-                Vec3::from(b.half_extents).length() * max_scale
-            });
-            let is_far = dist_sq > max_dist_sq;
-            if is_far {
-                if !world_radius.is_some_and(|r| r >= FAR_LOD_MIN_RADIUS) {
-                    continue;
-                }
-            } else {
-                if !vis.get() && dist_sq > 3000.0 * 3000.0 {
-                    continue;
-                }
-                if let Some(radius) = world_radius {
-                    if (radius < 18.0 && dist_sq > 1600.0 * 1600.0)
-                        || (radius < 48.0 && dist_sq > 4000.0 * 4000.0)
-                    {
+            for dx in -cell_rad..=cell_rad {
+                for dz in -cell_rad..=cell_rad {
+                    let Some(bucket) = cache.cells.get(&(cam_cell.0 + dx, cam_cell.1 + dz)) else {
                         continue;
+                    };
+                    for &e in bucket {
+                        let Some(entry) = cache.entries.get(&e) else { continue };
+                        let dist_sq = entry.world_center.distance_squared(cam_pos);
+                        if dist_sq > max_dist_sq || !dist_sq.is_finite() {
+                            continue;
+                        }
+                        if let Ok((vis, inh)) = vis_q.get(e) {
+                            if inh.is_some_and(|i| !i.get()) {
+                                continue;
+                            }
+                            if !vis.get() && dist_sq > 3000.0 * 3000.0 {
+                                continue;
+                            }
+                        }
+                        if let Some(radius) = entry.world_radius {
+                            if (radius < 18.0 && dist_sq > 1600.0 * 1600.0)
+                                || (radius < 48.0 && dist_sq > 4000.0 * 4000.0)
+                            {
+                                continue;
+                            }
+                        }
+                        prev_instances.push(ExtractedInstance {
+                            mesh_id: entry.mesh_id,
+                            transform: entry.transform,
+                            dist_sq,
+                            gpu: entry.gpu,
+                        });
                     }
                 }
             }
 
-            let (albedo, emissive, roughness, metallic) = if let Some(m) = nif_h.and_then(|h| nif_assets.and_then(|a| a.get(&h.0))) {
-                let ew = m.base.emissive_exposure_weight.clamp(0.0, 1.0);
-                let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
-                (
-                    material_albedo(m.base.base_color, m.base.base_color_texture.as_ref(), textures),
-                    color_to_linear_rgb(Color::LinearRgba(m.base.emissive)) * e_scale,
-                    m.base.perceptual_roughness.clamp(0.05, 1.0),
-                    m.base.metallic.clamp(0.0, 1.0),
-                )
-            } else if let Some(m) = std_h.and_then(|h| std_assets.and_then(|a| a.get(&h.0))) {
-                let ew = m.emissive_exposure_weight.clamp(0.0, 1.0);
-                let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
-                (
-                    material_albedo(m.base_color, m.base_color_texture.as_ref(), textures),
-                    color_to_linear_rgb(Color::LinearRgba(m.emissive)) * e_scale,
-                    m.perceptual_roughness.clamp(0.05, 1.0),
-                    m.metallic.clamp(0.0, 1.0),
-                )
-            } else if let Some(m) = ter_h.and_then(|h| ter_assets.and_then(|a| a.get(&h.0))) {
-                let base = color_to_linear_rgb(m.base.base_color);
-                // Terrain quad base materials often hold white base_color while textures supply earth tone;
-                // tint un-textured terrain downward toward neutral Mojave soil reflectance.
-                let tinted = if base.x > 0.92 && base.y > 0.92 && base.z > 0.92 {
-                    Vec3::new(0.30, 0.23, 0.16)
-                } else {
-                    base
-                };
-                (tinted, Vec3::ZERO, m.base.perceptual_roughness.clamp(0.2, 1.0), 0.0)
-            } else {
-                (Vec3::splat(0.45), Vec3::ZERO, 0.75, 0.0)
-            };
-
-            let inst = ExtractedInstance {
-                mesh_id: mesh3d.0.id(),
-                transform: affine_to_row_major_3x4(gt),
-                dist_sq,
-                gpu: GiInstanceGpu {
-                    albedo_roughness: albedo.clamp(Vec3::ZERO, Vec3::splat(1.0)).extend(roughness),
-                    emissive_metallic: emissive.max(Vec3::ZERO).extend(metallic),
-                },
-            };
-            if is_far {
-                far_instances.push(inst);
-            } else {
-                prev_instances.push(inst);
+            if !is_interior {
+                for &e in &cache.far_candidates {
+                    if !seen_far.insert(e) {
+                        continue;
+                    }
+                    let Some(entry) = cache.entries.get(&e) else { continue };
+                    let dist_sq = entry.world_center.distance_squared(cam_pos);
+                    if dist_sq <= max_dist_sq || dist_sq > max_far_dist_sq || !dist_sq.is_finite() {
+                        continue;
+                    }
+                    if let Ok((_, inh)) = vis_q.get(e) {
+                        if inh.is_some_and(|i| !i.get()) {
+                            continue;
+                        }
+                    }
+                    far_instances.push(ExtractedInstance {
+                        mesh_id: entry.mesh_id,
+                        transform: entry.transform,
+                        dist_sq,
+                        gpu: entry.gpu,
+                    });
+                }
             }
-        }
 
-        if far_instances.len() > MAX_FAR_LOD_INSTANCES {
-            far_instances.select_nth_unstable_by(MAX_FAR_LOD_INSTANCES, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
-            far_instances.truncate(MAX_FAR_LOD_INSTANCES);
+            if far_instances.len() > MAX_FAR_LOD_INSTANCES {
+                far_instances.select_nth_unstable_by(MAX_FAR_LOD_INSTANCES, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
+                far_instances.truncate(MAX_FAR_LOD_INSTANCES);
+            }
+            let near_cap = MAX_TLAS_INSTANCES.saturating_sub(far_instances.len());
+            if prev_instances.len() > near_cap {
+                prev_instances.select_nth_unstable_by(near_cap, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
+                prev_instances.truncate(near_cap);
+            }
+            prev_instances.extend(far_instances);
+            std::mem::swap(&mut out.instances, &mut prev_instances);
+            out.instances_updated = true;
+            *last_extract_cam = cam_pos;
+            *last_revision = cache_rev;
         }
-        let near_cap = MAX_TLAS_INSTANCES.saturating_sub(far_instances.len());
-        if prev_instances.len() > near_cap {
-            prev_instances.select_nth_unstable_by(near_cap, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
-            prev_instances.truncate(near_cap);
-        }
-        prev_instances.extend(far_instances);
-        std::mem::swap(&mut out.instances, &mut prev_instances);
-        out.instances_updated = true;
-        *last_extract_cam = cam_pos;
     }
 
     *extract_frame = extract_frame.wrapping_add(1);
@@ -911,5 +1221,41 @@ mod tests {
         assert_eq!(std::mem::size_of::<GiInstanceGpu>(), 32);
         assert_eq!(std::mem::size_of::<GiLightGpu>(), 64);
         assert_eq!(std::mem::size_of::<GiSceneUniform>() % 16, 0);
+    }
+
+    #[test]
+    fn gi_scene_cache_tracks_upsert_move_and_remove() {
+        let mut cache = GiSceneCache::default();
+        let e_near = Entity::from_raw_u32(1).unwrap();
+        let e_far = Entity::from_raw_u32(2).unwrap();
+        let mk_entry = |pos: Vec3, radius: Option<f32>| CachedGiEntry {
+            mesh_id: AssetId::default(),
+            world_center: pos,
+            world_radius: radius,
+            transform: [1.0, 0.0, 0.0, pos.x, 0.0, 1.0, 0.0, pos.y, 0.0, 0.0, 1.0, pos.z],
+            gpu: GiInstanceGpu::default(),
+            cell: gi_cell_of(pos),
+            is_far_candidate: radius.is_some_and(|r| r >= FAR_LOD_MIN_RADIUS),
+            pending_tex: None,
+        };
+
+        assert!(cache.upsert_entry(e_near, mk_entry(Vec3::new(100.0, 0.0, 100.0), Some(64.0))));
+        assert!(cache.upsert_entry(e_far, mk_entry(Vec3::new(20_000.0, 0.0, 0.0), Some(500.0))));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.far_candidates.len(), 1);
+        assert!(cache.cells.contains_key(&(0, 0)));
+
+        // Tiny sub-threshold jitter should not mark dirty.
+        assert!(!cache.upsert_entry(e_near, mk_entry(Vec3::new(101.0, 0.0, 101.0), Some(64.0))));
+        // Crossing into another cell moves the bucket cleanly.
+        assert!(cache.upsert_entry(e_near, mk_entry(Vec3::new(5000.0, 0.0, 100.0), Some(64.0))));
+        assert!(!cache.cells.contains_key(&(0, 0)));
+        assert!(cache.cells.contains_key(&(1, 0)));
+
+        assert!(cache.remove_entity(e_near));
+        assert!(cache.remove_entity(e_far));
+        assert!(cache.entries.is_empty());
+        assert!(cache.far_candidates.is_empty());
+        assert!(cache.cells.is_empty());
     }
 }

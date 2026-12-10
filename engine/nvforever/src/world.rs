@@ -382,9 +382,19 @@ pub fn setup_root(mut commands: Commands) {
     commands.spawn((Name::new("World"), WorldRoot, game_to_bevy(), Visibility::default(), ChildOf(parent)));
 }
 
+#[derive(Resource, Default)]
+pub struct LoadedCellsGen(pub u64);
+
+#[inline]
+fn bump_loaded_gen(gen: Option<&mut LoadedCellsGen>) {
+    if let Some(g) = gen {
+        g.0 = g.0.wrapping_add(1);
+    }
+}
+
 /// [`stream`]'s actor resources and the frame's pace, as one parameter (a system takes at
 /// most 16).
-type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>);
+type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>, Option<ResMut<'w, LoadedCellsGen>>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn stream(
@@ -400,7 +410,7 @@ pub fn stream(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time>,
-    (actor_world, sim, mut ahead, pace): StreamActors,
+    (actor_world, sim, mut ahead, pace, mut loaded_gen): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -429,6 +439,7 @@ pub fn stream(
             let e = load_cell(&mut commands, &world, CellKey::Interior(id), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, s);
             commands.entity(root).add_child(e);
             streamer.loaded.insert((i32::MIN, i32::MIN), e);
+            bump_loaded_gen(loaded_gen.as_deref_mut());
             streamer.stats.cells_loaded += 1;
             streamer.stats.load_ms += t0.elapsed().as_secs_f64() * 1000.0;
             // The interior is its one cell: in once it is loaded (travellers in it wait
@@ -454,6 +465,7 @@ pub fn stream(
         if fading {
             streamer.fades.entry(c).or_insert(CellFade::new(1.0, true)).leaving = true;
         } else if let Some(e) = streamer.loaded.remove(&c) {
+            bump_loaded_gen(loaded_gen.as_deref_mut());
             retire(&mut commands, &mut streamer.dying, e);
         }
     }
@@ -480,6 +492,7 @@ pub fn stream(
     for c in gone {
         streamer.fades.remove(&c);
         if let Some(e) = streamer.loaded.remove(&c) {
+            bump_loaded_gen(loaded_gen.as_deref_mut());
             retire(&mut commands, &mut streamer.dying, e);
         }
     }
@@ -523,7 +536,7 @@ pub fn stream(
         if !done {
             streamer.spawning.insert(c, sp);
         } else {
-            finish_cell(&mut commands, &mut streamer, c, sp, fading);
+            finish_cell(&mut commands, &mut streamer, c, sp, fading, loaded_gen.as_deref_mut());
         }
     }
 
@@ -574,7 +587,7 @@ pub fn stream(
         if !done {
             streamer.spawning.insert(c, sp);
         } else {
-            finish_cell(&mut commands, &mut streamer, c, sp, fading);
+            finish_cell(&mut commands, &mut streamer, c, sp, fading, loaded_gen.as_deref_mut());
         }
     }
     if !streamer.settled && want.iter().all(|c| streamer.loaded.contains_key(c)) {
@@ -757,9 +770,10 @@ impl CellSpawn {
 }
 
 /// The cell `c` is all in: shown, loaded, faded in.
-fn finish_cell(commands: &mut Commands, streamer: &mut Streamer, c: (i32, i32), sp: CellSpawn, fading: bool) {
+fn finish_cell(commands: &mut Commands, streamer: &mut Streamer, c: (i32, i32), sp: CellSpawn, fading: bool, loaded_gen: Option<&mut LoadedCellsGen>) {
     commands.entity(sp.entity).insert(Visibility::Inherited);
     streamer.loaded.insert(c, sp.entity);
+    bump_loaded_gen(loaded_gen);
     if fading {
         // Before the start square is in, cells appear at once; their meshes still need
         // their (fully drawn) ranges (fade.rs).
@@ -1399,12 +1413,14 @@ pub fn travel(
     mut lod: ResMut<crate::lod::LodState>,
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
+    mut loaded_gen: Option<ResMut<LoadedCellsGen>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
     streamer.travels += 1;
     for (_, e) in streamer.loaded.drain() {
         commands.entity(e).despawn();
     }
+    bump_loaded_gen(loaded_gen.as_deref_mut());
     for (_, sp) in streamer.spawning.drain() {
         commands.entity(sp.entity).despawn();
     }

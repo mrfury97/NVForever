@@ -556,6 +556,8 @@ pub struct DistantWater {
     /// buffer for this frame's.
     loaded_seen: Vec<(i32, i32)>,
     loaded_now: Vec<(i32, i32)>,
+    /// Generation of `Streamer::loaded` last observed via [`crate::world::LoadedCellsGen`].
+    loaded_gen: Option<u64>,
 }
 
 type WantKey = (u32, u64, bool);
@@ -833,12 +835,25 @@ pub fn distant_water(
     mut models: ModelCtx,
     mut water: WaterCtx,
     pace: Res<crate::stream_pace::StreamPace>,
+    loaded_gen: Option<Res<crate::world::LoadedCellsGen>>,
 ) {
     let Ok(root) = root.single() else { return };
     let on = lod.enabled && streamer.interior.is_none();
     let want_key = (world.world, lod.choice(), on);
     let dwm = &mut *dw;
-    let loaded = loaded_changed(&mut dwm.loaded_seen, &mut dwm.loaded_now, streamer.loaded.keys().copied());
+    let loaded = match loaded_gen.as_deref() {
+        Some(gen) => {
+            let changed = dwm.loaded_gen != Some(gen.0);
+            if changed {
+                dwm.loaded_gen = Some(gen.0);
+                // Keep loaded_seen synced when using generation counter.
+                loaded_changed(&mut dwm.loaded_seen, &mut dwm.loaded_now, streamer.loaded.keys().copied()) || true
+            } else {
+                false
+            }
+        }
+        None => loaded_changed(&mut dwm.loaded_seen, &mut dwm.loaded_now, streamer.loaded.keys().copied()),
+    };
     // Update the wanted cells before harvesting background reads so `want_set` reflects
     // the current LOD choice.
     let choice_changed = dw.want_for != Some(want_key);

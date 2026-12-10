@@ -132,8 +132,13 @@ impl Plugin for GiPlugin {
 
         app.init_resource::<GiTuning>()
             .init_resource::<GiStatus>()
+            .init_resource::<scene::GiSceneCache>()
             .add_plugins(ExtractResourcePlugin::<GiTuning>::default())
-            .add_systems(Update, sync_gi_status);
+            .add_systems(Update, sync_gi_status)
+            .add_systems(
+                PostUpdate,
+                scene::update_gi_scene_cache.after(bevy::transform::TransformSystems::Propagate),
+            );
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app

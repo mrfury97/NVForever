@@ -5990,7 +5990,7 @@ impl<'a> Game<'a> {
         // A replication guest leaves the story's quests to the host (`Game::story_plugins`),
         // except those its own scripts started (`Game::guest_own_quests`).
         let story = if self.world_logic_off { self.story_plugins.clone() } else { Vec::new() };
-        let due: Vec<(FormId, FormId)> = self
+        let due_candidates: Vec<(FormId, FormId, f64, f64)> = self
             .quests
             .iter_mut()
             .filter(|(_, s)| scripts && s.running)
@@ -6001,9 +6001,10 @@ impl<'a> Game<'a> {
                 let counter = if in_menu { &mut s.since_menu_run } else { &mut s.since_run };
                 *counter += dt;
                 let delay = crate::quest::effective_delay(s.delay, Some(def));
-                (*counter + 1e-9 >= delay).then_some((*q, script))
+                (*counter + 1e-9 >= delay).then_some((*q, script, delay, *counter - delay))
             })
             .collect();
+        let due = select_due_quests(due_candidates);
         // A menu opened during this frame's GameMode holds the rest of it.
         let held = |g: &Game| !in_menu && g.time_held();
         for (q, script) in due {
@@ -10064,3 +10065,89 @@ mod callable_allocation_tests;
 #[cfg(test)]
 #[path = "game/udf_hot_path_tests.rs"]
 mod udf_hot_path_tests;
+
+/// Delay threshold (seconds) above which synchronized quest bursts are staggered across frames.
+const LONG_QUEST_DELAY: f64 = 1.0;
+/// Maximum number of long-delay (`>= 1.0 s`) quests executed per frame so hundreds of
+/// default-5 s quests never spike a single frame together.
+const LONG_QUEST_BURST_CAP: usize = 16;
+
+fn select_due_quests(candidates: Vec<(FormId, FormId, f64, f64)>) -> Vec<(FormId, FormId)> {
+    let mut short = Vec::new();
+    let mut long = Vec::new();
+    for item in candidates {
+        if item.2 < LONG_QUEST_DELAY {
+            short.push((item.0, item.1));
+        } else {
+            long.push(item);
+        }
+    }
+    if long.len() > LONG_QUEST_BURST_CAP {
+        long.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        long.truncate(LONG_QUEST_BURST_CAP);
+    }
+    short.extend(long.into_iter().map(|(q, s, _, _)| (q, s)));
+    short
+}
+
+#[cfg(test)]
+mod quest_burst_tests {
+    use super::*;
+
+    #[test]
+    fn small_bursts_run_all_quests_immediately() {
+        let input: Vec<_> = (1..=LONG_QUEST_BURST_CAP as u32)
+            .map(|i| (FormId(i), FormId(0x1000 + i), 5.0, 0.01))
+            .collect();
+        let out = select_due_quests(input);
+        assert_eq!(out.len(), LONG_QUEST_BURST_CAP);
+    }
+
+    #[test]
+    fn large_long_delay_burst_is_capped_and_most_overdue_wins() {
+        let mut timers = vec![(FormId(1), FormId(10), 5.0, 0.0); 64];
+        for (idx, item) in timers.iter_mut().enumerate() {
+            item.0 = FormId(100 + idx as u32);
+            item.1 = FormId(200 + idx as u32);
+        }
+        // Simulate 4 ticks stepping by 0.016s past the 5.0s mark; all 64 quests should run
+        // once across 4 frames of 16 quests each.
+        let mut executed = Vec::new();
+        for _frame in 0..4 {
+            let candidates: Vec<_> = timers
+                .iter()
+                .filter(|t| t.3 >= 0.0)
+                .map(|&(q, s, d, over)| (q, s, d, over))
+                .collect();
+            let chosen = select_due_quests(candidates);
+            assert_eq!(chosen.len(), LONG_QUEST_BURST_CAP);
+            for (q, _) in &chosen {
+                executed.push(*q);
+                if let Some(slot) = timers.iter_mut().find(|t| t.0 == *q) {
+                    slot.3 = -5.0; // reset after run
+                }
+            }
+            for slot in &mut timers {
+                slot.3 += 0.016;
+            }
+        }
+        executed.sort();
+        executed.dedup();
+        assert_eq!(executed.len(), 64);
+    }
+
+    #[test]
+    fn short_delay_quests_are_never_deferred_by_long_bursts() {
+        let mut input: Vec<_> = (0..40)
+            .map(|i| (FormId(100 + i), FormId(200 + i), 5.0, 0.02))
+            .collect();
+        for i in 0..10 {
+            input.push((FormId(10 + i), FormId(20 + i), 0.05, 0.01));
+        }
+        let out = select_due_quests(input);
+        assert_eq!(out.len(), 10 + LONG_QUEST_BURST_CAP);
+        for i in 0..10 {
+            assert!(out.iter().any(|(q, _)| *q == FormId(10 + i)));
+        }
+    }
+}

@@ -2507,6 +2507,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .insert_resource(terrain_wireframe::WireSource::of_records(world.lo, world.schema, world.index))
     .init_resource::<TerrainCache>()
     .init_resource::<imposters::Imposters>()
+    .init_resource::<world::LoadedCellsGen>()
     .insert_resource(Streamer {
         radius: args.radius,
         loaded: Default::default(),
