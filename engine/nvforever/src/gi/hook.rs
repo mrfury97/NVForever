@@ -14,7 +14,7 @@ pub enum Place {
 
 const IMPORT_ANCHOR: &str = "import bevy_render::maths::{E, powsafe};\n";
 const IMPORT_TEXT: &str = "// NVForever Two-Level GI-1.0 radiance cache (nvforever gi.rs).
-@if(NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH) import nvforever::gi_lighting::{nvf_gi_active, nvf_gi_bounce_strength, nvf_gi_debug_mode, nvf_gi_sample, nvf_gi_sky_occlusion, nvf_gi_split_divider, nvf_gi_split_left};
+@if(NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH) import nvforever::gi_lighting::{nvf_gi_active, nvf_gi_bounce_strength, nvf_gi_debug_mode, nvf_gi_ibl_balance, nvf_gi_sample, nvf_gi_sample_bilateral, nvf_gi_sky_occlusion, nvf_gi_split_divider, nvf_gi_split_left};
 ";
 
 /// Right before `// Total light`: in world views (`nvf_display`), occlude sky IBL / ambient
@@ -24,8 +24,8 @@ const TOTAL_LIGHT_ANCHOR: &str = "    // Total light\n";
 const PHYSICAL_GI_TEXT: &str = "    // NVForever Two-Level GI-1.0 (Physical PBR): ray-traced sky visibility & multi-bounce irradiance.
     @if(NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH)
     if nvf_display && nvf_gi_active() && !nvf_gi_split_left(in.frag_coord.xy) {
-        let nvf_gi_val = nvf_gi_sample(in.frag_coord.xy);
-        let nvf_gi_sky = mix(1.0, clamp(nvf_gi_val.a, 0.0, 1.0), nvf_gi_sky_occlusion());
+        let nvf_gi_val = nvf_gi_sample_bilateral(in.frag_coord.xy, in.frag_coord.z, in.N);
+        let nvf_gi_sky = mix(1.0, clamp(nvf_gi_val.a, 0.0, 1.0), nvf_gi_sky_occlusion()) * nvf_gi_ibl_balance();
         let nvf_gi_w = pow(max(nvf_weights.x, 0.0), 2.2);
         let nvf_gi_pre = max(nvf_gi_val.rgb, vec3<f32>(0.0)) / max(view_bindings::view.exposure, 1e-6);
         indirect_light = indirect_light * nvf_gi_sky
@@ -36,8 +36,8 @@ const PHYSICAL_GI_TEXT: &str = "    // NVForever Two-Level GI-1.0 (Physical PBR)
 const DISPLAY_GI_TEXT: &str = "    // NVForever Two-Level GI-1.0 (Display): modulate indirect/ambient + add multi-bounce irradiance.
     @if(NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH)
     if nvf_display && nvf_gi_active() && !nvf_gi_split_left(in.frag_coord.xy) {
-        let nvf_gi_val = nvf_gi_sample(in.frag_coord.xy);
-        let nvf_gi_sky = mix(1.0, clamp(nvf_gi_val.a, 0.0, 1.0), nvf_gi_sky_occlusion());
+        let nvf_gi_val = nvf_gi_sample_bilateral(in.frag_coord.xy, in.frag_coord.z, in.N);
+        let nvf_gi_sky = mix(1.0, clamp(nvf_gi_val.a, 0.0, 1.0), nvf_gi_sky_occlusion()) * nvf_gi_ibl_balance();
         let nvf_gi_w = pow(max(nvf_weights.x, 0.0), 2.2);
         let nvf_gi_pre = max(nvf_gi_val.rgb, vec3<f32>(0.0)) / max(view_bindings::view.exposure, 1e-6);
         indirect_light *= nvf_gi_sky;

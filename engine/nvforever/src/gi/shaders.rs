@@ -25,6 +25,7 @@ struct GiSceneUniform {
     counts: vec4<f32>,
     settings: vec4<f32>,
     render_params: vec4<f32>,
+    sky_params: vec4<f32>,
 };
 
 struct GiInstanceGpu {
@@ -144,6 +145,10 @@ fn rand01(seed: ptr<function, u32>) -> f32 {
     *seed = pcg_hash(*seed);
     return f32(*seed) / 4294967296.0;
 }
+
+fn gi_luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
 "#;
 
 pub fn prepare_wgsl(multisampled: bool) -> String {
@@ -238,6 +243,7 @@ pub fn probes_place_wgsl() -> String {
 @group(0) @binding(2) var half_normal: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read> probes_prev: array<ScreenProbe>;
 @group(0) @binding(4) var<storage, read_write> probes_cur: array<ScreenProbe>;
+@group(0) @binding(5) var motion_tex: texture_2d<f32>;
 
 var<workgroup> wg_best_score: atomic<u32>;
 
@@ -308,40 +314,53 @@ fn cs_main(
         var sum_w = 0.0;
 
         if u.cam_pos.w > 0.5 {{
-            let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
-            if prev_clip.w > 1e-4 {{
-                let p_ndc = prev_clip.xyz / prev_clip.w;
-                let p_uv = vec2<f32>(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5);
-                if p_uv.x > 0.002 && p_uv.x < 0.998 && p_uv.y > 0.002 && p_uv.y < 0.998 && p_ndc.z > 1e-5 {{
-                    let prev_px = p_uv * u.dims.xy;
-                    let pt = vec2<i32>(floor(prev_px / 8.0));
-                    let plane_sigma = max(cam_dist * 0.07, 22.0);
-                    let dist_sigma = max(cam_dist * 0.22, 88.0);
-                    for (var dy = -1; dy <= 1; dy = dy + 1) {{
-                        for (var dx = -1; dx <= 1; dx = dx + 1) {{
-                            let tx = clamp(pt.x + dx, 0, cols - 1);
-                            let ty = clamp(pt.y + dy, 0, rows - 1);
-                            let pr = probes_prev[u32(ty * cols + tx)];
-                            if pr.pos_depth.w <= 1e-6 || pr.sh_x.a <= 0.0 {{
-                                continue;
-                            }}
-                            let n_dot = dot(pr.normal_pixel.xyz, n);
-                            if n_dot < 0.72 {{
-                                continue;
-                            }}
-                            let delta_p = pr.pos_depth.xyz - world_pos;
-                            let plane_d = abs(dot(delta_p, n));
-                            let world_d = length(delta_p);
-                            let w_norm = n_dot * n_dot * n_dot * n_dot;
-                            let w = exp(-plane_d / plane_sigma) * exp(-world_d / dist_sigma) * w_norm;
-                            if w > 1e-5 {{
-                                rep_sh0 += pr.sh0 * w;
-                                rep_shx += pr.sh_x.rgb * w;
-                                rep_shy += pr.sh_y.rgb * w;
-                                rep_shz += pr.sh_z.rgb * w;
-                                rep_hist += pr.sh_x.a * w;
-                                sum_w += w;
-                            }}
+            var p_uv = vec2<f32>(-1.0);
+            var valid_prev = false;
+            if u.sky_params.z > 0.5 {{
+                let mv_dim = vec2<i32>(textureDimensions(motion_tex));
+                let mv_c = clamp(vec2<i32>(uv * vec2<f32>(mv_dim)), vec2<i32>(0), max(mv_dim - vec2<i32>(1), vec2<i32>(0)));
+                let mv = textureLoad(motion_tex, mv_c, 0).xy;
+                if all(mv == mv) {{
+                    p_uv = uv - mv;
+                    valid_prev = p_uv.x > 0.002 && p_uv.x < 0.998 && p_uv.y > 0.002 && p_uv.y < 0.998;
+                }}
+            }} else {{
+                let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
+                if prev_clip.w > 1e-4 {{
+                    let p_ndc = prev_clip.xyz / prev_clip.w;
+                    p_uv = vec2<f32>(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5);
+                    valid_prev = p_uv.x > 0.002 && p_uv.x < 0.998 && p_uv.y > 0.002 && p_uv.y < 0.998 && p_ndc.z > 1e-5;
+                }}
+            }}
+            if valid_prev {{
+                let prev_px = p_uv * u.dims.xy;
+                let pt = vec2<i32>(floor(prev_px / 8.0));
+                let plane_sigma = max(cam_dist * 0.07, 22.0);
+                let dist_sigma = max(cam_dist * 0.22, 88.0);
+                for (var dy = -1; dy <= 1; dy = dy + 1) {{
+                    for (var dx = -1; dx <= 1; dx = dx + 1) {{
+                        let tx = clamp(pt.x + dx, 0, cols - 1);
+                        let ty = clamp(pt.y + dy, 0, rows - 1);
+                        let pr = probes_prev[u32(ty * cols + tx)];
+                        if pr.pos_depth.w <= 1e-6 || pr.sh_x.a <= 0.0 {{
+                            continue;
+                        }}
+                        let n_dot = dot(pr.normal_pixel.xyz, n);
+                        if n_dot < 0.72 {{
+                            continue;
+                        }}
+                        let delta_p = pr.pos_depth.xyz - world_pos;
+                        let plane_d = abs(dot(delta_p, n));
+                        let world_d = length(delta_p);
+                        let w_norm = n_dot * n_dot * n_dot * n_dot;
+                        let w = exp(-plane_d / plane_sigma) * exp(-world_d / dist_sigma) * w_norm;
+                        if w > 1e-5 {{
+                            rep_sh0 += pr.sh0 * w;
+                            rep_shx += pr.sh_x.rgb * w;
+                            rep_shy += pr.sh_y.rgb * w;
+                            rep_shz += pr.sh_z.rgb * w;
+                            rep_hist += pr.sh_x.a * w;
+                            sum_w += w;
                         }}
                     }}
                 }}
@@ -417,10 +436,212 @@ pub fn trace_wgsl(vertex_return: bool) -> String {
 @group(0) @binding(7) var prev_hdr: texture_2d<f32>;
 @group(0) @binding(8) var prev_depth: texture_2d<f32>;
 
+struct GiSunVisibility {{
+    cloud_uv: vec4<f32>,
+    cloud: vec4<f32>,
+    terrain_uv: vec4<f32>,
+    terrain: vec4<f32>,
+    mode: vec4<u32>,
+}};
+@group(0) @binding(9) var<uniform> sun_vis: GiSunVisibility;
+@group(0) @binding(10) var sun_cloud_tex: texture_2d<f32>;
+@group(0) @binding(11) var sun_terrain_tex: texture_2d<f32>;
+@group(0) @binding(12) var sun_cloud_sampler: sampler;
+
 var<workgroup> wg_r: array<vec4<f32>, 32>;
 var<workgroup> wg_shx: array<vec3<f32>, 32>;
 var<workgroup> wg_shy: array<vec3<f32>, 32>;
 var<workgroup> wg_shz: array<vec3<f32>, 32>;
+
+const ATMO_RE: f32 = 6360.0;
+const ATMO_RA: f32 = 6460.0;
+const ATMO_H0: f32 = 1.1;
+const ATMO_HR: f32 = 8.0;
+const ATMO_HM: f32 = 1.2;
+const ATMO_SUN_IRRADIANCE: f32 = 8.2;
+const BETA_R: vec3<f32> = vec3<f32>(5.802e-3, 13.558e-3, 33.100e-3);
+const BETA_O: vec3<f32> = vec3<f32>(0.650e-3, 1.881e-3, 0.085e-3);
+
+const GI_TERRAIN_PENUMBRA: f32 = 0.01;
+const GI_TERRAIN_SOFT_MIN: f32 = 0.25;
+const GI_TERRAIN_SOFT_TEXELS: f32 = 0.5;
+const GI_TERRAIN_TAN_MAX: f32 = 1.0;
+const GI_TERRAIN_BIAS_RELIEF: f32 = 2.0;
+const GI_TERRAIN_BIAS_MIN: f32 = 16.0;
+const GI_TERRAIN_EDGE_TEXELS: f32 = 4.0;
+
+fn gi_ray_sphere_exit(r: f32, mu: f32, rad: f32) -> f32 {{
+    let disc = max(r * r * (mu * mu - 1.0) + rad * rad, 0.0);
+    return max(-r * mu + sqrt(disc), 0.0);
+}}
+
+fn gi_physical_sun_transmittance(r: f32, mu_s: f32, beta_m_ext: f32) -> vec3<f32> {{
+    var earth_vis = 1.0;
+    if mu_s < 0.0 {{
+        let min_r = r * sqrt(max(1.0 - mu_s * mu_s, 0.0));
+        earth_vis = smoothstep(ATMO_RE - 6.0, ATMO_RE + 1.0, min_r);
+        if earth_vis <= 1e-4 {{
+            return vec3<f32>(0.0);
+        }}
+    }}
+    let t_max = gi_ray_sphere_exit(r, mu_s, ATMO_RA);
+    var od_r = 0.0;
+    var od_m = 0.0;
+    var od_o = 0.0;
+    var prev_t = 0.0;
+    for (var j: u32 = 0u; j < 4u; j = j + 1u) {{
+        let f_u = f32(j + 1u) / 4.0;
+        let cur_t = t_max * f_u * f_u;
+        let dt = cur_t - prev_t;
+        let mid_t = 0.5 * (prev_t + cur_t);
+        prev_t = cur_t;
+        let h = max(sqrt(max(r * r + mid_t * mid_t + 2.0 * r * mid_t * mu_s, 0.0)) - ATMO_RE, 0.0);
+        od_r += exp(-h / ATMO_HR) * dt;
+        od_m += exp(-h / ATMO_HM) * dt;
+        od_o += max(0.0, 1.0 - abs(h - 25.0) / 15.0) * dt;
+    }}
+    let tau = BETA_R * od_r + vec3<f32>(beta_m_ext * od_m) + BETA_O * od_o;
+    return exp(-tau) * earth_vis;
+}}
+
+fn gi_eval_physical_sky(dir: vec3<f32>, sun_dir_in: vec3<f32>, clearness: f32) -> vec3<f32> {{
+    let d = normalize(dir);
+    let s = normalize(sun_dir_in);
+    let c_clamped = clamp(clearness, 0.0, 1.0);
+    var d_sky = d;
+    if d.y < 0.004 {{
+        let h2 = d.x * d.x + d.z * d.z;
+        let h_dir = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(d.x, 0.0, d.z) * inverseSqrt(max(h2, 1e-8)), h2 > 1e-8);
+        d_sky = normalize(h_dir + vec3<f32>(0.0, 0.004, 0.0));
+    }}
+    let mu_v = max(d_sky.y, 0.004);
+    let cos_t = clamp(dot(d_sky, s), -1.0, 1.0);
+
+    let beta_m_s = mix(14.0e-3, 3.996e-3, c_clamped);
+    let beta_m_e = beta_m_s * 1.11;
+    let phase_r = (3.0 / (16.0 * PI)) * (1.0 + cos_t * cos_t);
+    let g = 0.68 + 0.14 * c_clamped;
+    let hg_d = max(1.0 + g * g - 2.0 * g * cos_t, 0.025);
+    let phase_m = (3.0 / (8.0 * PI)) * ((1.0 - g * g) * (1.0 + cos_t * cos_t)) / ((2.0 + g * g) * hg_d * sqrt(hg_d));
+
+    let r0 = ATMO_RE + ATMO_H0;
+    let t_max = gi_ray_sphere_exit(r0, mu_v, ATMO_RA);
+    var accum = vec3<f32>(0.0);
+    var trans_v = vec3<f32>(1.0);
+    var prev_t = 0.0;
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {{
+        let f_u = f32(i + 1u) / 4.0;
+        let cur_t = t_max * f_u * f_u;
+        let dt = cur_t - prev_t;
+        let mid_t = 0.5 * (prev_t + cur_t);
+        prev_t = cur_t;
+        let p = vec3<f32>(d_sky.x * mid_t, r0 + d_sky.y * mid_t, d_sky.z * mid_t);
+        let r = length(p);
+        let h = max(r - ATMO_RE, 0.0);
+        let rho_r = exp(-h / ATMO_HR);
+        let rho_m = exp(-h / ATMO_HM);
+        let rho_o = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+        let mu_s = clamp(dot(p, s) / max(r, 1.0), -1.0, 1.0);
+        let t_sun = gi_physical_sun_transmittance(r, mu_s, beta_m_e);
+        let ext = BETA_R * rho_r + vec3<f32>(beta_m_e * rho_m) + BETA_O * rho_o;
+        let step_t = exp(-ext * dt);
+        let ms_sun = smoothstep(-0.10, 0.20, mu_s);
+        let scat = BETA_R * (rho_r * phase_r) + vec3<f32>(beta_m_s * rho_m * phase_m);
+        let ms = (BETA_R * rho_r + vec3<f32>(beta_m_s * rho_m)) * (0.022 / (4.0 * PI) * ms_sun);
+        let s_tot = t_sun * scat + ms;
+        let integ = (s_tot - s_tot * step_t) / max(ext, vec3<f32>(1e-6));
+        accum += trans_v * integ;
+        trans_v *= step_t;
+    }}
+
+    let night_factor = 1.0 - mu_v;
+    let night = vec3<f32>(0.0007, 0.0016, 0.0040) * (0.6 + 0.5 * night_factor * night_factor);
+    var sky_col = accum * ATMO_SUN_IRRADIANCE + night;
+    if d.y < 0.0 {{
+        let ground_tint = smoothstep(0.0, 0.15, -d.y);
+        sky_col = mix(sky_col, sky_col * vec3<f32>(0.30, 0.24, 0.17), ground_tint);
+    }}
+    return sky_col;
+}}
+
+fn gi_eval_sky_radiance(ray_dir: vec3<f32>) -> vec3<f32> {{
+    if u.sky_zenith.w > 0.5 {{
+        return vec3<f32>(0.0);
+    }}
+    let weather_sky = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, pow(clamp(ray_dir.y, 0.0, 1.0), 0.6));
+    let clearness = u.sky_params.x;
+    if clearness > 0.05 && u.sky_params.y > 1e-5 {{
+        let phys = gi_eval_physical_sky(ray_dir, u.sun_dir.xyz, clearness) * u.sky_params.y;
+        let cap = max(gi_luma(u.sky_horizon.rgb + u.sky_zenith.rgb) * 3.0, 1.5);
+        let phys_clamped = phys / max(1.0, gi_luma(phys) / cap);
+        let phys_w = smoothstep(0.10, 0.85, clearness);
+        return mix(weather_sky, phys_clamped, phys_w);
+    }}
+    return weather_sky;
+}}
+
+fn gi_cloud_visibility(p: vec3<f32>, l: vec3<f32>) -> f32 {{
+    if (sun_vis.mode.x & 1u) == 0u {{
+        return 1.0;
+    }}
+    let height = sun_vis.cloud.x;
+    let up = l.y;
+    if up <= sun_vis.cloud.z || p.y >= height {{
+        return 1.0;
+    }}
+    let hit_xz = p.xz + l.xz * ((height - p.y) / up);
+    let c_uv = hit_xz * sun_vis.cloud_uv.xy + sun_vis.cloud_uv.zw;
+    let tr = textureSampleLevel(sun_cloud_tex, sun_cloud_sampler, c_uv, 0.0).r;
+    let k = clamp(1.0 - sun_vis.cloud.y * (1.0 - tr), 0.0, 1.0);
+    return mix(1.0, k, smoothstep(sun_vis.cloud.z, sun_vis.cloud.w, up));
+}}
+
+fn gi_terrain_lit(s: vec4<f32>, y: f32, extra: f32, texel: f32) -> f32 {{
+    let band = max(s.g * GI_TERRAIN_PENUMBRA, GI_TERRAIN_SOFT_MIN * texel) + extra;
+    let t = clamp((y - s.r) / band + 1.0, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}}
+
+fn gi_terrain_visibility(p: vec3<f32>, l: vec3<f32>) -> f32 {{
+    if (sun_vis.mode.x & 2u) == 0u {{
+        return 1.0;
+    }}
+    let texel = sun_vis.terrain.z;
+    let side = sun_vis.terrain.w;
+    if side < 1.0 {{
+        return 1.0;
+    }}
+    let x = (p.xz * sun_vis.terrain_uv.xy + sun_vis.terrain_uv.zw) * side;
+    let inside = min(min(x.x, side - x.x), min(x.y, side - x.y));
+    let e = clamp(inside / GI_TERRAIN_EDGE_TEXELS, 0.0, 1.0);
+    let edge = e * e * (3.0 - 2.0 * e);
+    if edge <= 0.0 {{
+        return 1.0;
+    }}
+    let c = x - vec2<f32>(0.5, 0.5);
+    let base = floor(c);
+    let f = c - base;
+    let last = vec2<i32>(i32(side) - 1, i32(side) - 1);
+    let i0 = clamp(vec2<i32>(base), vec2<i32>(0, 0), last);
+    let i1 = clamp(vec2<i32>(base) + vec2<i32>(1, 1), vec2<i32>(0, 0), last);
+    let t00 = textureLoad(sun_terrain_tex, i0, 0);
+    let t10 = textureLoad(sun_terrain_tex, vec2<i32>(i1.x, i0.y), 0);
+    let t01 = textureLoad(sun_terrain_tex, vec2<i32>(i0.x, i1.y), 0);
+    let t11 = textureLoad(sun_terrain_tex, i1, 0);
+    let w00 = (1.0 - f.x) * (1.0 - f.y);
+    let w10 = f.x * (1.0 - f.y);
+    let w01 = (1.0 - f.x) * f.y;
+    let w11 = f.x * f.y;
+    let relief = w00 * t00.b + w10 * t10.b + w01 * t01.b + w11 * t11.b;
+    let y = p.y + GI_TERRAIN_BIAS_MIN + GI_TERRAIN_BIAS_RELIEF * relief;
+    let tan_e = clamp(l.y / max(length(l.xz), 1.0e-4), 0.0, GI_TERRAIN_TAN_MAX);
+    let extra = GI_TERRAIN_SOFT_TEXELS * texel * tan_e;
+    let lit = w00 * gi_terrain_lit(t00, y, extra, texel)
+        + w10 * gi_terrain_lit(t10, y, extra, texel)
+        + w01 * gi_terrain_lit(t01, y, extra, texel)
+        + w11 * gi_terrain_lit(t11, y, extra, texel);
+    return mix(1.0, lit, edge);
+}}
 
 fn cosine_hemisphere(u1: f32, u2: f32, n: vec3<f32>) -> vec3<f32> {{
     let phi = 2.0 * PI * u1;
@@ -553,7 +774,7 @@ fn cs_main(
         ray_dir = cosine_hemisphere(u1, u2, n);
 
         let is_interior = u.sky_zenith.w > 0.5;
-        let max_t = select(8000.0, 2400.0, is_interior);
+        let max_t = select(24000.0, 3000.0, is_interior);
 
         rayQueryInitialize(&rq, world_tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.5, max_t, ray_origin, ray_dir));
         while rayQueryProceed(&rq) {{}}
@@ -561,8 +782,8 @@ fn cs_main(
 
         if hit.kind == RAY_QUERY_INTERSECTION_NONE {{
             sky_vis = 1.0;
-            // Bounce radiance stays 0 on sky miss (sky IBL / ambient handles sky directly).
-            rad = vec3<f32>(0.0);
+            // Directional sky radiance feeds probe SH & ambient color tint, scaled by sky_occlusion.
+            rad = gi_eval_sky_radiance(ray_dir) * (0.35 * clamp(u.render_params.y, 0.0, 1.0));
         }} else {{
             if is_interior {{
                 sky_vis = mix(0.35, 1.0, smoothstep(30.0, 320.0, hit.t));
@@ -612,22 +833,27 @@ fn cs_main(
                     // Converged SHaRC cell: reuse cached world-space radiance and skip sun shadow ray.
                     rad = sharc_hit.rgb;
                 }} else {{
-                    // Analytical sun (with hardware shadow ray) + nearest local lights + Level-2 SHaRC multi-bounce.
+                    // Analytical sun (with hardware shadow ray + cloud/terrain vis) + local lights + SHaRC bounce.
                     var direct_sun = vec3<f32>(0.0);
                     let sun_dir = u.sun_dir.xyz;
                     if u.sun_dir.w > 0.5 && dot(hit_n, sun_dir) > 0.0 {{
                         let sbias = clamp(hit.t * 0.004, 2.0, 24.0);
-                        rayQueryInitialize(&sq, world_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.5, 16000.0, hit_pos + hit_n * sbias, sun_dir));
+                        let shadow_max_t = select(24000.0, 4000.0, is_interior);
+                        rayQueryInitialize(&sq, world_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.5, shadow_max_t, hit_pos + hit_n * sbias, sun_dir));
                         while rayQueryProceed(&sq) {{}}
                         let shit = rayQueryGetCommittedIntersection(&sq);
                         if shit.kind == RAY_QUERY_INTERSECTION_NONE {{
-                            direct_sun = u.sun_rad.xyz * max(dot(hit_n, sun_dir), 0.0);
+                            var sun_vis_f = 1.0;
+                            if !is_interior && u.sky_params.w > 0.5 {{
+                                sun_vis_f = gi_cloud_visibility(hit_pos, sun_dir) * gi_terrain_visibility(hit_pos, sun_dir);
+                            }}
+                            direct_sun = u.sun_rad.xyz * (max(dot(hit_n, sun_dir), 0.0) * sun_vis_f);
                         }}
                     }}
 
                     let l_cnt = u32(max(u.counts.w, 0.0));
                     let local_rad = select(vec3<f32>(0.0), eval_local_lights(hit_pos, hit_n, l_cnt) * u.sky_horizon.w, l_cnt > 0u);
-                    let sky_seed = mix(u.sky_horizon.xyz, u.sky_zenith.xyz, clamp(hit_n.y * 0.5 + 0.5, 0.0, 1.0)) * 0.35;
+                    let sky_seed = gi_eval_sky_radiance(hit_n) * 0.35;
                     let incoming_bounce = max(sharc_hit.rgb * 0.72, sky_seed);
                     rad = emissive + albedo * (direct_sun + local_rad + incoming_bounce);
                     sharc_insert(hit_pos, hit_n, rad, cur_frame);
@@ -850,6 +1076,8 @@ pub fn resolve_wgsl() -> String {
 @group(0) @binding(5) var prev_gi: texture_2d<f32>;
 @group(0) @binding(6) var prev_depth: texture_2d<f32>;
 @group(0) @binding(7) var out_gi: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var motion_tex: texture_2d<f32>;
+@group(0) @binding(9) var out_dir_depth: texture_storage_2d<rgba16float, write>;
 
 fn sharc_lookup_resolve(pos: vec3<f32>, n: vec3<f32>, cur_frame: u32) -> vec4<f32> {{
     let key = sharc_quantize_key(pos, n, u.cam_pos.xyz, u.settings.z);
@@ -883,6 +1111,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let d = textureLoad(half_depth, coord, 0).x;
     if d <= 1e-6 {{
         textureStore(out_gi, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_dir_depth, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }}
 
@@ -901,11 +1130,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let center_tile = vec2<i32>(floor(p_pos));
 
     var sum_rad = vec3<f32>(0.0);
+    var sum_shx = vec3<f32>(0.0);
+    var sum_shy = vec3<f32>(0.0);
+    var sum_shz = vec3<f32>(0.0);
     var sum_sky = 0.0;
     var sum_w = 0.0;
     var min_nbr = vec3<f32>(1e9);
     var max_nbr = vec3<f32>(0.0);
     var fallback_rad = vec3<f32>(0.0);
+    var fallback_shx = vec3<f32>(0.0);
+    var fallback_shy = vec3<f32>(0.0);
+    var fallback_shz = vec3<f32>(0.0);
     var fallback_sky = 1.0;
     var best_fb_w = 0.0;
 
@@ -939,6 +1174,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 vec3<f32>(0.0),
             );
             sum_rad += sh_rad * w;
+            sum_shx += pr.sh_x.rgb * w;
+            sum_shy += pr.sh_y.rgb * w;
+            sum_shz += pr.sh_z.rgb * w;
             sum_sky += pr.sh0.a * w;
             sum_w += w;
             min_nbr = min(min_nbr, sh_rad);
@@ -948,18 +1186,31 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             if fb_w > best_fb_w {{
                 best_fb_w = fb_w;
                 fallback_rad = sh_rad;
+                fallback_shx = pr.sh_x.rgb;
+                fallback_shy = pr.sh_y.rgb;
+                fallback_shz = pr.sh_z.rgb;
                 fallback_sky = pr.sh0.a;
             }}
         }}
     }}
 
     var cur_rad = vec3<f32>(0.0);
+    var cur_shx = vec3<f32>(0.0);
+    var cur_shy = vec3<f32>(0.0);
+    var cur_shz = vec3<f32>(0.0);
     var cur_sky = 1.0;
     if sum_w > 1e-5 {{
-        cur_rad = sum_rad / sum_w;
-        cur_sky = sum_sky / sum_w;
+        let inv_sum_w = 1.0 / sum_w;
+        cur_rad = sum_rad * inv_sum_w;
+        cur_shx = sum_shx * inv_sum_w;
+        cur_shy = sum_shy * inv_sum_w;
+        cur_shz = sum_shz * inv_sum_w;
+        cur_sky = sum_sky * inv_sum_w;
     }} else if best_fb_w > 0.0 {{
         cur_rad = fallback_rad;
+        cur_shx = fallback_shx;
+        cur_shy = fallback_shy;
+        cur_shz = fallback_shz;
         cur_sky = fallback_sky;
     }} else {{
         let sc = sharc_lookup_resolve(world_pos, n, cur_frame);
@@ -977,38 +1228,66 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var out_rad = cur_rad;
     var out_sky = clamp(cur_sky, 0.0, 1.0);
     if u.cam_pos.w > 0.5 {{
+        var p_uv = vec2<f32>(-1.0);
+        var p_depth = 0.0;
+        var valid_prev = false;
+        var depth_tol = 0.0015;
+
         let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
+        var has_clip = false;
+        var clip_uv = vec2<f32>(-1.0);
+        var clip_z = 0.0;
         if prev_clip.w > 1e-4 {{
             let p_ndc = prev_clip.xyz / prev_clip.w;
-            let p_uv = vec2<f32>(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5);
-            if p_uv.x > 0.005 && p_uv.x < 0.995 && p_uv.y > 0.005 && p_uv.y < 0.995 && p_ndc.z > 1e-5 {{
-                let max_c = max(vec2<i32>(half_dim) - vec2<i32>(1), vec2<i32>(0));
-                let prev_px = p_uv * u.dims.xy - vec2<f32>(0.5);
-                let base_c = vec2<i32>(floor(prev_px));
-                let frac = clamp(prev_px - vec2<f32>(base_c), vec2<f32>(0.0), vec2<f32>(1.0));
-                let depth_tol = max(0.04 * p_ndc.z, 0.0015);
+            clip_uv = vec2<f32>(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5);
+            clip_z = p_ndc.z;
+            has_clip = clip_z > 1e-5;
+        }}
 
-                var h_sum = vec4<f32>(0.0);
-                var h_w = 0.0;
-                for (var oy = 0; oy <= 1; oy = oy + 1) {{
-                    for (var ox = 0; ox <= 1; ox = ox + 1) {{
-                        let tc = clamp(base_c + vec2<i32>(ox, oy), vec2<i32>(0), max_c);
-                        let pz = textureLoad(prev_depth, tc, 0).x;
-                        if pz > 1e-6 && abs(p_ndc.z - pz) < depth_tol {{
-                            let bw = select(1.0 - frac.x, frac.x, ox == 1) * select(1.0 - frac.y, frac.y, oy == 1);
-                            h_sum += textureLoad(prev_gi, tc, 0) * bw;
-                            h_w += bw;
-                        }}
+        if u.sky_params.z > 0.5 {{
+            let mv_dim = vec2<i32>(textureDimensions(motion_tex));
+            let mv_c = clamp(vec2<i32>(uv * vec2<f32>(mv_dim)), vec2<i32>(0), max(mv_dim - vec2<i32>(1), vec2<i32>(0)));
+            let mv = textureLoad(motion_tex, mv_c, 0).xy;
+            if all(mv == mv) {{
+                p_uv = uv - mv;
+                let static_match = has_clip && length(p_uv - clip_uv) < 0.008;
+                p_depth = select(d, clip_z, static_match);
+                depth_tol = select(max(0.08 * p_depth, 0.003), max(0.04 * p_depth, 0.0015), static_match);
+                valid_prev = p_uv.x > 0.005 && p_uv.x < 0.995 && p_uv.y > 0.005 && p_uv.y < 0.995 && p_depth > 1e-5;
+            }}
+        }} else if has_clip {{
+            p_uv = clip_uv;
+            p_depth = clip_z;
+            depth_tol = max(0.04 * p_depth, 0.0015);
+            valid_prev = p_uv.x > 0.005 && p_uv.x < 0.995 && p_uv.y > 0.005 && p_uv.y < 0.995;
+        }}
+
+        if valid_prev {{
+            let max_c = max(vec2<i32>(half_dim) - vec2<i32>(1), vec2<i32>(0));
+            let prev_px = p_uv * u.dims.xy - vec2<f32>(0.5);
+            let base_c = vec2<i32>(floor(prev_px));
+            let frac = clamp(prev_px - vec2<f32>(base_c), vec2<f32>(0.0), vec2<f32>(1.0));
+
+            var h_sum = vec4<f32>(0.0);
+            var h_w = 0.0;
+            for (var oy = 0; oy <= 1; oy = oy + 1) {{
+                for (var ox = 0; ox <= 1; ox = ox + 1) {{
+                    let tc = clamp(base_c + vec2<i32>(ox, oy), vec2<i32>(0), max_c);
+                    let pz = textureLoad(prev_depth, tc, 0).x;
+                    if pz > 1e-6 && abs(p_depth - pz) < depth_tol {{
+                        let bw = select(1.0 - frac.x, frac.x, ox == 1) * select(1.0 - frac.y, frac.y, oy == 1);
+                        h_sum += textureLoad(prev_gi, tc, 0) * bw;
+                        h_w += bw;
                     }}
                 }}
+            }}
 
-                if h_w > 0.15 {{
-                    let hist = h_sum / h_w;
-                    let hist_rad = clamp(hist.rgb, min_nbr * 0.5, max(max_nbr * 1.5, cur_rad * 1.5 + vec3<f32>(0.03)));
-                    let alpha = clamp(u.settings.y, 0.5, 0.95);
-                    out_rad = mix(cur_rad, hist_rad, alpha);
-                    out_sky = mix(out_sky, clamp(hist.a, 0.0, 1.0), alpha * 0.85);
-                }}
+            if h_w > 0.15 {{
+                let hist = h_sum / h_w;
+                let hist_rad = clamp(hist.rgb, min_nbr * 0.5, max(max_nbr * 1.5, cur_rad * 1.5 + vec3<f32>(0.03)));
+                let alpha = clamp(u.settings.y, 0.5, 0.95);
+                out_rad = mix(cur_rad, hist_rad, alpha);
+                out_sky = mix(out_sky, clamp(hist.a, 0.0, 1.0), alpha * 0.85);
             }}
         }}
     }}
@@ -1036,7 +1315,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         out_rad = dot_col;
     }}
 
+    let l1_dir = vec3<f32>(gi_luma(cur_shx), gi_luma(cur_shy), gi_luma(cur_shz));
+    let l1_len = length(l1_dir);
+    let dir_strength = clamp(l1_len / max(gi_luma(out_rad), 1e-4), 0.0, 0.85);
+    let dom_dir = select(vec3<f32>(0.0), (l1_dir / max(l1_len, 1e-5)) * dir_strength, l1_len > 1e-5);
+
     textureStore(out_gi, coord, vec4<f32>(max(out_rad, vec3<f32>(0.0)), clamp(out_sky, 0.0, 1.0)));
+    textureStore(out_dir_depth, coord, vec4<f32>(dom_dir, d));
 }}
 "#
     )

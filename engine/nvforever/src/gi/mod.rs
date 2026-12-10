@@ -18,15 +18,16 @@ use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::{Core3d, Core3dSystems};
-use bevy::pbr::NvfGiBindings;
+use bevy::pbr::{NvfGiBindings, NvfSunVisibilityBindings};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::{ExtractedCamera, TemporalJitter};
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource::{
-    Buffer, BufferDescriptor, BufferUsages, Extent3d, ShaderType, Texture, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureUsages, TextureView, UniformBuffer,
+    AddressMode, Buffer, BufferDescriptor, BufferUsages, Extent3d, FilterMode, Sampler,
+    SamplerDescriptor, ShaderType, Texture, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureView, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::{ExtractedView, ViewTarget};
@@ -145,7 +146,8 @@ impl Plugin for GiPlugin {
                 Render,
                 (scene::prepare_gi_scene, prepare_gi_bindings)
                     .chain()
-                    .in_set(RenderSystems::PrepareResources),
+                    .in_set(RenderSystems::PrepareResources)
+                    .after(bevy::core_pipeline::core_3d::prepare_prepass_textures),
             )
             .add_systems(
                 Core3d,
@@ -180,6 +182,7 @@ fn sync_gi_status(tuning: Option<Res<GiTuning>>, mut status: ResMut<GiStatus>) {
 struct GiLightingUniform {
     params: Vec4,
     screen: Vec4,
+    sky: Vec4,
 }
 
 /// Marker component placed in `ExtractSchedule` on the active `FlyCam` render entity
@@ -189,11 +192,12 @@ struct GiLightingUniform {
 pub struct GiActiveView;
 
 /// Fallback `NvfGiBindings` attached during `ExtractSchedule` until `prepare_gi_bindings`
-/// writes the live per-view uniform and irradiance texture view.
+/// writes the live per-view uniform and irradiance/dir-depth texture views.
 #[derive(Resource)]
 pub struct GiFallbackBinding {
     pub uniform: Buffer,
     pub texture: TextureView,
+    pub dir_depth_texture: TextureView,
 }
 
 /// GPU uniform layout matching `GiDenoiseParams` in `gi_lighting` denoise shader (`@group(0) @binding(1)`).
@@ -223,6 +227,11 @@ struct GiPipelines {
     denoise: wgpu::ComputePipeline,
     history_copy: wgpu::ComputePipeline,
     denoise_param_bufs: [Buffer; 4],
+    fallback_sun_vis_buf: Buffer,
+    fallback_cloud_tex_view: TextureView,
+    fallback_terrain_tex_view: TextureView,
+    fallback_sun_sampler: Sampler,
+    fallback_motion_tex_view: TextureView,
     sharc_accum: Option<Buffer>,
     sharc_resolved: Option<Buffer>,
 }
@@ -244,6 +253,7 @@ struct GiPerViewGpu {
     half_normal: Option<(Texture, TextureView)>,
     gi_irradiance: [Option<(Texture, TextureView)>; 2],
     gi_scratch: Option<(Texture, TextureView)>,
+    dir_depth_tex: Option<(Texture, TextureView)>,
     prev_hdr: Option<(Texture, TextureView)>,
     probes_raw: Option<Buffer>,
     probes_filtered: [Option<Buffer>; 2],
@@ -330,6 +340,28 @@ fn bgl_tex_float(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn bgl_tex_float_filterable(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn bgl_sampler_filtering(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
 fn bgl_storage_tex(binding: u32, format: TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -379,6 +411,7 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>, render_
             bgl_tex_float(2),
             bgl_storage(3, true),
             bgl_storage(4, false),
+            bgl_tex_float(5),
         ],
     });
     let hash_resolve_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -400,6 +433,8 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>, render_
             bgl_tex_float(5),
             bgl_tex_float(6),
             bgl_storage_tex(7, TextureFormat::Rgba16Float),
+            bgl_tex_float(8),
+            bgl_storage_tex(9, TextureFormat::Rgba16Float),
         ],
     });
     let denoise_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -463,6 +498,10 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>, render_
                 bgl_storage(6, true),
                 bgl_tex_float(7),
                 bgl_tex_float(8),
+                bgl_uniform(9),
+                bgl_tex_float_filterable(10),
+                bgl_tex_float(11),
+                bgl_sampler_filtering(12),
             ],
         });
         let pipe = build_compute_pipeline(dev, "gi_trace", &shaders::trace_wgsl(vr), &layout);
@@ -471,17 +510,49 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>, render_
         (None, None)
     };
 
-    let fallback_tex = render_device.create_texture(&TextureDescriptor {
-        label: Some("gi_fallback_irradiance"),
-        size: Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba16Float,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
+    let make_1x1_tex = |label: &'static str, format: TextureFormat, data: &[u8]| -> TextureView {
+        let tex = render_device.create_texture_with_data(
+            &render_queue,
+            &TextureDescriptor {
+                label: Some(label),
+                size: Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            bevy::render::render_resource::TextureDataOrder::LayerMajor,
+            data,
+        );
+        tex.create_view(&Default::default())
+    };
+
+    let fallback_gi_view = make_1x1_tex("gi_fallback_irradiance", TextureFormat::Rgba16Float, &[0u8; 8]);
+    let fallback_dir_depth_view = make_1x1_tex("gi_fallback_dir_depth", TextureFormat::Rgba16Float, &[0u8; 8]);
+    let fallback_cloud_tex_view = make_1x1_tex("gi_fallback_sun_cloud", TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
+    let fallback_terrain_tex_view = make_1x1_tex("gi_fallback_sun_terrain", TextureFormat::Rgba32Float, &[0u8; 16]);
+    let fallback_motion_tex_view = make_1x1_tex("gi_fallback_motion_vectors", TextureFormat::Rgba16Float, &[0u8; 8]);
+
+    let sun_buf_size = std::mem::size_of::<crate::sun_visibility::SunVisibilityUniform>().max(80);
+    let fallback_sun_vis_buf = render_device.create_buffer(&BufferDescriptor {
+        label: Some("gi_fallback_sun_vis"),
+        size: sun_buf_size as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
-    let fallback_gi_view = fallback_tex.create_view(&Default::default());
+    render_queue.write_buffer(&fallback_sun_vis_buf, 0, &vec![0u8; sun_buf_size]);
+
+    let fallback_sun_sampler = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("gi_fallback_sun_sampler"),
+        address_mode_u: AddressMode::Repeat,
+        address_mode_v: AddressMode::Repeat,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..Default::default()
+    });
+
     let fallback_uniform = render_device.create_buffer(&BufferDescriptor {
         label: Some("gi_fallback_uniform"),
         size: std::mem::size_of::<GiLightingUniform>() as u64,
@@ -493,6 +564,7 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>, render_
     commands.insert_resource(GiFallbackBinding {
         uniform: fallback_uniform,
         texture: fallback_gi_view,
+        dir_depth_texture: fallback_dir_depth_view,
     });
     commands.insert_resource(GiPipelines {
         prepare_layout: prepare_layout_single,
@@ -513,6 +585,11 @@ fn init_gi_gpu(mut commands: Commands, render_device: Res<RenderDevice>, render_
         denoise,
         history_copy,
         denoise_param_bufs,
+        fallback_sun_vis_buf,
+        fallback_cloud_tex_view,
+        fallback_terrain_tex_view,
+        fallback_sun_sampler,
+        fallback_motion_tex_view,
         sharc_accum: None,
         sharc_resolved: None,
     });
@@ -612,6 +689,8 @@ fn prepare_gi_bindings(
             Option<&ExtractedCamera>,
             Option<&MainPassResolutionOverride>,
             Option<&TemporalJitter>,
+            Option<&ViewPrepassTextures>,
+            Option<&NvfSunVisibilityBindings>,
             &mut NvfGiBindings,
         ),
         With<GiActiveView>,
@@ -639,7 +718,7 @@ fn prepare_gi_bindings(
     states.0.retain(|e, _| views.get(*e).is_ok());
     history.prev_view_proj.retain(|e, _| views.get(*e).is_ok());
 
-    for (entity, view, cam, res_override, jitter, mut bindings) in &mut views {
+    for (entity, view, cam, res_override, jitter, prepass, sun_vis, mut bindings) in &mut views {
         let render_size = res_override
             .map(|r| r.0)
             .unwrap_or_else(|| UVec2::new(view.viewport.z.max(1), view.viewport.w.max(1)));
@@ -663,6 +742,7 @@ fn prepare_gi_bindings(
         ensure_view_tex(&render_device, &mut st.gi_irradiance[0], "gi_irradiance_0", half_size, TextureFormat::Rgba16Float);
         ensure_view_tex(&render_device, &mut st.gi_irradiance[1], "gi_irradiance_1", half_size, TextureFormat::Rgba16Float);
         ensure_view_tex(&render_device, &mut st.gi_scratch, "gi_irradiance_scratch", half_size, TextureFormat::Rgba16Float);
+        ensure_view_tex(&render_device, &mut st.dir_depth_tex, "gi_dir_depth", half_size, TextureFormat::Rgba16Float);
         ensure_view_tex(&render_device, &mut st.prev_hdr, "gi_prev_hdr", half_size, TextureFormat::Rgba16Float);
 
         let probe_bytes = (probe_count as u64 * 96).max(256).next_power_of_two();
@@ -681,6 +761,9 @@ fn prepare_gi_bindings(
         history.prev_view_proj.insert(entity, clip_from_world);
 
         let exposure = cam.map_or(1.0, |c| c.exposure).max(1e-6);
+        let has_mv = prepass
+            .and_then(|p| p.motion_vectors.as_ref())
+            .is_some_and(|t| t.texture.texture.sample_count() == 1);
 
         st.scene_uniform_data = GiSceneUniform {
             view_proj: clip_from_world,
@@ -705,6 +788,12 @@ fn prepare_gi_bindings(
                 extracted.debug_view as f32,
                 if scene_gpu.vertex_return_supported { 1.0 } else { 0.0 },
             ),
+            sky_params: Vec4::new(
+                extracted.sky_clearness,
+                extracted.sky_dir_scale,
+                if has_mv { 1.0 } else { 0.0 },
+                if sun_vis.is_some() { 1.0 } else { 0.0 },
+            ),
         };
 
         let su_bytes = bytemuck_scene_uniform(&st.scene_uniform_data);
@@ -720,6 +809,11 @@ fn prepare_gi_bindings(
             render_queue.write_buffer(buf, 0, su_bytes);
         }
 
+        let outdoor_ibl_retain = if extracted.is_interior {
+            1.0
+        } else {
+            1.0 - 0.30 * extracted.sky_occlusion.clamp(0.0, 1.0)
+        };
         let lu_val = GiLightingUniform {
             params: Vec4::new(
                 extracted.bounce_strength,
@@ -733,6 +827,7 @@ fn prepare_gi_bindings(
                 render_size.x as f32,
                 render_size.y as f32,
             ),
+            sky: Vec4::new(outdoor_ibl_retain, 0.0, 0.0, 0.0),
         };
         let ub = st.lighting_uniform.get_or_insert_with(|| UniformBuffer::from(lu_val));
         ub.set(lu_val);
@@ -743,10 +838,16 @@ fn prepare_gi_bindings(
             .as_ref()
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| fallback.texture.clone());
+        let dir_depth_view = st
+            .dir_depth_tex
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| fallback.dir_depth_texture.clone());
 
         if let Some(u_buf) = ub.buffer() {
             bindings.uniform = u_buf.clone();
             bindings.texture = tex_view;
+            bindings.dir_depth_texture = dir_depth_view;
         }
     }
 }
@@ -759,9 +860,9 @@ fn bytemuck_scene_uniform(u: &GiSceneUniform) -> &[u8] {
 /// Core3d pre-MainPass compute graph:
 /// Prepare -> ProbesPlace (with reprojection) -> Trace (warp-packed RayQuery + SHaRC) ->
 /// HashResolve -> ProbeFilter (3x3 probe bilateral) -> Resolve -> Denoise (H1/V1/H2/V2).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn gi_pass(
-    view: ViewQuery<(Entity, Option<&ViewPrepassTextures>), With<GiActiveView>>,
+    view: ViewQuery<(Entity, Option<&ViewPrepassTextures>, Option<&NvfSunVisibilityBindings>), With<GiActiveView>>,
     extracted: Res<GiExtractedScene>,
     scene_gpu: Option<Res<GiSceneGpu>>,
     pipelines: Option<Res<GiPipelines>>,
@@ -788,7 +889,7 @@ fn gi_pass(
         return;
     };
 
-    let (entity, prepass) = view.into_inner();
+    let (entity, prepass, sun_vis) = view.into_inner();
     let Some(prepass) = prepass else { return };
     let Some(depth_tex) = prepass.depth.as_ref() else { return };
     let Some(depth_only_view) = prepass.depth_only_view() else { return };
@@ -804,6 +905,7 @@ fn gi_pass(
         Some(gi_cur),
         Some(gi_prev),
         Some(gi_scratch),
+        Some(dir_depth_tex),
         Some(prev_hdr),
         Some(probes_raw),
         Some(probes_filt_cur),
@@ -816,6 +918,7 @@ fn gi_pass(
         &st.gi_irradiance[cur_idx],
         &st.gi_irradiance[prev_idx],
         &st.gi_scratch,
+        &st.dir_depth_tex,
         &st.prev_hdr,
         &st.probes_raw,
         &st.probes_filtered[cur_idx],
@@ -827,6 +930,15 @@ fn gi_pass(
 
     let inst_buf = scene_gpu.instance_buffer.as_ref().unwrap_or(&scene_gpu.fallback_instance_buffer);
     let light_buf = scene_gpu.light_buffer.as_ref().unwrap_or(&scene_gpu.fallback_light_buffer);
+    let motion_view = prepass
+        .motion_vectors
+        .as_ref()
+        .filter(|t| t.texture.texture.sample_count() == 1)
+        .map_or(&pipelines.fallback_motion_tex_view, |t| &t.texture.default_view);
+    let sun_vis_buf = sun_vis.map_or(&pipelines.fallback_sun_vis_buf, |s| &s.uniform);
+    let sun_cloud_view = sun_vis.map_or(&pipelines.fallback_cloud_tex_view, |s| &s.cloud_texture);
+    let sun_terrain_view = sun_vis.map_or(&pipelines.fallback_terrain_tex_view, |s| &s.terrain_texture);
+    let sun_sampler = sun_vis.map_or(&pipelines.fallback_sun_sampler, |s| &s.sampler);
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -857,6 +969,7 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&hn.1) },
             wgpu::BindGroupEntry { binding: 3, resource: probes_filt_prev.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: probes_raw.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(motion_view) },
         ],
     });
     let bg_trace = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -872,6 +985,10 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 6, resource: sharc_resolved.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&prev_hdr.1) },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&hd_prev.1) },
+            wgpu::BindGroupEntry { binding: 9, resource: sun_vis_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(sun_cloud_view) },
+            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(sun_terrain_view) },
+            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(sun_sampler) },
         ],
     });
     let bg_hash = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -904,6 +1021,8 @@ fn gi_pass(
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gi_prev.1) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&hd_prev.1) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&gi_cur.1) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(motion_view) },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&dir_depth_tex.1) },
         ],
     });
 

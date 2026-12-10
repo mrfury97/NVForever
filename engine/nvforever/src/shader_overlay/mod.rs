@@ -487,11 +487,13 @@ impl Plugin for ShaderOverlayPlugin {
             .and_then(|v| PageId::from_env(&v))
             .unwrap_or(PageId::Shadows);
 
-        if std::env::var("NVF_GI_ENABLE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-        {
-            cfg.gi.enabled = true;
+        if let Ok(gi_env) = std::env::var("NVF_GI_ENABLE") {
+            let v = gi_env.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "true" | "on") {
+                cfg.gi.enabled = true;
+            } else if matches!(v.as_str(), "0" | "false" | "off") {
+                cfg.gi.enabled = false;
+            }
         }
         if let Some(d) = std::env::var("NVF_GI_DEBUG")
             .ok()

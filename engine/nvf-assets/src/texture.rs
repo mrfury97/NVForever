@@ -100,6 +100,8 @@ pub struct TextureCache {
     /// Counts changes to `map`, so a copy of it for worker threads is made again only
     /// when it changed ([`Self::snapshot`]).
     generation: u64,
+    /// Mean linear diffuse RGB per loaded 2D texture handle (computed from the smallest mip at load time).
+    mean_rgb: HashMap<AssetId<Image>, [f32; 3]>,
     pub failures: Vec<String>,
 }
 
@@ -108,6 +110,11 @@ impl TextureCache {
     /// alpha of ([`WorkerTextures::solid_texels`]).
     pub fn worker_textures(&self) -> Arc<WorkerTextures> {
         self.workers.clone()
+    }
+
+    /// Cached 1x1 mean linear RGB color for an image loaded through this cache.
+    pub fn mean_rgb(&self, id: AssetId<Image>) -> Option<[f32; 3]> {
+        self.mean_rgb.get(&id).copied()
     }
 }
 
@@ -720,7 +727,10 @@ impl TextureCache {
                 || (!canonical.contains(&w.handle.id()) && held_beyond(&w.handle, 1))
         });
         let drop = idle.sweep_timed(now, entries, keep.secs, keep.max, |k| ids.get(k).and_then(|&id| hints.since(id)));
-        for ((p, usage, clamp), _) in &drop {
+        for (k @ (p, usage, clamp), _) in &drop {
+            if let Some(id) = ids.get(k) {
+                self.mean_rgb.remove(id);
+            }
             (if *clamp { &mut self.clamped } else { &mut self.map }).remove(&(p.clone(), *usage));
         }
         self.generation += u64::from(!drop.is_empty());
@@ -736,7 +746,11 @@ impl TextureCache {
         for (key, w) in entries.iter_mut() {
             let Some(mut image) = w.image.take() else { continue };
             filtering::publish(&mut image);
+            let mean = mean_linear_rgb(&image);
             if images.insert(w.handle.id(), image).is_ok() {
+                if let Some(rgb) = mean {
+                    self.mean_rgb.insert(w.handle.id(), rgb);
+                }
                 self.map.entry(key.clone()).or_insert_with(|| Some((w.handle.clone(), w.lacks_alpha)));
                 n += 1;
             }
@@ -975,7 +989,12 @@ impl TextureCache {
             if let Some(w) = entries.get_mut(&(path.clone(), usage)) {
                 if let Some(mut image) = w.image.take() {
                     filtering::publish(&mut image);
-                    let _ = images.insert(w.handle.id(), image);
+                    let mean = mean_linear_rgb(&image);
+                    if images.insert(w.handle.id(), image).is_ok() {
+                        if let Some(rgb) = mean {
+                            self.mean_rgb.insert(w.handle.id(), rgb);
+                        }
+                    }
                     w.stored_at = Some(0.0);
                 }
                 let h = (w.handle.clone(), w.lacks_alpha);
@@ -1023,7 +1042,12 @@ impl TextureCache {
                         d.address_mode_v = ImageAddressMode::ClampToEdge;
                     }
                 }
-                Some((images.add(image), lacks_alpha))
+                let mean = mean_linear_rgb(&image);
+                let img_handle = images.add(image);
+                if let Some(rgb) = mean {
+                    self.mean_rgb.insert(img_handle.id(), rgb);
+                }
+                Some((img_handle, lacks_alpha))
             }
             Err(e) => {
                 texture_failed(&mut self.failures, &path, &e);
@@ -2467,4 +2491,148 @@ mod dx10_tests {
         assert_eq!(cache.map.get(&key), Some(&None));
         assert_eq!(cache.failures.len(), 1);
     }
+
+    #[test]
+    fn mean_linear_rgb_decodes_rgba_bc1_and_bc3_smallest_mip() {
+        // 2x2 -> 1x1 Rgba8UnormSrgb: mip 0 is 4 pixels (16 B), mip 1 is 1 pixel [200, 100, 50, 255].
+        let mut rgba = vec![255u8; 16];
+        rgba.extend_from_slice(&[200, 100, 50, 255]);
+        let img = super::checked_image(2, 2, 2, TextureFormat::Rgba8UnormSrgb, rgba).unwrap();
+        let mean = super::mean_linear_rgb(&img).unwrap();
+        assert!((mean[0] - super::srgb_to_linear(200.0 / 255.0)).abs() < 1e-4);
+        assert!((mean[1] - super::srgb_to_linear(100.0 / 255.0)).abs() < 1e-4);
+        assert!((mean[2] - super::srgb_to_linear(50.0 / 255.0)).abs() < 1e-4);
+
+        // Linear Rgba8Unorm [128, 128, 128, 255] -> ~0.502.
+        let lin_img = super::checked_image(1, 1, 1, TextureFormat::Rgba8Unorm, vec![128, 128, 128, 255]).unwrap();
+        let lin_mean = super::mean_linear_rgb(&lin_img).unwrap();
+        assert!((lin_mean[0] - 128.0 / 255.0).abs() < 1e-4);
+
+        // BC1/DXT1 4x4 single block: pure red c0=0xF800, pure red c1=0xF800 -> red channel dominates.
+        let mut bc1_block = [0u8; 8];
+        bc1_block[0..2].copy_from_slice(&0xF800u16.to_le_bytes());
+        bc1_block[2..4].copy_from_slice(&0xF800u16.to_le_bytes());
+        let bc1_img = super::checked_image(4, 4, 1, TextureFormat::Bc1RgbaUnormSrgb, bc1_block.to_vec()).unwrap();
+        let bc1_mean = super::mean_linear_rgb(&bc1_img).unwrap();
+        assert!(bc1_mean[0] > 0.85 && bc1_mean[1] <= 0.05 && bc1_mean[2] <= 0.05);
+
+        // BC3/DXT5 4x4 single block: color endpoints in bytes 8..12, pure green c0=0x07E0, c1=0x07E0.
+        let mut bc3_block = [0u8; 16];
+        bc3_block[8..10].copy_from_slice(&0x07E0u16.to_le_bytes());
+        bc3_block[10..12].copy_from_slice(&0x07E0u16.to_le_bytes());
+        let bc3_img = super::checked_image(4, 4, 1, TextureFormat::Bc3RgbaUnormSrgb, bc3_block.to_vec()).unwrap();
+        let bc3_mean = super::mean_linear_rgb(&bc3_img).unwrap();
+        assert!(bc3_mean[1] > 0.85 && bc3_mean[0] <= 0.05 && bc3_mean[2] <= 0.05);
+    }
+}
+
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+#[inline]
+fn rgb565_to_rgb(c: u16) -> [f32; 3] {
+    let r = ((c >> 11) & 0x1F) as f32 / 31.0;
+    let g = ((c >> 5) & 0x3F) as f32 / 63.0;
+    let b = (c & 0x1F) as f32 / 31.0;
+    [r, g, b]
+}
+
+fn mean_linear_rgb(image: &Image) -> Option<[f32; 3]> {
+    if image.texture_descriptor.dimension != TextureDimension::D2
+        || image.texture_descriptor.size.depth_or_array_layers != 1
+    {
+        return None;
+    }
+    let data = image.data.as_deref()?;
+    let w = image.width();
+    let h = image.height();
+    let mips = image.texture_descriptor.mip_level_count.max(1);
+    let format = image.texture_descriptor.format;
+    let (bw, bh) = format.block_dimensions();
+    let block_bytes = format.block_copy_size(None)? as usize;
+
+    let mut offset = 0usize;
+    for m in 0..(mips - 1) {
+        let lw = (w >> m).max(1);
+        let lh = (h >> m).max(1);
+        let level_bytes = (lw.div_ceil(bw) * lh.div_ceil(bh)) as usize * block_bytes;
+        offset = offset.checked_add(level_bytes)?;
+    }
+    let lw = (w >> (mips - 1)).max(1);
+    let lh = (h >> (mips - 1)).max(1);
+    let expected_last = (lw.div_ceil(bw) * lh.div_ceil(bh)) as usize * block_bytes;
+    let slice = data.get(offset..offset.checked_add(expected_last)?)?;
+
+    let is_srgb = matches!(
+        format,
+        TextureFormat::Rgba8UnormSrgb
+            | TextureFormat::Bc1RgbaUnormSrgb
+            | TextureFormat::Bc2RgbaUnormSrgb
+            | TextureFormat::Bc3RgbaUnormSrgb
+    );
+    let to_lin = |v: [f32; 3]| -> [f32; 3] {
+        if is_srgb {
+            [srgb_to_linear(v[0]), srgb_to_linear(v[1]), srgb_to_linear(v[2])]
+        } else {
+            v
+        }
+    };
+
+    let mut acc = [0.0f32; 3];
+    let mut count = 0u32;
+    match format {
+        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
+            let total = (lw * lh) as usize;
+            let step = (total / 64).max(1);
+            for idx in (0..total).step_by(step) {
+                let p = &slice[idx * 4..idx * 4 + 4];
+                let rgb = to_lin([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]);
+                acc[0] += rgb[0];
+                acc[1] += rgb[1];
+                acc[2] += rgb[2];
+                count += 1;
+            }
+        }
+        TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => {
+            let total = slice.len() / 8;
+            let step = (total / 64).max(1);
+            for idx in (0..total).step_by(step) {
+                let b = &slice[idx * 8..idx * 8 + 8];
+                let c0 = to_lin(rgb565_to_rgb(u16::from_le_bytes([b[0], b[1]])));
+                let c1 = to_lin(rgb565_to_rgb(u16::from_le_bytes([b[2], b[3]])));
+                acc[0] += 0.5 * (c0[0] + c1[0]);
+                acc[1] += 0.5 * (c0[1] + c1[1]);
+                acc[2] += 0.5 * (c0[2] + c1[2]);
+                count += 1;
+            }
+        }
+        TextureFormat::Bc2RgbaUnorm
+        | TextureFormat::Bc2RgbaUnormSrgb
+        | TextureFormat::Bc3RgbaUnorm
+        | TextureFormat::Bc3RgbaUnormSrgb => {
+            let total = slice.len() / 16;
+            let step = (total / 64).max(1);
+            for idx in (0..total).step_by(step) {
+                let b = &slice[idx * 16..idx * 16 + 16];
+                let c0 = to_lin(rgb565_to_rgb(u16::from_le_bytes([b[8], b[9]])));
+                let c1 = to_lin(rgb565_to_rgb(u16::from_le_bytes([b[10], b[11]])));
+                acc[0] += 0.5 * (c0[0] + c1[0]);
+                acc[1] += 0.5 * (c0[1] + c1[1]);
+                acc[2] += 0.5 * (c0[2] + c1[2]);
+                count += 1;
+            }
+        }
+        _ => return None,
+    }
+    if count == 0 {
+        return None;
+    }
+    let inv = 1.0 / count as f32;
+    Some([
+        (acc[0] * inv).clamp(0.04, 0.92),
+        (acc[1] * inv).clamp(0.04, 0.92),
+        (acc[2] * inv).clamp(0.04, 0.92),
+    ])
 }

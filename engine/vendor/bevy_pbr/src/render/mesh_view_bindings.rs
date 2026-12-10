@@ -114,7 +114,7 @@ bitflags::bitflags! {
         const NVF_SKIN_ALBEDO                  = 1 << 21;
         // NVForever Bend screen-space shadows: binding 53 ([`NvfBendShadowsBindings`]).
         const NVF_BEND_SHADOWS                 = 1 << 22;
-        // NVForever Two-Level GI-1.0 radiance & sky visibility: bindings 54-55 ([`NvfGiBindings`]).
+        // NVForever Two-Level GI-1.0 radiance, direction & sky visibility: bindings 54-56 ([`NvfGiBindings`]).
         const NVF_GI_RADIANCE                  = 1 << 23;
     }
 }
@@ -226,14 +226,17 @@ pub struct NvfBendShadowsBindings {
 }
 
 /// NVForever Two-Level GI-1.0 radiance cache + sky visibility (nvforever `gi.rs`), at bindings
-/// 54 (uniform) and 55 (half-res `Rgba16Float` unfilterable 2D texture read with `textureLoad`:
-/// `.rgb` = multi-bounce indirect diffuse irradiance, `.a` = ray-traced sky visibility `0..1`).
-/// A view with it gets [`MeshPipelineViewLayoutKey::NVF_GI_RADIANCE`] and bindings 54-55, and
+/// 54 (uniform), 55 (half-res `Rgba16Float` unfilterable 2D texture read with `textureLoad`:
+/// `.rgb` = multi-bounce indirect diffuse irradiance, `.a` = ray-traced sky visibility `0..1`),
+/// and 56 (half-res `Rgba16Float` unfilterable 2D texture: `.xyz` = dominant L1 bounce direction,
+/// `.w` = half-res depth for bilateral full-res upsample).
+/// A view with it gets [`MeshPipelineViewLayoutKey::NVF_GI_RADIANCE`] and bindings 54-56, and
 /// its depth-writing pipelines `MeshPipelineKey::NVF_GI_RADIANCE` (`NVF_GI_RADIANCE`).
 #[derive(Component, Clone)]
 pub struct NvfGiBindings {
     pub uniform: Buffer,
     pub texture: TextureView,
+    pub dir_depth_texture: TextureView,
 }
 
 impl MeshPipelineViewLayoutKey {
@@ -765,6 +768,10 @@ fn layout_entries(
                 55,
                 texture_2d(TextureSampleType::Float { filterable: false }),
             ),
+            (
+                56,
+                texture_2d(TextureSampleType::Float { filterable: false }),
+            ),
         ));
     }
 
@@ -1280,8 +1287,11 @@ pub fn prepare_mesh_view_bind_groups(
             // gave the view's pipelines `MeshPipelineKey::NVF_GI_RADIANCE`.
             if let Some(gi) = nvf_gi {
                 layout_key |= MeshPipelineViewLayoutKey::NVF_GI_RADIANCE;
-                entries = entries
-                    .extend_with_indices(((54, gi.uniform.as_entire_binding()), (55, &gi.texture)));
+                entries = entries.extend_with_indices((
+                    (54, gi.uniform.as_entire_binding()),
+                    (55, &gi.texture),
+                    (56, &gi.dir_depth_texture),
+                ));
             }
 
             let environment_map_bind_group_entries =

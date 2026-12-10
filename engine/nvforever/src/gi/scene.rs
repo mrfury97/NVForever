@@ -33,8 +33,14 @@ use super::GiTuning;
 pub const MAX_TLAS_INSTANCES: usize = 16_384;
 /// Maximum dynamic local point/spot lights extracted into the trace uniform/storage list.
 pub const MAX_GI_LIGHTS: usize = 128;
-/// World-space cutoff radius around the main camera for TLAS instance collection (game units).
+/// World-space cutoff radius around the main camera for near TLAS instance collection (game units).
 pub const MAX_INSTANCE_RANGE: f32 = 10_000.0;
+/// Extended reach for large far-field LOD buildings/mountains/cliffs so low sun & skyline shadows work outdoors.
+pub const MAX_FAR_LOD_RANGE: f32 = 35_000.0;
+/// Minimum world-space bounding radius (game units) required for an instance beyond `MAX_INSTANCE_RANGE`.
+const FAR_LOD_MIN_RADIUS: f32 = 400.0;
+/// Maximum distant LOD instances admitted into the TLAS per extraction scan.
+const MAX_FAR_LOD_INSTANCES: usize = 256;
 /// Cap on new BLAS builds per frame to prevent streaming hitches.
 const MAX_BLAS_BUILDS_PER_FRAME: usize = 64;
 
@@ -108,6 +114,8 @@ pub struct GiSceneUniform {
     pub settings: Vec4,
     /// x: bounce_strength, y: sky_occlusion, z: debug_view, w: vertex_return_supported (>0.5)
     pub render_params: Vec4,
+    /// x: physical_sky_clearness, y: sky_dir_scale, z: has_motion_vectors (>0.5), w: sun_vis_active (>0.5)
+    pub sky_params: Vec4,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +145,8 @@ pub struct GiExtractedScene {
     pub sun_enabled: bool,
     pub sky_zenith: Vec3,
     pub sky_horizon: Vec3,
+    pub sky_clearness: f32,
+    pub sky_dir_scale: f32,
     pub instances: Vec<ExtractedInstance>,
     pub lights: Vec<GiLightGpu>,
 }
@@ -144,6 +154,20 @@ pub struct GiExtractedScene {
 fn color_to_linear_rgb(c: Color) -> Vec3 {
     let l = c.to_linear();
     Vec3::new(l.red.max(0.0), l.green.max(0.0), l.blue.max(0.0))
+}
+
+fn material_albedo(
+    base: Color,
+    tex: Option<&Handle<Image>>,
+    textures: Option<&nvf_assets::TextureCache>,
+) -> Vec3 {
+    let mut rgb = color_to_linear_rgb(base);
+    if let (Some(h), Some(cache)) = (tex, textures) {
+        if let Some(mean) = cache.mean_rgb(h.id()) {
+            rgb *= Vec3::from_array(mean);
+        }
+    }
+    rgb.clamp(Vec3::splat(0.03), Vec3::splat(0.95))
 }
 
 type GiMeshQuery<'w, 's> = Query<
@@ -169,6 +193,7 @@ type GiExtractWorld<'w> = (
     Option<Res<'w, Assets<NifMaterial>>>,
     Option<Res<'w, Assets<StandardMaterial>>>,
     Option<Res<'w, Assets<TerrainMaterial>>>,
+    Option<Res<'w, nvf_assets::TextureCache>>,
 );
 
 /// Extract ray-tracable world meshes, materials, sky/sun, and local lights for GI.
@@ -193,7 +218,7 @@ pub fn extract_gi_scene(
     mut last_extract_cam: Local<Vec3>,
     mut was_enabled: Local<bool>,
 ) {
-    let (tuning, sky, ambient, nif_mats, std_mats, terrain_mats) = &*world_res;
+    let (tuning, sky, ambient, nif_mats, std_mats, terrain_mats, tex_cache) = &*world_res;
     let mut out = GiExtractedScene::default();
     let ray_query_ok = scene_gpu.as_ref().is_some_and(|g| g.ray_query_supported);
     let Some(tuning) = tuning.as_deref().filter(|t| super::is_active(Some(t))) else {
@@ -228,6 +253,7 @@ pub fn extract_gi_scene(
             commands.entity(cam_render_entity).insert(NvfGiBindings {
                 uniform: fb.uniform.clone(),
                 texture: fb.texture.clone(),
+                dir_depth_texture: fb.dir_depth_texture.clone(),
             });
         }
     }
@@ -269,6 +295,7 @@ pub fn extract_gi_scene(
     }
     if let Some(s) = sky.as_deref() {
         if s.interior.is_none() {
+            out.sky_clearness = s.physical_sky_clearness();
             if physical {
                 let d = s.physical_cloud_light();
                 out.sky_zenith = Vec3::from_array(d.upper).max(Vec3::ZERO);
@@ -279,23 +306,45 @@ pub fn extract_gi_scene(
                 out.sky_horizon = amb_col * amb_lum.max(0.0);
                 out.sky_zenith = out.sky_horizon * 1.15;
             }
+            if out.sky_clearness > 0.05 {
+                let sample_dirs = [
+                    Vec3::Y,
+                    Vec3::new(0.866, 0.5, 0.0),
+                    Vec3::new(-0.866, 0.5, 0.0),
+                    Vec3::new(0.0, 0.5, 0.866),
+                    Vec3::new(0.0, 0.5, -0.866),
+                ];
+                let luma_v = |v: Vec3| v.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                let phys_luma = sample_dirs
+                    .iter()
+                    .map(|&d| luma_v(crate::sky::eval_physical_sky(d, out.sun_dir, out.sky_clearness)))
+                    .sum::<f32>()
+                    / sample_dirs.len() as f32;
+                let target_luma = (luma_v(out.sky_zenith) * 0.4 + luma_v(out.sky_horizon) * 0.6).max(0.0);
+                if phys_luma > 1e-4 {
+                    out.sky_dir_scale = (target_luma / phys_luma).clamp(0.0, 2.5);
+                }
+            }
         }
     }
 
-    // Collect nearest world-layer meshes within MAX_INSTANCE_RANGE (throttled to every 4 frames,
-    // >128 unit camera move, startup, or while BLASes are still catching up).
+    // Collect nearest world-layer meshes within MAX_INSTANCE_RANGE (+ large far-field LODs out to MAX_FAR_LOD_RANGE),
+    // throttled to every 4 frames, >128 unit camera move, startup, or while BLASes are still catching up.
     let need_mesh_scan = !*was_enabled
         || (*extract_frame).is_multiple_of(4)
         || cam_pos.distance_squared(*last_extract_cam) > 128.0 * 128.0
         || scene_gpu.as_ref().is_some_and(|g| g.has_pending_blases || g.tlas.is_none());
 
     let max_dist_sq = MAX_INSTANCE_RANGE * MAX_INSTANCE_RANGE;
+    let max_far_dist_sq = MAX_FAR_LOD_RANGE * MAX_FAR_LOD_RANGE;
     if need_mesh_scan {
         let layer0 = RenderLayers::layer(0);
         prev_instances.clear();
+        let mut far_instances: Vec<ExtractedInstance> = Vec::new();
         let nif_assets = nif_mats.as_deref();
         let std_assets = std_mats.as_deref();
         let ter_assets = terrain_mats.as_deref();
+        let textures = tex_cache.as_deref();
 
         for (mesh3d, gt, vis, aabb, layers, nif_h, std_h, ter_h) in &meshes {
             if let Some(l) = layers {
@@ -305,13 +354,11 @@ pub fn extract_gi_scene(
             }
             let world_center = aabb.map_or_else(|| gt.translation(), |b| gt.transform_point(Vec3::from(b.center)));
             let dist_sq = world_center.distance_squared(cam_pos);
-            if dist_sq > max_dist_sq || !dist_sq.is_finite() {
+            let limit_sq = if is_interior { max_dist_sq } else { max_far_dist_sq };
+            if dist_sq > limit_sq || !dist_sq.is_finite() {
                 continue;
             }
-            if !vis.get() && dist_sq > 3000.0 * 3000.0 {
-                continue;
-            }
-            if let Some(b) = aabb {
+            let world_radius = aabb.map(|b| {
                 let af = gt.affine();
                 let max_scale = af
                     .matrix3
@@ -321,11 +368,23 @@ pub fn extract_gi_scene(
                     .max(af.matrix3.z_axis.length_squared())
                     .sqrt()
                     .max(1e-4);
-                let radius = Vec3::from(b.half_extents).length() * max_scale;
-                if (radius < 18.0 && dist_sq > 1600.0 * 1600.0)
-                    || (radius < 48.0 && dist_sq > 4000.0 * 4000.0)
-                {
+                Vec3::from(b.half_extents).length() * max_scale
+            });
+            let is_far = dist_sq > max_dist_sq;
+            if is_far {
+                if !world_radius.is_some_and(|r| r >= FAR_LOD_MIN_RADIUS) {
                     continue;
+                }
+            } else {
+                if !vis.get() && dist_sq > 3000.0 * 3000.0 {
+                    continue;
+                }
+                if let Some(radius) = world_radius {
+                    if (radius < 18.0 && dist_sq > 1600.0 * 1600.0)
+                        || (radius < 48.0 && dist_sq > 4000.0 * 4000.0)
+                    {
+                        continue;
+                    }
                 }
             }
 
@@ -333,7 +392,7 @@ pub fn extract_gi_scene(
                 let ew = m.base.emissive_exposure_weight.clamp(0.0, 1.0);
                 let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
                 (
-                    color_to_linear_rgb(m.base.base_color),
+                    material_albedo(m.base.base_color, m.base.base_color_texture.as_ref(), textures),
                     color_to_linear_rgb(Color::LinearRgba(m.base.emissive)) * e_scale,
                     m.base.perceptual_roughness.clamp(0.05, 1.0),
                     m.base.metallic.clamp(0.0, 1.0),
@@ -342,7 +401,7 @@ pub fn extract_gi_scene(
                 let ew = m.emissive_exposure_weight.clamp(0.0, 1.0);
                 let e_scale = 1.0 - ew + ew / light_unit().max(1.0);
                 (
-                    color_to_linear_rgb(m.base_color),
+                    material_albedo(m.base_color, m.base_color_texture.as_ref(), textures),
                     color_to_linear_rgb(Color::LinearRgba(m.emissive)) * e_scale,
                     m.perceptual_roughness.clamp(0.05, 1.0),
                     m.metallic.clamp(0.0, 1.0),
@@ -350,9 +409,9 @@ pub fn extract_gi_scene(
             } else if let Some(m) = ter_h.and_then(|h| ter_assets.and_then(|a| a.get(&h.0))) {
                 let base = color_to_linear_rgb(m.base.base_color);
                 // Terrain quad base materials often hold white base_color while textures supply earth tone;
-                // bias pure-white terrain base down slightly toward neutral Mojave ground reflectance.
+                // tint un-textured terrain downward toward neutral Mojave soil reflectance.
                 let tinted = if base.x > 0.92 && base.y > 0.92 && base.z > 0.92 {
-                    Vec3::new(0.42, 0.36, 0.29)
+                    Vec3::new(0.30, 0.23, 0.16)
                 } else {
                     base
                 };
@@ -361,7 +420,7 @@ pub fn extract_gi_scene(
                 (Vec3::splat(0.45), Vec3::ZERO, 0.75, 0.0)
             };
 
-            prev_instances.push(ExtractedInstance {
+            let inst = ExtractedInstance {
                 mesh_id: mesh3d.0.id(),
                 transform: affine_to_row_major_3x4(gt),
                 dist_sq,
@@ -369,13 +428,24 @@ pub fn extract_gi_scene(
                     albedo_roughness: albedo.clamp(Vec3::ZERO, Vec3::splat(1.0)).extend(roughness),
                     emissive_metallic: emissive.max(Vec3::ZERO).extend(metallic),
                 },
-            });
+            };
+            if is_far {
+                far_instances.push(inst);
+            } else {
+                prev_instances.push(inst);
+            }
         }
 
-        if prev_instances.len() > MAX_TLAS_INSTANCES {
-            prev_instances.select_nth_unstable_by(MAX_TLAS_INSTANCES, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
-            prev_instances.truncate(MAX_TLAS_INSTANCES);
+        if far_instances.len() > MAX_FAR_LOD_INSTANCES {
+            far_instances.select_nth_unstable_by(MAX_FAR_LOD_INSTANCES, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
+            far_instances.truncate(MAX_FAR_LOD_INSTANCES);
         }
+        let near_cap = MAX_TLAS_INSTANCES.saturating_sub(far_instances.len());
+        if prev_instances.len() > near_cap {
+            prev_instances.select_nth_unstable_by(near_cap, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
+            prev_instances.truncate(near_cap);
+        }
+        prev_instances.extend(far_instances);
         std::mem::swap(&mut out.instances, &mut prev_instances);
         out.instances_updated = true;
         *last_extract_cam = cam_pos;
