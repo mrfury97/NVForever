@@ -357,6 +357,48 @@ pub fn volume_for(lo: [f32; 3], hi: [f32; 3], dead: bool) -> HitVolume {
 }
 
 
+/// Distance (game units) within which actors always maintain full per-limb hit capsules.
+pub const DETAILED_HITVOL_RADIUS: f32 = 2000.0;
+/// Cosine of half-angle cone (~16 deg) around player crosshair promoting distant calm actors
+/// to full per-limb capsules before a shot or VATS check occurs.
+pub const CROSSHAIR_CONE_COS: f32 = 0.96;
+/// Deadband (game units) for coarse single-capsule volume updates.
+const COARSE_HITVOL_EPS: f32 = 3.0;
+
+/// Whether an actor needs full per-limb capsules this frame rather than a single coarse capsule.
+pub fn wants_detailed_parts(
+    actor_pos: [f32; 3],
+    cam_pos: Option<[f32; 3]>,
+    cam_fwd: Option<[f32; 3]>,
+    in_combat: bool,
+    is_puppet: bool,
+    promoted: bool,
+) -> bool {
+    let Some(c) = cam_pos else {
+        return true;
+    };
+    if in_combat || is_puppet || promoted {
+        return true;
+    }
+    let dx = actor_pos[0] - c[0];
+    let dy = actor_pos[1] - c[1];
+    let dz = actor_pos[2] - c[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if dist_sq <= DETAILED_HITVOL_RADIUS * DETAILED_HITVOL_RADIUS {
+        return true;
+    }
+    if let Some(fwd) = cam_fwd {
+        let inv_len = dist_sq.sqrt().recip();
+        if inv_len.is_finite() {
+            let dot = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) * inv_len;
+            if dot >= CROSSHAIR_CONE_COS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// What the walk for the bounds reads of a mesh.
 type BoundsPart = (&'static RefVisual, &'static Aabb, &'static GlobalTransform, &'static InheritedVisibility);
 
@@ -398,6 +440,7 @@ fn sync_volumes(
     sim: Res<SimState>,
     script: Option<Res<crate::script::ScriptState>>,
     posed: Res<ActorParts>,
+    camera: Query<&GlobalTransform, With<crate::PlayerCamera>>,
     parts: CandidateParts,
     creatures: Query<(&CreatureBbx, &GlobalTransform, &InheritedVisibility)>,
     mut compare: Option<ResMut<ScanCompare>>,
@@ -432,6 +475,9 @@ fn sync_volumes(
             }
         }
     }
+    let cam_pose = camera.single().ok().map(|gt| (space::to_game(gt.translation()), space::to_game(gt.forward().as_vec3())));
+    let cam_pos = cam_pose.map(|(p, _)| p);
+    let cam_fwd = cam_pose.map(|(_, f)| f);
     for (&id, &(lo, hi)) in &bounds {
         let dead = crate::combat::is_dead(script.as_deref(), id);
         let v = volume_for(lo, hi, dead);
@@ -458,7 +504,13 @@ fn sync_volumes(
             let block = if not_pushable { block } else { blocks.standing_now(id).map_or(block, |at| block.standing_at(at)) };
             blocks.list.push(held.get(&id).copied().unwrap_or(block));
         }
-        match posed {
+        let actor_center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+        let in_combat = script
+            .as_deref()
+            .and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| rt.game.awareness.get(FormId(id)).is_some_and(|a| a.state.in_combat()));
+        let detailed = wants_detailed_parts(actor_center, cam_pos, cam_fwd, in_combat, puppet, false);
+        match posed.filter(|_| detailed) {
             Some(p) => {
                 let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
                 let caps = part_capsules(&p.segments, size);
@@ -467,7 +519,13 @@ fn sync_volumes(
                 }
                 phys.world.set_actor_parts(id, v, &caps);
             }
-            None => phys.world.set_actor_volume(id, v),
+            None => {
+                let skip_coarse = phys.world.actor_part_count(id) == 0
+                    && phys.world.actor_volume(id).is_some_and(|prev| fnv_phys::coarse_volume_close(&prev, &v, COARSE_HITVOL_EPS));
+                if !skip_coarse {
+                    phys.world.set_actor_volume(id, v);
+                }
+            }
         }
     }
     if bounds.len() != vols.count {
@@ -1487,5 +1545,14 @@ mod tests {
         let l = app.world().resource::<ScanLog>();
         assert_eq!((l.frames, l.total), (2, [2, 2, 2, 2]));
         assert_eq!(l.most, ScanCounts { matched: 1, visible: 1, accepted: 1, actors: 1 });
+    }
+
+    #[test]
+    fn coarse_vs_detailed_hitvol_promotion_rules() {
+        assert!(wants_detailed_parts([5000.0, 0.0, 0.0], None, None, false, false, false), "no camera keeps full parts");
+        assert!(wants_detailed_parts([1500.0, 0.0, 0.0], Some([0.0, 0.0, 0.0]), Some([1.0, 0.0, 0.0]), false, false, false), "within near radius");
+        assert!(wants_detailed_parts([5000.0, 0.0, 0.0], Some([0.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0]), true, false, false), "in combat always detailed");
+        assert!(wants_detailed_parts([5000.0, 100.0, 0.0], Some([0.0, 0.0, 0.0]), Some([1.0, 0.0, 0.0]), false, false, false), "crosshair cone promotes distant sniper target");
+        assert!(!wants_detailed_parts([5000.0, 0.0, 0.0], Some([0.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), false, false, false), "distant calm off-axis actor uses coarse capsule");
     }
 }

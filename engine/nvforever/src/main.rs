@@ -2626,6 +2626,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<world::LateMeshes>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes).chain())
     .add_systems(Last, world::report)
+    .init_resource::<locomotion::PosedActorsThisFrame>()
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     // Clips that drive actors' part materials (the Securitron screens), once posed.
     .add_systems(Update, actor_materials::pose.after(locomotion::drive).run_if(nvf_play::photo_mode::view_live))
@@ -3682,17 +3683,57 @@ struct AnimCost {
     switched: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_animations(
     time: Res<Time>,
+    camera: Query<(&GlobalTransform, Option<&bevy::camera::primitives::Frustum>), fly::WorldCamera>,
     // A full-detail ring copy's idle stays still while its cell is hidden (full_detail.rs).
-    playing: Query<&mut nvf_assets::anim_play::Playing, Without<full_detail::RingDormant>>,
-    transforms: Query<&mut Transform>,
-    visibility: Query<&mut Visibility>,
+    mut playing: Query<(Entity, &mut nvf_assets::anim_play::Playing, Option<&GlobalTransform>), Without<full_detail::RingDormant>>,
+    mut transforms: Query<&mut Transform>,
+    mut visibility: Query<&mut Visibility>,
     mut cost: ResMut<AnimCost>,
+    mut pending: Local<bevy::ecs::entity::EntityHashMap<f32>>,
+    mut frame: Local<u64>,
 ) {
     let t0 = std::time::Instant::now();
-    let n = playing.iter().len();
-    cost.switched += nvf_assets::anim_play::advance_instances(time, playing, transforms, visibility) as u64;
+    *frame = frame.wrapping_add(1);
+    let cur_frame = *frame;
+    let dt = time.delta_secs();
+    let cam = camera.single().ok();
+    let mut n = 0usize;
+    let mut switched = 0usize;
+    for (e, mut p, gt) in &mut playing {
+        n += 1;
+        let stride: u64 = match (cam, gt) {
+            (Some((cam_gt, frustum)), Some(gt)) => {
+                let pos = gt.translation();
+                let dist = pos.distance(cam_gt.translation());
+                let in_view = frustum.is_none_or(|f| f.intersects_sphere(&bevy::camera::primitives::Sphere { center: pos.into(), radius: 160.0 }, false));
+                if in_view && dist <= 2500.0 {
+                    1
+                } else if in_view {
+                    4
+                } else {
+                    8
+                }
+            }
+            _ => 1,
+        };
+        if stride > 1 && !(cur_frame + e.index_u32() as u64).is_multiple_of(stride) {
+            *pending.entry(e).or_default() += dt;
+            continue;
+        }
+        let eff_dt = dt + pending.remove(&e).unwrap_or(0.0);
+        let held = p.held;
+        p.step(eff_dt, held, &mut transforms);
+        if !p.shows.is_empty() {
+            switched += p.show(&mut visibility);
+        }
+    }
+    if cur_frame.is_multiple_of(120) {
+        pending.retain(|&e, _| playing.contains(e));
+    }
+    cost.switched += switched as u64;
     cost.total += t0.elapsed();
     cost.frames += 1;
     cost.clip_frames += n as u64;

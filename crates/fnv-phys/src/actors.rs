@@ -125,6 +125,32 @@ pub(crate) const NO_CONTACTS: InteractionGroups = InteractionGroups::new(Group::
 
 /// Shapes are rebuilt only when their size changes by more than this, game units.
 const RESIZE: f32 = 0.5;
+/// Individual part capsules whose endpoints and radius moved less than this (game units) keep
+/// their existing Rapier pose without queuing a broad-phase BVH update.
+const HITVOL_PART_EPS: f32 = 1.0;
+
+#[inline]
+fn dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn capsule_moved(old: &PartCapsule, new: &PartCapsule, eps_sq: f32) -> bool {
+    old.part != new.part
+        || dist_sq3(old.a, new.a) > eps_sq
+        || dist_sq3(old.b, new.b) > eps_sq
+        || (old.radius - new.radius).abs() > RESIZE
+}
+
+/// Public deadband helper for coarse whole-actor capsules.
+#[inline]
+pub fn coarse_volume_close(a: &HitVolume, b: &HitVolume, eps: f32) -> bool {
+    a.dead == b.dead
+        && dist_sq3(a.feet, b.feet) <= eps * eps
+        && (a.radius - b.radius).abs() <= eps
+        && (a.height - b.height).abs() <= eps
+}
 
 impl PhysWorld {
     fn actor_body(&mut self, form_id: u32, v: HitVolume) -> RigidBodyHandle {
@@ -239,6 +265,56 @@ impl PhysWorld {
         // Bit-identical to the last write: nothing to write, nothing dirtied.
         if self.actors.get(&form_id).is_some_and(|a| same_volume(&a.volume, &v) && same_parts(&a.parts, parts) && a.colliders.len() == parts.len()) {
             self.count_hitvol_writes(0, parts.len() as u64);
+            return;
+        }
+        // Fast per-capsule delta path: when collider layout matches, skip unchanged limbs (idle sway)
+        // and only queue Rapier BVH updates for limbs that actually moved past HITVOL_PART_EPS.
+        let eps_sq = HITVOL_PART_EPS * HITVOL_PART_EPS;
+        let same_layout = self.actors.get(&form_id).is_some_and(|a| {
+            a.volume.dead == v.dead
+                && a.colliders.len() == parts.len()
+                && a.parts.len() == parts.len()
+                && a.colliders.iter().zip(parts).all(|(c, p)| c.1 == p.part)
+                && dist_sq3(a.volume.feet, v.feet) <= eps_sq
+        });
+        if same_layout {
+            let mut written: u64 = 0;
+            let mut skipped: u64 = 0;
+            let k = self.k;
+            let a = self.actors.get_mut(&form_id).expect("checked");
+            let feet = Vector::new(a.volume.feet[0], a.volume.feet[1], a.volume.feet[2]);
+            let layer = v.layer();
+            let (body, standalone) = (a.body, a.standalone);
+            for (i, p) in parts.iter().enumerate() {
+                if !capsule_moved(&a.parts[i], p, eps_sq) {
+                    skipped += 1;
+                    continue;
+                }
+                let (h, _, old_half, old_r) = a.colliders[i];
+                let (pa, pb) = (Vector::from(p.a), Vector::from(p.b));
+                let mid = (pa + pb) * 0.5;
+                let dir = (pb - pa).try_normalize().unwrap_or(Vector::Z);
+                let half = ((pb - pa).length() / 2.0).max(0.0);
+                let local = Pose::from_parts((mid - feet) * k, Rotation::from_rotation_arc(Vector::Z, dir));
+                a.parts[i] = *p;
+                a.colliders[i].2 = half;
+                a.colliders[i].3 = p.radius;
+                if let Some(co) = self.w.colliders.get_mut(h) {
+                    co.user_data = Owner::Actor { form_id, layer, part: p.part }.encode_segment(i as u16);
+                    self.hitvol_pending.push((h, body, local));
+                    if !standalone {
+                        co.set_position_wrt_parent(local);
+                    }
+                    if (old_half - half).abs() > RESIZE || (old_r - p.radius).abs() > RESIZE {
+                        co.set_shape(SharedShape::capsule_z(half * k, p.radius.max(1.0) * k));
+                    }
+                }
+                written += 1;
+            }
+            self.count_hitvol_writes(written, skipped);
+            if written > 0 {
+                self.mark_dirty(crate::world::DirtyBy::HitVolume);
+            }
             return;
         }
         let k = self.k;
@@ -461,5 +537,40 @@ impl PhysWorld {
     pub fn actor_volume_state(&self, form_id: u32) -> Option<BodyState> {
         let a = self.actors.get(&form_id)?;
         Some(crate::world::body_state(&self.w.bodies[a.body], self.k))
+    }
+}
+
+#[cfg(test)]
+mod hitvol_eps_tests {
+    use super::*;
+    use crate::world::PhysParams;
+
+    #[test]
+    fn small_idle_sway_skips_per_capsule_rapier_writes() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        let v = HitVolume { feet: [0.0, 0.0, 0.0], radius: 20.0, height: 120.0, dead: false };
+        let parts = vec![
+            PartCapsule { part: 0, a: [0.0, 0.0, 10.0], b: [0.0, 0.0, 60.0], radius: 12.0 },
+            PartCapsule { part: 1, a: [0.0, 0.0, 65.0], b: [0.0, 0.0, 110.0], radius: 9.0 },
+        ];
+        w.set_actor_parts(0x100, v, &parts);
+        let first_written = w.refresh_stats().hitvol_written;
+        assert_eq!(first_written, 2);
+
+        let sway = vec![
+            PartCapsule { part: 0, a: [0.2, 0.0, 10.0], b: [0.2, 0.0, 60.0], radius: 12.0 },
+            PartCapsule { part: 1, a: [0.0, 0.3, 65.0], b: [0.0, 0.3, 110.0], radius: 9.0 },
+        ];
+        w.set_actor_parts(0x100, HitVolume { feet: [0.2, 0.0, 0.0], ..v }, &sway);
+        assert_eq!(w.refresh_stats().hitvol_written, 2);
+        assert_eq!(w.refresh_stats().hitvol_skipped, 2);
+
+        let head_turn = vec![
+            sway[0],
+            PartCapsule { part: 1, a: [0.0, 0.3, 65.0], b: [5.0, 0.3, 110.0], radius: 9.0 },
+        ];
+        w.set_actor_parts(0x100, v, &head_turn);
+        assert_eq!(w.refresh_stats().hitvol_written, 3);
+        assert_eq!(w.refresh_stats().hitvol_skipped, 3);
     }
 }

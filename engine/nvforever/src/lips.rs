@@ -39,6 +39,7 @@
 //! `--no-face-idle` the faces between lines only.
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 use fnv_actor::records::FaceGen;
@@ -787,7 +788,7 @@ fn drive(
     data: Res<GameData>,
     mut meshes: ResMut<Assets<Mesh>>,
     rigs: Rigs,
-    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    camera: Query<(&GlobalTransform, Option<&Frustum>), crate::fly::WorldCamera>,
 ) {
     let st = &mut *state;
     let Some(world) = world else { return };
@@ -935,7 +936,9 @@ fn drive(
 
     // Faces near the camera between lines, and faces other systems ask morphs of.
     let idle_on = st.enabled && st.idle && st.hold.is_none();
-    let cam = camera.iter().next().map(GlobalTransform::translation);
+    let cam_pair = camera.iter().next();
+    let cam = cam_pair.map(|(g, _)| g.translation());
+    let frustum = cam_pair.and_then(|(_, f)| f);
     if st.enabled && st.hold.is_none() {
         if let Some(cam) = cam {
             for (root, actor, rig, g, .., m) in &rigs {
@@ -1032,6 +1035,13 @@ fn drive(
         }
         if face.held.is_none() && !st.speaking.contains_key(&FormId(reference)) && !idle_here && !asks {
             gone.push(reference);
+            continue;
+        }
+        let speaking = st.speaking.contains_key(&FormId(reference));
+        let in_view = frustum.is_none_or(|f| {
+            f.intersects_sphere(&Sphere { center: (g.translation() + Vec3::new(0.0, 96.0, 0.0)).into(), radius: 80.0 }, false)
+        });
+        if !in_view && !speaking && face.held.is_none() {
             continue;
         }
         let rest_now = w.iter().all(|x| x.abs() < SMALL);

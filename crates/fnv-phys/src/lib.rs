@@ -56,7 +56,7 @@ pub mod terrain;
 pub mod water;
 pub mod world;
 
-pub use actors::{HitVolume, PartCapsule};
+pub use actors::{coarse_volume_close, HitVolume, PartCapsule};
 pub use arrival::Arrival;
 pub use character::{Character, CharacterInput, CharacterParams, CharacterStep, Push, SpotRefused, secs_reached, STUCK_RETRY_SECS};
 pub use convert::ConvertError;

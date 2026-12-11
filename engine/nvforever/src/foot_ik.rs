@@ -37,6 +37,7 @@ use crate::locomotion::Dying;
 use crate::player_body::PlayerBody;
 use crate::ragdoll::Corpse;
 use crate::world::WorldData;
+use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_phys::{layers, Filter, Key};
@@ -47,9 +48,8 @@ use nvf_play::script::ScriptState;
 use nvf_play::space;
 use std::collections::{HashMap, HashSet};
 
-/// Feet are placed only on actors this near the camera, game units (about 36 m), the
-/// head tracking's reach [design].
-pub const ACTIVE_RADIUS: f32 = 2500.0;
+/// Feet are placed only on actors this near the camera, game units (about 20 m).
+pub const ACTIVE_RADIUS: f32 = 1400.0;
 /// The body is lowered at most this far for a foot below the root, skeleton units: about
 /// half a shin, past which a bent stance looks wrong [design].
 pub const MAX_DROP: f32 = 28.0;
@@ -106,6 +106,11 @@ pub struct FootIk {
     written_body: Option<(Vec3, Vec3)>,
     /// Per side, per bone (thigh, calf, foot): animated rotation and what was written.
     written: [[Option<(Quat, Quat)>; 3]; 2],
+    /// Last ground probe world root position and cached heights/tilts so unposed frames
+    /// reuse the previous probe without firing redundant Rapier raycasts.
+    last_probe_root: Option<Vec3>,
+    cached_h: [f32; 2],
+    cached_tilt: [Quat; 2],
 }
 
 impl FootIk {
@@ -331,7 +336,8 @@ fn place(
     player_use: Option<Res<PlayerUse>>,
     mut phys: Option<ResMut<PhysState>>,
     world: Option<Res<WorldData>>,
-    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    camera: Query<(&GlobalTransform, Option<&Frustum>), crate::fly::WorldCamera>,
+    posed_actors: Option<Res<crate::locomotion::PosedActorsThisFrame>>,
     actors: Query<Actor>,
     parents: Query<&ChildOf>,
     globals: Query<&GlobalTransform>,
@@ -342,7 +348,9 @@ fn place(
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
-    let cam = camera.iter().next().map(|g| g.translation());
+    let cam_pair = camera.iter().next();
+    let cam = cam_pair.map(|(g, _)| g.translation());
+    let frustum = cam_pair.and_then(|(_, f)| f);
     if let Some(p) = phys.as_deref_mut() {
         p.world.update_queries();
     }
@@ -374,7 +382,11 @@ fn place(
         let parent = parents.get(root).ok().and_then(|p| globals.get(p.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
         // Actor space (the root's own frame, z up, skeleton units) to Bevy world.
         let to_world = parent * root_t.compute_affine();
-        let near = cam.is_none_or(|c| c.distance(to_world.translation.into()) <= ACTIVE_RADIUS);
+        let root_world: Vec3 = to_world.translation.into();
+        let in_view = frustum.is_none_or(|f| {
+            f.intersects_sphere(&Sphere { center: (root_world + Vec3::new(0.0, 64.0, 0.0)).into(), radius: 140.0 }, false)
+        });
+        let near = in_view && cam.is_none_or(|c| c.distance(root_world) <= ACTIVE_RADIUS);
         let active = settings.enabled && stands && near;
         if stands && !near {
             stats.out[3] += 1;
@@ -427,36 +439,48 @@ fn place(
         }
 
         // The ground under each ankle, against the root.
-        let mut want_h = [0.0; 2];
-        let mut want_tilt = [Quat::IDENTITY; 2];
-        if active {
-            let from_world = to_world.inverse();
-            let root_game = space::to_game(to_world.translation.into());
-            for s in 0..2 {
-                let ankle = Vec3::from(joints[s][2].translation);
-                let g = space::to_game(to_world.transform_point3(ankle));
-                let ground: Ground = if let Some(p) = phys.as_deref_mut() {
-                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() };
-                    // On a model's drawn floor, not its collision when that lies lower
-                    // (`PhysState::drawn_over`, floating-actors.md §7).
-                    let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
-                    hit.map(|hit| (p.drawn_over(&hit), Vec3::from(hit.normal)))
-                } else {
-                    world.as_deref().and_then(|w| land.ground(w, Vec3::from(g)))
-                };
-                stats.probes += 1;
-                let Some((z, n)) = ground else { continue };
-                stats.found += 1;
-                let at = from_world.transform_point3(space::to_bevy([g[0], g[1], z]));
-                if at.z > MAX_RAISE {
-                    stats.inside += 1;
-                    continue;
+        let (want_h, want_tilt) = if active {
+            let unposed = posed_actors.as_deref().is_some_and(|p| !p.entities.contains(&root));
+            if unposed && st.last_probe_root.is_some_and(|p| p.distance_squared(root_world) < 1.0) {
+                (st.cached_h, st.cached_tilt)
+            } else {
+                let mut h_out = [0.0; 2];
+                let mut tilt_out = [Quat::IDENTITY; 2];
+                let from_world = to_world.inverse();
+                let root_game = space::to_game(to_world.translation.into());
+                for s in 0..2 {
+                    let ankle = Vec3::from(joints[s][2].translation);
+                    let g = space::to_game(to_world.transform_point3(ankle));
+                    let ground: Ground = if let Some(p) = phys.as_deref_mut() {
+                        let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() };
+                        // On a model's drawn floor, not its collision when that lies lower
+                        // (`PhysState::drawn_over`, floating-actors.md §7).
+                        let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
+                        hit.map(|hit| (p.drawn_over(&hit), Vec3::from(hit.normal)))
+                    } else {
+                        world.as_deref().and_then(|w| land.ground(w, Vec3::from(g)))
+                    };
+                    stats.probes += 1;
+                    let Some((z, n)) = ground else { continue };
+                    stats.found += 1;
+                    let at = from_world.transform_point3(space::to_bevy([g[0], g[1], z]));
+                    if at.z > MAX_RAISE {
+                        stats.inside += 1;
+                        continue;
+                    }
+                    h_out[s] = at.z;
+                    let n_actor = from_world.transform_vector3(space::to_bevy(n.to_array())).normalize_or_zero();
+                    tilt_out[s] = tilt_onto(n_actor, planted(ankle.z - legs.ankle_bind[s]));
                 }
-                want_h[s] = at.z;
-                let n_actor = from_world.transform_vector3(space::to_bevy(n.to_array())).normalize_or_zero();
-                want_tilt[s] = tilt_onto(n_actor, planted(ankle.z - legs.ankle_bind[s]));
+                st.last_probe_root = Some(root_world);
+                st.cached_h = h_out;
+                st.cached_tilt = tilt_out;
+                (h_out, tilt_out)
             }
-        }
+        } else {
+            st.last_probe_root = None;
+            ([0.0; 2], [Quat::IDENTITY; 2])
+        };
         let (want_drop, want_raise) = drop_and_raise(want_h);
         st.drop += (want_drop - st.drop) * ease;
         for s in 0..2 {

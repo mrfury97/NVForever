@@ -7,6 +7,8 @@
 //! [`Locomotion::turn`] from AI. A standing actor is turned on the spot by [`TurnTo`]
 //! (actors.md §8.9), which plays its turn clip; `--actor-turn-test` ([`TurnTest`]) tries it.
 
+use bevy::camera::primitives::{Frustum, Sphere};
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 use fnv_actor::locomotion::{choose, direction, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
@@ -1036,8 +1038,45 @@ pub struct ActorAnimCost {
     pub peak: usize,
 }
 
+/// Actor root entities whose skeletons were posed by [`drive`] this frame.
+#[derive(Resource, Default)]
+pub struct PosedActorsThisFrame {
+    pub entities: EntityHashSet,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ActorLodState {
+    pending_dt: f32,
+    was_in_frustum: bool,
+    posed_once: bool,
+}
+
+/// Frame stride for staggered actor animation LOD.
+pub fn pose_stride(dist: f32, in_frustum: bool, high_priority: bool) -> u64 {
+    if high_priority || dist <= 1200.0 {
+        1
+    } else if in_frustum && dist <= 2800.0 {
+        2
+    } else if in_frustum {
+        4
+    } else if dist <= 2800.0 {
+        8
+    } else {
+        16
+    }
+}
+
+/// Whether an actor poses on this frame, waking immediately on first pose or frustum entry.
+fn should_pose_actor(st: &ActorLodState, in_frustum: bool, stride: u64, frame: u64, entity_index: u32) -> bool {
+    !st.posed_once
+        || (!st.was_in_frustum && in_frustum)
+        || stride <= 1
+        || (frame + entity_index as u64).is_multiple_of(stride)
+}
+
 /// What [`drive`] reads and writes of an actor.
 type ActorAnimParts = (
+    Entity,
     &'static mut Locomotion,
     &'static mut BlendPlayer,
     Option<&'static mut crate::weapons::WeaponHold>,
@@ -1061,24 +1100,75 @@ const DRIVE_CHUNK: usize = 8;
 /// actors at once: that reads and writes only the actor's own components. The bones'
 /// transforms are written afterwards, one actor after another in the query's order, so
 /// the frame's poses do not depend on the threads (issue #1799).
+#[allow(clippy::too_many_arguments)]
 pub fn drive(
     time: Res<Time>,
+    camera: Query<(&GlobalTransform, Option<&Frustum>), crate::fly::WorldCamera>,
+    roots: Query<&GlobalTransform>,
     mut actors: Query<ActorAnimParts>,
     mut transforms: Query<&mut Transform>,
     mut cost: ResMut<ActorAnimCost>,
+    mut posed_this_frame: Option<ResMut<PosedActorsThisFrame>>,
+    mut lod_state: Local<EntityHashMap<ActorLodState>>,
+    mut frame: Local<u64>,
 ) {
     let t0 = std::time::Instant::now();
+    *frame = frame.wrapping_add(1);
+    let cur_frame = *frame;
+    if let Some(p) = posed_this_frame.as_deref_mut() {
+        p.entities.clear();
+    }
+    let cam = camera.single().ok();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
     let mut items: Vec<_> = actors.iter_mut().collect();
-    // A dead actor's pose stands only while nothing else wrote its bones
-    // (`BlendPlayer::pose_held`): asked here, before anything is written.
-    let written: Vec<bool> = items.iter().map(|it| it.3.is_some() && it.1.written_since(&mut transforms)).collect();
-    let mut jobs: Vec<(_, bool)> = items.iter_mut().zip(written).collect();
-    let one_chunk = |chunk: &mut [(&mut ActorAnimItem, bool)]| {
+    let mut jobs: Vec<(&mut ActorAnimItem, bool, f32)> = Vec::with_capacity(items.len());
+    for it in &mut items {
+        let entity = it.0;
+        let high_priority = it.4.is_some()
+            || it.5.is_some()
+            || it.11.is_some()
+            || it.3.as_deref().is_some_and(|w| crate::attack_anims::drawn(Some(w)))
+            || it.8.as_deref().is_some_and(|p| p.attack.is_some());
+        let (eff_dt, pose_now) = match (cam, roots.get(entity).ok()) {
+            (Some((cam_gt, frustum)), Some(root_gt)) => {
+                let root_pos = root_gt.translation();
+                let dist = root_pos.distance(cam_gt.translation());
+                let in_frustum = frustum.is_none_or(|f| {
+                    f.intersects_sphere(&Sphere { center: (root_pos + Vec3::new(0.0, 64.0, 0.0)).into(), radius: 140.0 }, false)
+                });
+                let stride = pose_stride(dist, in_frustum, high_priority);
+                let st = lod_state.entry(entity).or_default();
+                let pose_now = should_pose_actor(st, in_frustum, stride, cur_frame, entity.index_u32());
+                st.was_in_frustum = in_frustum;
+                if pose_now {
+                    let total_dt = dt + st.pending_dt;
+                    st.pending_dt = 0.0;
+                    st.posed_once = true;
+                    (total_dt, true)
+                } else {
+                    st.pending_dt += dt;
+                    (0.0, false)
+                }
+            }
+            _ => (dt, true),
+        };
+        if !pose_now {
+            continue;
+        }
+        if let Some(p) = posed_this_frame.as_deref_mut() {
+            p.entities.insert(entity);
+        }
+        let written = it.4.is_some() && it.2.written_since(&mut transforms);
+        jobs.push((it, written, eff_dt));
+    }
+    if cur_frame.is_multiple_of(120) {
+        lod_state.retain(|&e, _| roots.contains(e));
+    }
+    let one_chunk = |chunk: &mut [(&mut ActorAnimItem, bool, f32)]| {
         let mut c = ActorAnimCost::default();
         let (mut scratch, mut out) = (Vec::new(), Vec::new());
-        for (item, written) in chunk.iter_mut() {
-            drive_one(item, *written, dt, now, &mut scratch, &mut out, &mut c);
+        for (item, written, eff_dt) in chunk.iter_mut() {
+            drive_one(item, *written, *eff_dt, now, &mut scratch, &mut out, &mut c);
         }
         (c, out)
     };
@@ -1105,7 +1195,7 @@ type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>
 /// `out` (written by the caller); `written` is [`BlendPlayer::written_since`] for a dead
 /// one. Only the actor's own components are touched.
 fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
-    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk) = item;
+    let (_entity, lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk) = item;
     let (flinch, seated, idle, name, talk) = (*flinch, *seated, *idle, *name, *talk);
     // Set below for a standing actor's idle only.
     player.over_movement = 0;
@@ -2354,5 +2444,21 @@ mod tests {
         assert_eq!(replaced.clips[&Move::Forward].path, "meshes\\custom\\swimmtforward.kf");
         assert_eq!(replaced.clips[&Move::Idle].path, "meshes\\custom\\swimidle.kf");
         assert!(!replaced.clips.contains_key(&Move::Backward));
+    }
+
+    #[test]
+    fn actor_anim_lod_stride_and_wakeup() {
+        assert_eq!(pose_stride(800.0, true, false), 1);
+        assert_eq!(pose_stride(3500.0, false, true), 1);
+        assert_eq!(pose_stride(1800.0, true, false), 2);
+        assert_eq!(pose_stride(3500.0, true, false), 4);
+        assert_eq!(pose_stride(1800.0, false, false), 8);
+        assert_eq!(pose_stride(3500.0, false, false), 16);
+
+        let st = ActorLodState { pending_dt: 0.0, was_in_frustum: false, posed_once: false };
+        assert!(should_pose_actor(&st, false, 16, 1, 3), "first frame always poses");
+
+        let offscreen = ActorLodState { pending_dt: 0.0, was_in_frustum: false, posed_once: true };
+        assert!(should_pose_actor(&offscreen, true, 4, 1, 3), "entering frustum wakes immediately");
     }
 }

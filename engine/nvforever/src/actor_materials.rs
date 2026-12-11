@@ -21,6 +21,7 @@
 //! material; animation writes and resets never target the cloak. Cached values are
 //! reapplied when the plain handle changes.
 
+use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::prelude::*;
 use nvf_assets::actor::ShapeName;
 use nvf_assets::anim_play::BlendPlayer;
@@ -204,11 +205,26 @@ impl Posing<'_, '_> {
 }
 
 /// Pose the driven materials of every animated actor (after its skeleton is posed).
-pub fn pose(mut actors: Query<(Entity, &BlendPlayer, Option<&mut ActorMaterials>)>, mut posing: Posing) {
+pub fn pose(
+    camera: Query<(&GlobalTransform, Option<&Frustum>), crate::fly::WorldCamera>,
+    globals: Query<&GlobalTransform>,
+    mut actors: Query<(Entity, &BlendPlayer, Option<&mut ActorMaterials>)>,
+    mut posing: Posing,
+) {
+    let cam = camera.single().ok();
     let look_again = posing.tick();
     for (actor, player, am) in &mut actors {
         if am.is_none() && !nvf_assets::material_anim::drives_materials(player) {
             continue;
+        }
+        if let (Some((cam_gt, frustum)), Ok(gt)) = (cam, globals.get(actor)) {
+            let pos = gt.translation();
+            if pos.distance_squared(cam_gt.translation()) > 2500.0 * 2500.0 {
+                continue;
+            }
+            if frustum.is_some_and(|f| !f.intersects_sphere(&Sphere { center: (pos + Vec3::new(0.0, 64.0, 0.0)).into(), radius: 140.0 }, false)) {
+                continue;
+            }
         }
         let mut values = Vec::new();
         actor_material_values(player, &mut values);

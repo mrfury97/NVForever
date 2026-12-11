@@ -37,7 +37,7 @@ use fnv_sim::FormId;
 use nvf_assets::actor::PreparedSkeleton;
 use nvf_play::combat::Combat;
 use nvf_play::hitvol::{ActorParts, PartSegment, PosedParts, WEAPON_PART};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::weapons::{HeldWeapon, OnBack, WeaponHold};
@@ -383,20 +383,34 @@ fn shape_width(s: &fnv_collide::shape::Shape) -> Option<f32> {
 }
 
 /// Publish every rigged actor's posed parts (game space) for the hit volumes.
+/// Keeps un-posed NPC entries intact across frames instead of clearing and rebuilding every actor.
 fn publish_limbs(
     mut out: ResMut<ActorParts>,
-    rigs: Query<(&ActorRig, &LimbRig, &InheritedVisibility, Option<&WeaponHold>)>,
+    rigs: Query<(Entity, &ActorRig, &LimbRig, &InheritedVisibility, Ref<'_, GlobalTransform>, Option<&WeaponHold>, Has<crate::locomotion::Locomotion>)>,
     nodes: Query<&GlobalTransform>,
     held: Query<(&HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
+    posed_actors: Option<Res<crate::locomotion::PosedActorsThisFrame>>,
+    mut seen_weapons: Local<HashMap<u32, Option<FormId>>>,
 ) {
-    out.by_ref.clear();
+    let mut seen = HashSet::new();
     // The shapes of the weapons in hand, by actor.
     let mut weapons: HashMap<u32, (FormId, Vec<ShapeBox>)> = HashMap::new();
     for (h, g, aabb) in &held {
         weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new())).1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
     }
-    for (rig, limb, vis, hold) in &rigs {
+    for (actor_e, rig, limb, vis, gt, hold, is_locomotion) in &rigs {
         if !vis.get() || limb.chains.is_empty() {
+            continue;
+        }
+        seen.insert(rig.reference);
+        let drawn_weapon = hold.is_some_and(|h| h.drawn).then(|| weapons.get(&rig.reference).map(|(w, _)| *w)).flatten();
+        let weapon_unchanged = seen_weapons.get(&rig.reference).copied() == Some(drawn_weapon);
+        let skipped_by_lod = is_locomotion
+            && posed_actors.as_deref().is_some_and(|p| !p.entities.contains(&actor_e))
+            && !gt.is_changed()
+            && weapon_unchanged
+            && out.by_ref.contains_key(&rig.reference);
+        if skipped_by_lod {
             continue;
         }
         let mut posed = PosedParts { data: limb.data, segments: Vec::new(), weapon: None };
@@ -423,8 +437,11 @@ fn publish_limbs(
                 posed.weapon = Some(*weapon);
             }
         }
+        seen_weapons.insert(rig.reference, posed.weapon);
         out.by_ref.insert(rig.reference, posed);
     }
+    out.by_ref.retain(|id, _| seen.contains(id));
+    seen_weapons.retain(|id, _| seen.contains(id));
 }
 
 #[cfg(test)]
