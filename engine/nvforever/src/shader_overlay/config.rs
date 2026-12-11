@@ -117,6 +117,8 @@ pub const POST_BRIGHT_PASS_RANGE: (f32, f32) = (0.0, 3.0);
 pub const TAA_CAMERA_LOCKED_RANGE: (f32, f32) = (0.0, 256.0);
 pub const WATER_CAUSTICS_RANGE: (f32, f32) = (0.0, 2.0);
 pub const WATER_SKY_REFLECT_RANGE: (f32, f32) = (0.0, 2.5);
+pub const GRASS_DENSITY_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
+pub const GRASS_MIN_SIZE_RANGE: (f32, f32) = (25.0, 160.0);
 pub const GRASS_WIND_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
 pub const GRASS_DIST_SCALE_RANGE: (f32, f32) = (0.25, 2.5);
 
@@ -1470,6 +1472,8 @@ impl WaterConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct GrassConfigOverlay {
+    pub density_scale: f32,
+    pub min_size: f32,
     pub wind_scale: f32,
     pub fade_start_scale: f32,
     pub fade_range_scale: f32,
@@ -1484,6 +1488,8 @@ impl Default for GrassConfigOverlay {
 impl From<GrassTuning> for GrassConfigOverlay {
     fn from(t: GrassTuning) -> Self {
         Self {
+            density_scale: t.density_scale,
+            min_size: t.min_size,
             wind_scale: t.wind_scale,
             fade_start_scale: t.fade_start_scale,
             fade_range_scale: t.fade_range_scale,
@@ -1494,6 +1500,8 @@ impl From<GrassTuning> for GrassConfigOverlay {
 impl From<GrassConfigOverlay> for GrassTuning {
     fn from(c: GrassConfigOverlay) -> Self {
         Self {
+            density_scale: c.density_scale,
+            min_size: c.min_size,
             wind_scale: c.wind_scale,
             fade_start_scale: c.fade_start_scale,
             fade_range_scale: c.fade_range_scale,
@@ -1504,6 +1512,8 @@ impl From<GrassConfigOverlay> for GrassTuning {
 impl GrassConfigOverlay {
     pub fn clamp_all(&mut self) {
         let d = Self::default();
+        self.density_scale = sanitize_f32(self.density_scale, d.density_scale, GRASS_DENSITY_SCALE_RANGE);
+        self.min_size = sanitize_f32(self.min_size, d.min_size, GRASS_MIN_SIZE_RANGE);
         self.wind_scale = sanitize_f32(self.wind_scale, d.wind_scale, GRASS_WIND_SCALE_RANGE);
         self.fade_start_scale = sanitize_f32(self.fade_start_scale, d.fade_start_scale, GRASS_DIST_SCALE_RANGE);
         self.fade_range_scale = sanitize_f32(self.fade_range_scale, d.fade_range_scale, GRASS_DIST_SCALE_RANGE);
@@ -1701,6 +1711,8 @@ impl ShaderConfig {
              caustic_strength = {:.4}\n\
              sky_reflect_scale = {:.4}\n\n\
              [grass]\n\
+             density_scale = {:.4}\n\
+             min_size = {:.2}\n\
              wind_scale = {:.4}\n\
              fade_start_scale = {:.4}\n\
              fade_range_scale = {:.4}\n",
@@ -1755,6 +1767,8 @@ impl ShaderConfig {
             c.taa.camera_locked,
             c.water.caustic_strength,
             c.water.sky_reflect_scale,
+            c.grass.density_scale,
+            c.grass.min_size,
             c.grass.wind_scale,
             c.grass.fade_start_scale,
             c.grass.fade_range_scale,
@@ -2231,6 +2245,8 @@ gamma = 0.92
         cfg.taa.camera_locked = 16.0;
         cfg.water.caustic_strength = 1.4;
         cfg.water.sky_reflect_scale = 1.25;
+        cfg.grass.density_scale = 1.5;
+        cfg.grass.min_size = 45.0;
         cfg.grass.wind_scale = 1.6;
         cfg.grass.fade_start_scale = 1.3;
         cfg.grass.fade_range_scale = 0.8;
@@ -2247,6 +2263,8 @@ gamma = 0.92
         dirty.heat_haze.far_start = 20000.0;
         dirty.heat_haze.far_full = 5000.0;
         dirty.taa.camera_locked = -10.0;
+        dirty.grass.density_scale = -5.0;
+        dirty.grass.min_size = 5.0;
         dirty.grass.wind_scale = f32::INFINITY;
         dirty.clamp_all();
         assert_eq!(dirty.clouds.density, CloudConfig::default().density);
@@ -2254,6 +2272,8 @@ gamma = 0.92
         assert!(dirty.ao.fade_end >= dirty.ao.fade_start + 500.0);
         assert!(dirty.heat_haze.far_full >= dirty.heat_haze.far_start + 1000.0);
         assert!(dirty.taa.camera_locked >= TAA_CAMERA_LOCKED_RANGE.0);
+        assert_eq!(dirty.grass.density_scale, GRASS_DENSITY_SCALE_RANGE.0);
+        assert_eq!(dirty.grass.min_size, GRASS_MIN_SIZE_RANGE.0);
         assert_eq!(dirty.grass.wind_scale, GrassConfigOverlay::default().wind_scale);
     }
 }

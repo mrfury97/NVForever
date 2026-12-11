@@ -73,7 +73,7 @@ impl FolderId {
 
     pub fn pages(self) -> &'static [PageId] {
         match self {
-            Self::Atmosphere => &[PageId::Sky, PageId::Clouds, PageId::Fog],
+            Self::Atmosphere => &[PageId::Sky, PageId::Clouds, PageId::Fog, PageId::Grass],
             Self::Lighting => &[PageId::Shadows, PageId::Indirect, PageId::TimeOfDay, PageId::VolumetricLight],
             Self::Post => &[PageId::Tonemapping, PageId::GlowBloom, PageId::DepthOfField, PageId::WaterMisc],
             Self::Tools => &[PageId::Status, PageId::Profiler, PageId::DebugViews, PageId::Environment],
@@ -86,6 +86,7 @@ pub enum PageId {
     Sky,
     Clouds,
     Fog,
+    Grass,
     Shadows,
     Indirect,
     TimeOfDay,
@@ -106,6 +107,7 @@ impl PageId {
             Self::Sky => "Sky",
             Self::Clouds => "Volumetric Clouds",
             Self::Fog => "Fog & Haze",
+            Self::Grass => "Grass",
             Self::Shadows => "Shadows & SSS",
             Self::Indirect => "Indirect & AO",
             Self::TimeOfDay => "Time of Day",
@@ -126,6 +128,7 @@ impl PageId {
             Self::Sky => "Controls outdoor sky brightness, sky saturation, night star detail, and physical PBR lighting mode.",
             Self::Clouds => "Controls procedural volumetric clouds, quality level, and terrain/world cloud shadows.",
             Self::Fog => "Tunes outdoor fog density/power scaling, preset fog density, aerial perspective, desert haze, and heat shimmer.",
+            Self::Grass => "Controls live grass density, grid spacing (iMinGrassSize), wind sway, and fade distance.",
             Self::Shadows => "Configures Bend wave-parallel screen-space contact shadows, terrain shadows, and skin SSS.",
             Self::Indirect => "Controls ambient occlusion, SSGI bounce lighting, mesh-terrain blending, and distant lights.",
             Self::TimeOfDay => "Day, sunrise/sunset, night, and interior multipliers for direct light, sky IBL, ambient, and AO.",
@@ -133,7 +136,7 @@ impl PageId {
             Self::Tonemapping => "Selects visual presets, A/B compare, live tonemapper curve, global grading, and Shadows/Midtones/Highlights.",
             Self::GlowBloom => "Configures HDR bloom, halation, warmth, vignette, film grain, eye adaptation, and CAS sharpening.",
             Self::DepthOfField => "AAA physically based thin-lens Depth of Field: autofocus, polygonal/anamorphic bokeh, HDR scatter, temporal stability, and gameplay masks.",
-            Self::WaterMisc => "Controls planar/SSR water reflections, caustics, and terrain surface blending.",
+            Self::WaterMisc => "Controls planar/SSR water reflections, caustics, terrain surface blending, AA/upscaling, and world detail.",
             Self::Status => "Live runtime diagnostics for authored PBR, Bend SSS hook state, weather, and config path.",
             Self::Profiler => "Live CPU Main/Render/Wait frame split and GPU pass timestamps (zero overhead while closed).",
             Self::DebugViews => "Exclusive switcher for all shader diagnostic visualizers; picking one clears all others.",
@@ -155,6 +158,7 @@ impl PageId {
             "sky" => Some(Self::Sky),
             "clouds" | "volumetric_clouds" => Some(Self::Clouds),
             "fog" => Some(Self::Fog),
+            "grass" | "foliage" => Some(Self::Grass),
             "shadows" | "bend" | "bend_sss" => Some(Self::Shadows),
             "indirect" | "ao" => Some(Self::Indirect),
             "tod" | "time_of_day" | "lighting" => Some(Self::TimeOfDay),
@@ -315,10 +319,8 @@ impl ShaderOverlayState {
                     || self.config.taa != self.saved_config.taa
             }
             PageId::DepthOfField => self.config.depth_of_field != self.saved_config.depth_of_field,
-            PageId::WaterMisc => {
-                self.config.water != self.saved_config.water
-                    || self.config.grass != self.saved_config.grass
-            }
+            PageId::WaterMisc => self.config.water != self.saved_config.water,
+            PageId::Grass => self.config.grass != self.saved_config.grass,
             _ => false,
         }
     }
@@ -415,10 +417,8 @@ impl ShaderOverlayState {
                 self.config.shafts = def.shafts;
             }
             PageId::DepthOfField => self.config.depth_of_field = def.depth_of_field,
-            PageId::WaterMisc => {
-                self.config.water = def.water;
-                self.config.grass = def.grass;
-            }
+            PageId::WaterMisc => self.config.water = def.water,
+            PageId::Grass => self.config.grass = def.grass,
             _ => {}
         }
         self.status_line = format!("Reset {} values to defaults", self.active_page.label());
@@ -500,6 +500,37 @@ impl Plugin for ShaderOverlayPlugin {
             .and_then(|v| v.trim().parse::<u32>().ok())
         {
             cfg.gi.debug_view = d.min(5);
+        }
+        // Preserve CLI --grass-density / --grass-min-size when ShaderSettings.toml leaves them default.
+        let def_grass = config::GrassConfigOverlay::default();
+        if let Some(gc) = app.world().get_resource::<crate::grass::GrassConfig>() {
+            if (cfg.grass.density_scale - def_grass.density_scale).abs() < 1e-4
+                && (gc.generate.density_scale - def_grass.density_scale).abs() >= 1e-4
+            {
+                cfg.grass.density_scale = gc.generate.density_scale;
+            }
+            if (cfg.grass.min_size - def_grass.min_size).abs() < 1e-4
+                && (gc.generate.min_size - def_grass.min_size).abs() >= 1e-4
+            {
+                cfg.grass.min_size = gc.generate.min_size;
+            }
+        }
+        if let Some(v) = std::env::var("NVF_GRASS_DENSITY")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+        {
+            cfg.grass.density_scale = v;
+        }
+        if let Some(v) = std::env::var("NVF_GRASS_MIN_SIZE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+        {
+            cfg.grass.min_size = v;
+        }
+        cfg.grass.clamp_all();
+        if let Some(mut gc) = app.world_mut().get_resource_mut::<crate::grass::GrassConfig>() {
+            gc.generate.density_scale = cfg.grass.density_scale;
+            gc.generate.min_size = cfg.grass.min_size;
         }
         let mut state = ShaderOverlayState {
             config: cfg.clone(),
@@ -957,12 +988,20 @@ mod tests {
         st.config.post_extra.bloom_knee_scale = 1.5;
         st.config.taa.camera_locked = 12.0;
         st.config.water.caustic_strength = 1.7;
+        st.config.grass.density_scale = 1.8;
+        st.config.grass.min_size = 40.0;
         st.config.grass.wind_scale = 2.1;
 
         st.active_page = PageId::Clouds;
         st.reset_page(None);
         assert_eq!(st.config.clouds, CloudConfig::default());
         assert_ne!(st.config.ssgi, SsgiConfig::default());
+
+        st.active_page = PageId::Grass;
+        assert!(st.page_dirty(PageId::Grass));
+        st.reset_page(None);
+        assert_eq!(st.config.grass, config::GrassConfigOverlay::default());
+        assert_ne!(st.config.water, WaterConfig::default());
 
         st.active_page = PageId::Indirect;
         st.reset_page(None);

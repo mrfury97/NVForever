@@ -15,7 +15,7 @@ use super::config::{
     DOF_SCATTER_THRESH_RANGE, DOF_SENSOR_SIZE_RANGE, DOF_SPHERICAL_RANGE, DOF_SPRITES_RANGE,
     DOF_TEMPORAL_RANGE, FOG_DENSITY_RANGE, FOG_POWER_RANGE, GI_BOUNCE_RANGE,
     GI_EMISSIVE_BOOST_RANGE, GI_HASH_CELL_RANGE, GI_SKY_OCCLUSION_RANGE, GI_TEMPORAL_BLEND_RANGE,
-    GRASS_DIST_SCALE_RANGE,
+    GRASS_DENSITY_SCALE_RANGE, GRASS_DIST_SCALE_RANGE, GRASS_MIN_SIZE_RANGE,
     GRASS_WIND_SCALE_RANGE, HAZE_DENSITY_SCALE_RANGE, HAZE_SUN_MIX_RANGE, HEAT_AMP_SCALE_RANGE,
     HEAT_FAR_FULL_RANGE, HEAT_FAR_START_RANGE, HEAT_HORIZ_SHARE_RANGE, IBL_INTENSITY_SCALE_RANGE,
     LIGHT_SHADOW_DRAWS_RANGE, LIGHT_SHADOW_MAX_RANGE, NIGHT_DETAIL_SCALE_RANGE,
@@ -179,6 +179,7 @@ pub(super) enum ToggleKey {
     PbrDofEnable,
     PbrDofScatter,
     PbrDofDistantBlur,
+    GrassEnabled,
     EnvFreezeClock,
 }
 
@@ -325,6 +326,8 @@ pub(super) enum SliderKey {
     AdaptSpeed,
     WaterCausticStrength,
     WaterSkyReflect,
+    GrassDensityScale,
+    GrassMinSize,
     GrassWindScale,
     GrassFadeStartScale,
     GrassFadeRangeScale,
@@ -483,6 +486,8 @@ impl SliderKey {
             Self::AdaptSpeed => (ADAPT_SPEED_RANGE.0, ADAPT_SPEED_RANGE.1, 0.05, false),
             Self::WaterCausticStrength => (WATER_CAUSTICS_RANGE.0, WATER_CAUSTICS_RANGE.1, 0.05, false),
             Self::WaterSkyReflect => (WATER_SKY_REFLECT_RANGE.0, WATER_SKY_REFLECT_RANGE.1, 0.05, false),
+            Self::GrassDensityScale => (GRASS_DENSITY_SCALE_RANGE.0, GRASS_DENSITY_SCALE_RANGE.1, 0.05, false),
+            Self::GrassMinSize => (GRASS_MIN_SIZE_RANGE.0, GRASS_MIN_SIZE_RANGE.1, 5.0, true),
             Self::GrassWindScale => (GRASS_WIND_SCALE_RANGE.0, GRASS_WIND_SCALE_RANGE.1, 0.05, false),
             Self::GrassFadeStartScale | Self::GrassFadeRangeScale => (GRASS_DIST_SCALE_RANGE.0, GRASS_DIST_SCALE_RANGE.1, 0.05, false),
             Self::Lighting(_, LightingField::Ao) => (AO_SCALE_RANGE.0, AO_SCALE_RANGE.1, 0.05, false),
@@ -607,6 +612,8 @@ impl SliderKey {
             Self::AdaptSpeed => vp.adapt_speed,
             Self::WaterCausticStrength => cfg.water.caustic_strength,
             Self::WaterSkyReflect => cfg.water.sky_reflect_scale,
+            Self::GrassDensityScale => cfg.grass.density_scale,
+            Self::GrassMinSize => cfg.grass.min_size,
             Self::GrassWindScale => cfg.grass.wind_scale,
             Self::GrassFadeStartScale => cfg.grass.fade_start_scale,
             Self::GrassFadeRangeScale => cfg.grass.fade_range_scale,
@@ -832,6 +839,8 @@ impl SliderKey {
             }
             Self::WaterCausticStrength => cfg.water.caustic_strength = clamped,
             Self::WaterSkyReflect => cfg.water.sky_reflect_scale = clamped,
+            Self::GrassDensityScale => cfg.grass.density_scale = clamped,
+            Self::GrassMinSize => cfg.grass.min_size = clamped,
             Self::GrassWindScale => cfg.grass.wind_scale = clamped,
             Self::GrassFadeStartScale => cfg.grass.fade_start_scale = clamped,
             Self::GrassFadeRangeScale => cfg.grass.fade_range_scale = clamped,
@@ -1001,6 +1010,8 @@ impl SliderKey {
             Self::DofScatterMaxSprites => format!("{:.0}", v.round()),
             Self::DofDistantStart | Self::DofDistantEnd => format!("{v:.0}"),
             Self::GiHashCellSize => format!("{v:.0} u"),
+            Self::GrassDensityScale => format!("{:.0}%", v * 100.0),
+            Self::GrassMinSize => format!("{:.0}", v.round()),
             _ => format!("{v:.2}"),
         }
     }
@@ -1073,6 +1084,7 @@ pub(super) fn update_overlay_ui(
         Option<ResMut<EnvironmentControl>>,
         Option<Res<ProfilerSnapshot>>,
         Option<Res<crate::gi::GiStatus>>,
+        Option<ResMut<crate::grass::GrassConfig>>,
     ),
     mut wheel: MessageReader<MouseWheel>,
     hosts: (
@@ -1545,6 +1557,14 @@ pub(super) fn update_overlay_ui(
             ToggleKey::PbrDofDistantBlur => {
                 state.config.depth_of_field.distant_blur = !state.config.depth_of_field.distant_blur;
             }
+            ToggleKey::GrassEnabled => {
+                if let Some(ref mut gc) = game_res.10 {
+                    let next = !gc.enabled;
+                    gc.enabled = next;
+                    state.ini_dirty = true;
+                    state.status_line = format!("Grass {}", if next { "ON" } else { "OFF" });
+                }
+            }
             ToggleKey::EnvFreezeClock => {
                 if let Some(ref mut ec) = game_res.7 {
                     let next = !ec.freeze_clock;
@@ -1879,6 +1899,7 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PbrDofEnable => cfg.depth_of_field.enabled,
         ToggleKey::PbrDofScatter => cfg.depth_of_field.scatter_enabled,
         ToggleKey::PbrDofDistantBlur => cfg.depth_of_field.distant_blur,
+        ToggleKey::GrassEnabled => game_res.10.as_deref().is_some_and(|g| g.enabled),
         ToggleKey::EnvFreezeClock => game_res.7.as_deref().is_some_and(|e| e.freeze_clock),
     };
     let all_toggle_keys = [
@@ -1925,6 +1946,7 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PbrDofEnable,
         ToggleKey::PbrDofScatter,
         ToggleKey::PbrDofDistantBlur,
+        ToggleKey::GrassEnabled,
         ToggleKey::EnvFreezeClock,
     ];
     for tk in all_toggle_keys {
@@ -1946,7 +1968,8 @@ pub(super) fn update_overlay_ui(
         | ((state.page_dirty(PageId::Tonemapping) as u32) << 7)
         | ((state.page_dirty(PageId::GlowBloom) as u32) << 8)
         | ((state.page_dirty(PageId::DepthOfField) as u32) << 9)
-        | ((state.page_dirty(PageId::WaterMisc) as u32) << 10);
+        | ((state.page_dirty(PageId::WaterMisc) as u32) << 10)
+        | ((state.page_dirty(PageId::Grass) as u32) << 11);
 
     // 7. Structural rebuild ONLY when hosts exist and page/search/folders/dirty/open changed.
     let gi_status_key = game_res
@@ -1963,7 +1986,16 @@ pub(super) fn update_overlay_ui(
     if structure_dirty {
         if let (Ok(sb), Ok(ct)) = (hosts.1.single(), hosts.2.single()) {
             clear_children(&mut commands, sb, &hosts.4);
-            build_sidebar(&mut commands, sb, &state, &pal, &metrics, font_handle.as_ref(), game_res.0.as_deref());
+            build_sidebar(
+                &mut commands,
+                sb,
+                &state,
+                &pal,
+                &metrics,
+                font_handle.as_ref(),
+                game_res.0.as_deref(),
+                game_res.10.as_deref(),
+            );
             clear_children(&mut commands, ct, &hosts.4);
             build_content(
                 &mut commands,
@@ -1982,6 +2014,7 @@ pub(super) fn update_overlay_ui(
                 game_res.7.as_deref(),
                 game_res.8.as_deref(),
                 game_res.9.as_deref(),
+                game_res.10.as_deref(),
             );
             cache.last_open = true;
             cache.last_page = Some(state.active_page);
@@ -2116,7 +2149,10 @@ pub(super) fn update_overlay_ui(
                     ToggleKey::PbrDofDistantBlur => {
                         state.config.depth_of_field.distant_blur != state.saved_config.depth_of_field.distant_blur
                     }
-                    ToggleKey::PresetBypass | ToggleKey::Gfx(_) | ToggleKey::EnvFreezeClock => false,
+                    ToggleKey::PresetBypass
+                    | ToggleKey::Gfx(_)
+                    | ToggleKey::GrassEnabled
+                    | ToggleKey::EnvFreezeClock => false,
                 };
                 (if dirty { format!("{base} *") } else { base.to_string() }, pal.text)
             }
@@ -2828,6 +2864,7 @@ fn build_dropdown(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_sidebar(
     commands: &mut Commands,
     host: Entity,
@@ -2836,6 +2873,7 @@ fn build_sidebar(
     metrics: &Metrics,
     font: Option<&Handle<Font>>,
     graphics: Option<&Graphics>,
+    grass_cfg: Option<&crate::grass::GrassConfig>,
 ) {
     commands.entity(host).with_children(|sb| {
         for folder in FolderId::ALL {
@@ -2885,6 +2923,8 @@ fn build_sidebar(
                         spawn_pill_toggle(row, ToggleKey::Gfx(gk), graphics.is_some_and(|g| gk.get(g)), pal, metrics);
                     } else if pid == PageId::DepthOfField {
                         spawn_pill_toggle(row, ToggleKey::PbrDofEnable, state.config.depth_of_field.enabled, pal, metrics);
+                    } else if pid == PageId::Grass {
+                        spawn_pill_toggle(row, ToggleKey::GrassEnabled, grass_cfg.is_some_and(|g| g.enabled), pal, metrics);
                     }
                     row.spawn((
                         UiButton,
@@ -3003,6 +3043,8 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::AdaptSpeed => "Adaptation speed",
         SliderKey::WaterCausticStrength => "Water caustics strength",
         SliderKey::WaterSkyReflect => "Water sky reflection scale",
+        SliderKey::GrassDensityScale => "Grass density",
+        SliderKey::GrassMinSize => "Grass spacing (lower = denser)",
         SliderKey::GrassWindScale => "Grass wind sway scale",
         SliderKey::GrassFadeStartScale => "Grass fade start scale",
         SliderKey::GrassFadeRangeScale => "Grass fade range scale",
@@ -3109,6 +3151,7 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::PbrDofEnable => "Enable Modern PBR DoF",
         ToggleKey::PbrDofScatter => "GPU HDR bokeh scatter",
         ToggleKey::PbrDofDistantBlur => "Distant terrain blur",
+        ToggleKey::GrassEnabled => "Enable grass",
         ToggleKey::EnvFreezeClock => "Freeze time-of-day clock",
     }
 }
@@ -3360,6 +3403,17 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::DofDistantEnd),
             slider_row(SliderKey::DofDistantStrength),
         ],
+        PageId::Grass => vec![
+            RowSpec::SubHeader("Grass Generation (Live Regrow)"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::GrassEnabled), key: ToggleKey::GrassEnabled, restart: false },
+            slider_row(SliderKey::GrassDensityScale),
+            slider_row(SliderKey::GrassMinSize),
+            RowSpec::Note("Density scales spawn chance (0.0-2.0). Lowering spacing (default 80) packs more tufts per cell; loaded cells regrow live."),
+            RowSpec::SubHeader("Wind & Fade Distance"),
+            slider_row(SliderKey::GrassWindScale),
+            slider_row(SliderKey::GrassFadeStartScale),
+            slider_row(SliderKey::GrassFadeRangeScale),
+        ],
         PageId::WaterMisc => vec![
             RowSpec::SubHeader("Water & Terrain Surfaces"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::WaterMirror)), key: ToggleKey::Gfx(GfxBoolKey::WaterMirror), restart: false },
@@ -3370,10 +3424,6 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend)), key: ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling)), key: ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainParallax)), key: ToggleKey::Gfx(GfxBoolKey::TerrainParallax), restart: false },
-            RowSpec::SubHeader("Grass & Foliage"),
-            slider_row(SliderKey::GrassWindScale),
-            slider_row(SliderKey::GrassFadeStartScale),
-            slider_row(SliderKey::GrassFadeRangeScale),
             RowSpec::SubHeader("Anti-Aliasing & Upscaling"),
             RowSpec::Choice { label: "Anti-aliasing", key: ChoiceKey::ScreenAa },
             RowSpec::Choice { label: "Upscaler", key: ChoiceKey::Upscaler },
@@ -3421,6 +3471,7 @@ fn spawn_row(
     kept_q: Option<&KeptQuality>,
     light_shadows: Option<&LightShadows>,
     env_ctrl: Option<&EnvironmentControl>,
+    grass_cfg: Option<&crate::grass::GrassConfig>,
 ) {
     let label_col_w = Val::Px((185.0 * metrics.scale).min(230.0));
     let row_h = Val::Px(24.0 * metrics.scale);
@@ -3538,6 +3589,7 @@ fn spawn_row(
                 ToggleKey::PbrDofEnable => state.config.depth_of_field.enabled,
                 ToggleKey::PbrDofScatter => state.config.depth_of_field.scatter_enabled,
                 ToggleKey::PbrDofDistantBlur => state.config.depth_of_field.distant_blur,
+                ToggleKey::GrassEnabled => grass_cfg.is_some_and(|g| g.enabled),
                 ToggleKey::EnvFreezeClock => env_ctrl.is_some_and(|e| e.freeze_clock),
             };
             p.spawn(Node {
@@ -3743,6 +3795,7 @@ fn build_content(
     env_ctrl: Option<&EnvironmentControl>,
     profiler: Option<&ProfilerSnapshot>,
     gi_status: Option<&crate::gi::GiStatus>,
+    grass_cfg: Option<&crate::grass::GrassConfig>,
 ) {
     let q = state.search.trim().to_ascii_lowercase();
     commands.entity(host).with_children(|ct| {
@@ -3767,7 +3820,7 @@ fn build_content(
                     }
                     ct.spawn(txt(format!("{} > {}", folder.label(), pid.label()), metrics.font_px * 0.92, pal.text_disabled, font));
                     for r in &rows {
-                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl);
+                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl, grass_cfg);
                         hits += 1;
                     }
                 }
@@ -3920,6 +3973,7 @@ fn build_content(
                 kept_q,
                 light_shadows,
                 env_ctrl,
+                grass_cfg,
             );
             for i in 0..PROFILER_PASS_SLOTS {
                 let (pname, pms) = if let Some((n, ms)) = profiler.and_then(|s| s.passes.get(i)) {
@@ -3957,6 +4011,7 @@ fn build_content(
                 kept_q,
                 light_shadows,
                 env_ctrl,
+                grass_cfg,
             );
             return;
         }
@@ -3978,7 +4033,7 @@ fn build_content(
         }
 
         for r in page_rows(state.active_page) {
-            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl);
+            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl, grass_cfg);
         }
     });
 }
@@ -4388,7 +4443,7 @@ mod tests {
 
         // Switching across new Stage 1+2 pages (Tonemapping, TimeOfDay, GlowBloom, DepthOfField) renders cleanly.
         app.world_mut().insert_resource(TonePresets::default());
-        for pid in [PageId::Tonemapping, PageId::TimeOfDay, PageId::GlowBloom, PageId::DepthOfField] {
+        for pid in [PageId::Tonemapping, PageId::TimeOfDay, PageId::GlowBloom, PageId::DepthOfField, PageId::Grass] {
             app.world_mut().resource_mut::<ShaderOverlayState>().active_page = pid;
             app.update();
             let children = app
@@ -4459,7 +4514,7 @@ mod tests {
             .iter()
             .flat_map(|f| f.pages().iter().copied())
             .collect();
-        assert_eq!(all_pages.len(), 15);
+        assert_eq!(all_pages.len(), 16);
         for pid in all_pages {
             app.world_mut().resource_mut::<ShaderOverlayState>().active_page = pid;
             app.update();

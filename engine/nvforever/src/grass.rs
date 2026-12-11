@@ -217,6 +217,18 @@ pub struct GrassOwed {
     water: Option<f32>,
 }
 
+/// Remembers a loaded exterior cell's landscape identity so live grass density/spacing
+/// changes ([`GrassTuning`]) can despawn and regrow loaded cells without reloading the world.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct GrassSource {
+    land: u32,
+    grid: (i32, i32),
+    water: Option<f32>,
+}
+
+/// Debounce delay (seconds) before regrowing loaded cells after a live density/spacing edit.
+const REGROW_DEBOUNCE_SECS: f32 = 0.20;
+
 #[derive(SystemParam)]
 pub struct GrassCtx<'w> {
     config: Res<'w, GrassConfig>,
@@ -226,9 +238,11 @@ pub struct GrassCtx<'w> {
     fires: Option<ResMut<'w, GrassFires>>,
 }
 
-/// Live overlay tuning multipliers for grass wind & fade distance (`grass.rs`).
+/// Live overlay tuning for grass generation, wind & fade distance (`grass.rs`).
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct GrassTuning {
+    pub density_scale: f32,
+    pub min_size: f32,
     pub wind_scale: f32,
     pub fade_start_scale: f32,
     pub fade_range_scale: f32,
@@ -236,7 +250,10 @@ pub struct GrassTuning {
 
 impl Default for GrassTuning {
     fn default() -> Self {
+        let gen_def = GrassSettings::default();
         Self {
+            density_scale: gen_def.density_scale,
+            min_size: gen_def.min_size,
             wind_scale: 1.0,
             fade_start_scale: 1.0,
             fade_range_scale: 1.0,
@@ -255,8 +272,15 @@ impl Plugin for GrassPlugin {
             .init_resource::<GrassCache>()
             .init_resource::<GrassBurn>()
             .add_systems(Update, (wind.after(crate::sky::update_sky), cull.after(crate::world::stream)))
-            // Before the fades are applied, so the new meshes get their cell's range.
-            .add_systems(Update, grow_owed.after(crate::world::stream).before(crate::fade::fade_cells).before(cull));
+            // Sync live density/spacing before growing owed cells and applying cell fades.
+            .add_systems(
+                Update,
+                (sync_generation_tuning, grow_owed)
+                    .chain()
+                    .after(crate::world::stream)
+                    .before(crate::fade::fade_cells)
+                    .before(cull),
+            );
     }
 }
 
@@ -311,12 +335,79 @@ fn wind(
     }
 }
 
-/// Grass was switched on with cells loaded that have none: grow what they are owed, a
-/// cell a frame as streaming loads them.
+/// Applies live density/spacing changes from [`GrassTuning`] to [`GrassConfig`] and, after
+/// a short drag debounce, despawns existing grass chunks and queues loaded cells to regrow.
+#[allow(clippy::too_many_arguments)]
+fn sync_generation_tuning(
+    mut commands: Commands,
+    time: Res<Time>,
+    tuning: Option<Res<GrassTuning>>,
+    mut config: ResMut<GrassConfig>,
+    mut cache: ResMut<GrassCache>,
+    chunks: Query<Entity, With<GrassChunk>>,
+    sources: Query<(Entity, &GrassSource)>,
+    mut last_applied: Local<Option<(f32, f32)>>,
+    mut pending: Local<Option<((f32, f32), f32)>>,
+) {
+    let Some(t) = tuning else { return };
+    let want = (
+        if t.density_scale.is_finite() { t.density_scale.clamp(0.0, 2.0) } else { 1.0 },
+        if t.min_size.is_finite() { t.min_size.clamp(25.0, 160.0) } else { 80.0 },
+    );
+    let same = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+
+    if let Some(prev) = *last_applied {
+        if same(want, prev) {
+            *pending = None;
+            return;
+        }
+        let dt = time.delta_secs().max(0.0);
+        match &mut *pending {
+            Some((target, rem)) if same(*target, want) => {
+                *rem -= dt;
+                if *rem > 0.0 {
+                    return;
+                }
+            }
+            _ => {
+                *pending = Some((want, REGROW_DEBOUNCE_SECS));
+                return;
+            }
+        }
+        *pending = None;
+    } else {
+        let cur = (config.generate.density_scale, config.generate.min_size);
+        if same(want, cur) {
+            *last_applied = Some(want);
+            return;
+        }
+    }
+
+    *last_applied = Some(want);
+    config.generate.density_scale = want.0;
+    config.generate.min_size = want.1;
+
+    for e in &chunks {
+        commands.entity(e).despawn();
+    }
+    cache.plants = 0;
+    cache.plants_in_range = 0;
+    for (cell, &src) in &sources {
+        commands.entity(cell).insert(GrassOwed {
+            land: src.land,
+            grid: src.grid,
+            water: src.water,
+        });
+    }
+}
+
+/// Grass was switched on (or density/spacing changed) with cells loaded that need grass:
+/// grow what they are owed, nearest cell to the camera first, one cell a frame.
 fn grow_owed(
     mut commands: Commands,
     world: Res<WorldData>,
     mut streamer: ResMut<crate::world::Streamer>,
+    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
     owed: Query<(Entity, &GrassOwed)>,
     mut grass: GrassCtx,
     mut models: ModelCtx,
@@ -324,7 +415,20 @@ fn grow_owed(
     if !grass.config.enabled {
         return;
     }
-    let Some((cell, &o)) = owed.iter().next() else { return };
+    let next = if let Ok(cam) = camera.single() {
+        let eye = bevy_to_game(cam.translation());
+        owed.iter().min_by(|(_, a), (_, b)| {
+            let d2 = |o: &GrassOwed| {
+                let cx = (o.grid.0 as f32 + 0.5) * CELL_SIZE - eye.x;
+                let cy = (o.grid.1 as f32 + 0.5) * CELL_SIZE - eye.y;
+                cx * cx + cy * cy
+            };
+            d2(a).total_cmp(&d2(b))
+        })
+    } else {
+        owed.iter().next()
+    };
+    let Some((cell, &o)) = next else { return };
     commands.entity(cell).remove::<GrassOwed>();
     let Some(land) = load_land(world.lo, world.schema, o.land, LandParts::ALL) else { return };
     // The surface the cell's ground is drawn on (smoothed or stored, #2149).
@@ -341,13 +445,15 @@ fn grow_owed(
 /// off, and count the plants.
 fn cull(
     config: Res<GrassConfig>,
+    tuning: Option<Res<GrassTuning>>,
     mut cache: ResMut<GrassCache>,
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
     mut chunks: Query<(&GrassChunk, &mut Visibility)>,
 ) {
     let Ok(cam) = camera.single() else { return };
     let eye = bevy_to_game(cam.translation());
-    let reach = config.fade_start + config.fade_range;
+    let gt = tuning.as_deref().copied().unwrap_or_default();
+    let reach = config.fade_start * gt.fade_start_scale + (config.fade_range * gt.fade_range_scale).max(1.0);
     let (mut plants, mut near) = (0, 0);
     for (c, mut v) in &mut chunks {
         let show = config.enabled && eye.distance(c.centre) - c.radius <= reach;
@@ -410,6 +516,7 @@ impl GrassCtx<'_> {
     /// corner, game space). With grass switched off the cell is owed it ([`GrassOwed`]).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land_id: u32, land: &Land, surface: &Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx) {
+        commands.entity(cell).insert(GrassSource { land: land_id, grid, water });
         if !self.config.enabled {
             commands.entity(cell).insert(GrassOwed { land: land_id, grid, water });
             return;
@@ -476,6 +583,7 @@ impl GrassCtx<'_> {
     /// cell owed it as in `spawn`; or no texture of the landscape grows any).
     #[allow(clippy::too_many_arguments)]
     pub fn begin(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land_id: u32, land: Land, surface: Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx) -> Option<GrassGrowth> {
+        commands.entity(cell).insert(GrassSource { land: land_id, grid, water });
         if !self.config.enabled {
             commands.entity(cell).insert(GrassOwed { land: land_id, grid, water });
             return None;
@@ -883,5 +991,55 @@ mod tests {
         let slope = Vec3::new(0.4, 0.0, 1.0).normalize();
         let slope_foot_n = grass_canopy_normal(foot, foot, slope, 20.0, 10.0);
         assert!((slope_foot_n - slope).length() < 1e-5, "foot normal follows slope: {slope_foot_n:?} vs {slope:?}");
+    }
+
+    #[test]
+    fn live_tuning_change_debounces_then_queues_regrow() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(GrassConfig {
+            enabled: true,
+            fade_start: 7000.0,
+            fade_range: 1000.0,
+            light: (1.0, 1.0),
+            generate: GrassSettings::default(),
+        });
+        app.init_resource::<GrassTuning>();
+        app.init_resource::<GrassCache>();
+        app.add_systems(Update, sync_generation_tuning);
+
+        let cell = app.world_mut().spawn(GrassSource { land: 42, grid: (1, 2), water: None }).id();
+        let chunk = app
+            .world_mut()
+            .spawn(GrassChunk { centre: Vec3::ZERO, radius: 10.0, plants: 50 })
+            .id();
+
+        // First tick in sync: no regrow, chunk stays.
+        app.update();
+        assert!(app.world().get_entity(chunk).is_ok());
+        assert!(app.world().get::<GrassOwed>(cell).is_none());
+
+        // Edit density and min_size: debounce starts, nothing despawned yet.
+        {
+            let mut t = app.world_mut().resource_mut::<GrassTuning>();
+            t.density_scale = 1.75;
+            t.min_size = 45.0;
+        }
+        app.update();
+        assert!(app.world().get_entity(chunk).is_ok());
+        assert!(app.world().get::<GrassOwed>(cell).is_none());
+
+        // Advance past debounce: config updates, old chunk despawns, cell marked GrassOwed.
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(std::time::Duration::from_millis(250));
+        app.update();
+        let cfg = app.world().resource::<GrassConfig>();
+        assert!((cfg.generate.density_scale - 1.75).abs() < 1e-4);
+        assert!((cfg.generate.min_size - 45.0).abs() < 1e-4);
+        assert!(app.world().get_entity(chunk).is_err());
+        let owed = app.world().get::<GrassOwed>(cell).expect("cell queued for regrow");
+        assert_eq!(owed.land, 42);
+        assert_eq!(owed.grid, (1, 2));
     }
 }
