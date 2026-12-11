@@ -1080,11 +1080,13 @@ pub fn shape_params(weights: [f32; 4], amount: f32) -> ShapeParams {
     let mix = |at_fair: f32, at_broken: f32| at_fair + (at_broken - at_fair) * b;
     let n_vis = amount.clamp(0.02, 0.98);
     let n_base = (n_vis * mix(K_LOSS[0], K_LOSS[1])).min(0.5 + 0.5 * n_vis);
+    // Keep the ramp proportional to the headroom above `t` (n_base = 1 - t) on low-cover clear
+    // weathers (e.g. RWL WastelandClear3 at amount = 0.08 -> n_base = 0.094) so cloud cores still
+    // reach d_cap >= 1.0 instead of getting erased below the 3D shape-noise carve (~0.45 mean).
+    let window = mix(0.30, 0.32).min((n_base * 0.85).max(0.03));
     ShapeParams {
         t: 1.0 - n_base,
-        // Wide: about a third of the map's range above the threshold is ramp, the part the
-        // detail noise tears into tufts [design: tuned by eye, lab t4, w1].
-        window: mix(0.30, 0.32),
+        window,
         top: [mix(0.18, 0.24), mix(0.92, 0.96)],
         row: [mix(0.30, 0.45), mix(0.60, 0.70)],
         carve: mix(0.85, 0.75),
@@ -1779,10 +1781,14 @@ fn advance_cloud_atmosphere(
     mut state: ResMut<CloudAtmosphereState>,
 ) {
     let Some(sky) = sky else { return };
-    let target_amount = cover
-        .as_deref()
-        .and_then(|p| p.0.as_ref())
-        .map_or(state.amount, |c| c.mean_cover.clamp(0.0, 1.0));
+    let published = cover.as_deref().and_then(|p| p.0.as_ref());
+    // Wait for the weather's first real cover reading before marking the atmosphere initialized
+    // outdoors; otherwise cold load starts at the 0.30 placeholder and visibly slews down over
+    // ~45 seconds once the cloud texture's actual mean cover is published.
+    if sky.interior.is_none() && published.is_none() && !state.initialized {
+        return;
+    }
+    let target_amount = published.map_or(state.amount, |c| c.mean_cover.clamp(0.0, 1.0));
     let game_hours = f64::from(sky.days_passed) * 24.0 + f64::from(sky.hour);
     state.step(AtmosphereInput {
         real_secs: time.elapsed_secs_f64(),
@@ -1870,6 +1876,7 @@ fn update_cloud_archetype_uniform(
     cover: Option<Res<crate::cloud_shadows::CloudCoverPublished>>,
     atmo: Option<Res<CloudAtmosphereState>>,
     assets: Option<Res<CloudArchetypeAssets>>,
+    tune: Option<Res<crate::volumetric_clouds_tune::CloudTune>>,
     cam: Query<&GlobalTransform, With<crate::fly::FlyCam>>,
     time: Res<Time>,
     mut out: ResMut<MainCloudArchetype>,
@@ -2001,8 +2008,24 @@ fn update_cloud_archetype_uniform(
     // The core's extinction, per unit. Fair and broken cells [design: tuned by eye, lab t1, b5]:
     // mean free path ~525 units at the peak core, falling smoothly across 4.8 stops to ~14,700 u
     // in gossamer outer wisps for true varying translucency without losing thick dark bellies.
+    // Forward live O-menu Atmosphere > Volumetric Clouds tuning relative to its shipped defaults
+    // (0.76 density, 1.26 erosion, 1.30 sun gain, 1.12 level) so defaults stay 1.0x unchanged.
+    let (tune_density, tune_erosion, tune_sun, tune_level) = tune
+        .as_deref()
+        .map(|t| {
+            use crate::volumetric_clouds_light::LightWeight;
+            let a = t.effective();
+            (
+                (a.density / 0.76).clamp(0.0, 4.0),
+                (a.erosion / 1.26).clamp(0.25, 2.5),
+                (a.light.weight(LightWeight::Sun) / 1.30).clamp(0.25, 3.0),
+                (a.light.weight(LightWeight::Level) / 1.12).clamp(0.25, 3.0),
+            )
+        })
+        .unwrap_or((1.0, 1.0, 1.0, 1.0));
     let density_mult = (0.00190 * weights.x + 0.00178 * weights.y + 0.00225 * weights.z + 0.0034 * weights.w)
-        .clamp(0.0008, 0.0100);
+        .clamp(0.0008, 0.0100)
+        * tune_density;
     let cirrus_strength = (0.52 + 0.42 * (1.0 - clearness))
         .clamp(0.24, 0.98)
         * (0.55 + 0.45 * twilight_vis);
@@ -2015,8 +2038,12 @@ fn update_cloud_archetype_uniform(
     let top1 = shape.top[1].clamp(top0 + 0.10, 1.0);
     let row0 = shape.row[0].clamp(0.0, 1.0);
     let row1 = shape.row[1].clamp(row0, 1.0);
-    let window = shape.window.clamp(0.14, 0.65);
+    let window = shape.window.clamp(0.03, 0.65);
     let stops = shape.stops.clamp(3.2, 6.2);
+    let mut lab1 = cloud_lab().lab1;
+    lab1[0] *= tune_erosion;
+    lab1[1] *= tune_level;
+    lab1[2] *= tune_sun * tune_level;
     let mut lab7 = cloud_lab().lab7;
     if lab7[2] > 0.0 && lab7[3] > 0.0 {
         lab7[2] = lab7[2].clamp(0.16, 0.85);
@@ -2102,7 +2129,7 @@ fn update_cloud_archetype_uniform(
             cloud_lab().stops.unwrap_or(stops),
         ),
         lab0: Vec4::from_array(cloud_lab().lab0),
-        lab1: Vec4::from_array(cloud_lab().lab1),
+        lab1: Vec4::from_array(lab1),
         lab2: Vec4::from_array(cloud_lab().lab2),
         lab3: Vec4::from_array(cloud_lab().lab3),
         lab4: Vec4::from_array(cloud_lab().lab4),
@@ -2492,6 +2519,23 @@ mod tests {
             // 0.11 x window of the map, 0.033 with the wide ramp.
             assert!(shaded > above - 0.045 && shaded < above, "amount {amount}: {shaded:.4} shaded, {above:.4} above the threshold");
         }
+    }
+
+    #[test]
+    fn low_cover_clear_weather_preserves_cumulus_core_headroom() {
+        let fair = [1.0, 0.0, 0.0, 0.0];
+        for amount in [0.05f32, 0.08, 0.12, 0.20, 0.30] {
+            let s = shape_params(fair, amount);
+            let peak_d_cap = (1.0 - s.t) / s.window;
+            assert!(
+                peak_d_cap >= 1.15,
+                "amount {amount}: peak d_cap {peak_d_cap:.3} (t={:.3}, window={:.3}) must clear the 3D shape carve",
+                s.t,
+                s.window
+            );
+        }
+        // High cover keeps the original 0.30 window untouched.
+        assert_eq!(shape_params(fair, 0.40).window, 0.30);
     }
 
     /// The exponential remap for the fair layer (4.8 stops, core 0.00190 per unit, a mean free
