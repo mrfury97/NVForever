@@ -38,6 +38,86 @@ mod attachment;
 pub mod geometry;
 pub use attachment::ModelObject;
 
+/// Compact CPU geometry kept on purely static, opaque/mask shapes so outer-ring and
+/// distant cells can merge repeated `STAT`/`SCOL` meshes on worker threads without
+/// duplicating GPU `Mesh` assets or re-reading BSAs.
+#[derive(Debug)]
+pub struct StaticShapeCpu {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Option<Vec<[f32; 2]>>,
+    pub colors: Option<Vec<[f32; 4]>>,
+    pub tangents: Option<Vec<[f32; 4]>>,
+    pub indices: Vec<u32>,
+    /// Un-transformed local centroid (midpoint of AABB) for O(1) cell-quadrant bucketing.
+    pub center: Vec3,
+    /// Un-transformed local bounding sphere radius (half AABB diagonal) for shadow culling.
+    pub radius: f32,
+}
+
+impl StaticShapeCpu {
+    /// Maximum vertices per individual shape kept for static batching; mega-meshes
+    /// already warrant their own draw call.
+    pub const MAX_SHAPE_VERTS: usize = 20_000;
+
+    pub fn from_mesh(mesh: &Mesh) -> Option<Arc<Self>> {
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+            return None;
+        }
+        let VertexAttributeValues::Float32x3(pos) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else {
+            return None;
+        };
+        if pos.len() < 3 || pos.len() > Self::MAX_SHAPE_VERTS {
+            return None;
+        }
+        let VertexAttributeValues::Float32x3(norm) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)? else {
+            return None;
+        };
+        if norm.len() != pos.len() {
+            return None;
+        }
+        let indices: Vec<u32> = match mesh.indices()? {
+            bevy::mesh::Indices::U32(v) => v.clone(),
+            bevy::mesh::Indices::U16(v) => v.iter().map(|&i| i as u32).collect(),
+        };
+        if indices.len() < 3 || indices.len() % 3 != 0 {
+            return None;
+        }
+        let uvs = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+            Some(VertexAttributeValues::Float32x2(v)) if v.len() == pos.len() => Some(v.clone()),
+            Some(_) => return None,
+            None => None,
+        };
+        let colors = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(VertexAttributeValues::Float32x4(v)) if v.len() == pos.len() => Some(v.clone()),
+            Some(_) => return None,
+            None => None,
+        };
+        let tangents = match mesh.attribute(Mesh::ATTRIBUTE_TANGENT) {
+            Some(VertexAttributeValues::Float32x4(v)) if v.len() == pos.len() => Some(v.clone()),
+            Some(_) => return None,
+            None => None,
+        };
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &p in pos {
+            let v = Vec3::from_array(p);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        Some(Arc::new(Self {
+            positions: pos.clone(),
+            normals: norm.clone(),
+            uvs,
+            colors,
+            tangents,
+            indices,
+            center: (lo + hi) * 0.5,
+            radius: (hi - lo).length() * 0.5,
+        }))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedShape {
     pub mesh: Handle<Mesh>,
@@ -58,6 +138,9 @@ pub struct PreparedShape {
     /// [`ModelCtx::model_with_cpu`]. GPU meshes are render-world only: once uploaded,
     /// their vertex data can no longer be read from the main world.
     pub cpu: Option<Arc<Mesh>>,
+    /// Compact CPU geometry kept on static opaque/mask shapes for async outer-ring
+    /// and distant static mesh batching.
+    pub static_cpu: Option<Arc<StaticShapeCpu>>,
     /// The triangles of each segment of a BSSegmentedTriShape, as ranges into the mesh's
     /// triangle list (`fnv_nif::scene::segment_triangles`); empty for other shapes. Object
     /// LOD blocks group their triangles by cell this way (docs/spec-notes/world.md §7).
@@ -2143,6 +2226,22 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         if skin.is_some() {
             out.skinned += 1;
         }
+        let static_cpu = if rig.is_none()
+            && skin.is_none()
+            && morph.is_none()
+            && !hidden
+            && !first_person
+            && !out.particles
+            && !out.jointed
+            && !out.loose
+            && matches!(material.base.alpha_mode, AlphaMode::Opaque)
+            && !material.extension.refract
+            && material.extension.blended_cutout.is_none()
+        {
+            StaticShapeCpu::from_mesh(&mesh)
+        } else {
+            None
+        };
         let material = sink.material(material);
         let cpu = keep_cpu.then(|| Arc::new(mesh.clone()));
         // Ranges into the mesh's triangles: only when `build_mesh` kept every one.
@@ -2190,6 +2289,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         if attachments { shape_objects.insert(o.block, out.shapes.len()); }
         out.shapes.push(PreparedShape {
             cpu,
+            static_cpu,
             segments,
             mesh,
             material,
@@ -2400,6 +2500,7 @@ mod tests {
             node: None,
             own: Affine3A::IDENTITY,
             cpu: None,
+            static_cpu: None,
             segments: Vec::new(),
             external_emittance: false,
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),

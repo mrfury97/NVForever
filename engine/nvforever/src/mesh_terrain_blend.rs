@@ -877,6 +877,13 @@ pub(crate) struct BlendConversion;
 /// every system that captures, bakes or converts runs only while the blend is on
 /// ([`active`]), the restoration only in the frame it turns off, the gate's closing only
 /// after that. What still runs while it is off: graphics-enhanced.md §3.14 "Off".
+/// Marker resource inserted by [`MeshTerrainBlendPlugin`] when running in the full app
+/// with `AssetPlugin`, allowing [`pass_needed`] to inspect `AssetEvent<NifMaterial>` +
+/// `BlendedCutouts::is_changed()` instead of hashing all ~2,000 watched materials whenever
+/// an unrelated animated rig material ticks.
+#[derive(Resource, Default)]
+struct NifMaterialEventsActive;
+
 pub struct MeshTerrainBlendPlugin;
 
 impl Plugin for MeshTerrainBlendPlugin {
@@ -886,6 +893,7 @@ impl Plugin for MeshTerrainBlendPlugin {
         crate::terrain_surface::install_continuity_probe(app);
         app.add_plugins((MaterialPlugin::<NifBlendMaterial>::gated(gate.clone()), crate::terrain_surface::SurfaceBakePlugin { gate: gate.clone() }))
             .insert_resource(BlendGate(gate))
+            .init_resource::<NifMaterialEventsActive>()
             .init_resource::<SurfaceCache>().init_resource::<Variants>().init_resource::<BlendState>()
             .add_systems(Update, (
                 follow_setting.before(crate::world::stream),
@@ -1055,10 +1063,30 @@ type Tracked<'w, 's> = Query<'w, 's, (Entity, Option<&'static mut BlendShape>, O
 /// Removals: [`Removals`]. The shadow marks are left out on purpose: the pass reads them
 /// only where it swaps a shape's material, which in a frame the gate skips no shape needs
 /// (see [`pass_needed`]).
-type ShapeChanges<'w, 's> = Query<'w, 's, (), (Or<(With<BlendShape>, With<BlendCensus>)>, Or<(
-    Changed<BlendShape>, Changed<BlendCensus>, (Changed<MeshMaterial3d<NifMaterial>>, With<BlendShape>),
-    Added<nvf_play::fade::Fading>, Added<MaterialOverride>,
-)>)>;
+/// Split single-filter shape change queries so Bevy's archetype-table change-tick
+/// skipping bypasses untouched tables in O(tables) on idle frames.
+#[derive(bevy::ecs::system::SystemParam)]
+struct ShapeChangeChecks<'w, 's> {
+    shape: Query<'w, 's, (), Changed<BlendShape>>,
+    census: Query<'w, 's, (), Changed<BlendCensus>>,
+    ordinary_shape: Query<'w, 's, (), (With<BlendShape>, Changed<MeshMaterial3d<NifMaterial>>)>,
+    fading_shape: Query<'w, 's, (), (With<BlendShape>, Added<nvf_play::fade::Fading>)>,
+    fading_census: Query<'w, 's, (), (With<BlendCensus>, Added<nvf_play::fade::Fading>)>,
+    override_shape: Query<'w, 's, (), (With<BlendShape>, Added<MaterialOverride>)>,
+    override_census: Query<'w, 's, (), (With<BlendCensus>, Added<MaterialOverride>)>,
+}
+
+impl ShapeChangeChecks<'_, '_> {
+    fn any(&self) -> bool {
+        !self.shape.is_empty()
+            || !self.census.is_empty()
+            || !self.ordinary_shape.is_empty()
+            || !self.fading_shape.is_empty()
+            || !self.fading_census.is_empty()
+            || !self.override_shape.is_empty()
+            || !self.override_census.is_empty()
+    }
+}
 
 /// [design] Census-only shapes (no `BlendShape`) whose ordinary material component was put
 /// on or written since the conversion last ran. Of it the full pass reads only the handle
@@ -1075,7 +1103,7 @@ type Signals<'w, 's> = Query<'w, 's, (
 ), Or<(With<BlendShape>, With<BlendCensus>)>>;
 
 /// The conversion's shape queries; one at a time.
-type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChanges<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>)>;
+type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChangeChecks<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>)>;
 
 /// [design] Removals the gate reads: the tracking components (spawned shapes streaming out,
 /// a despawn sends these too) count always, the others only on a shape still tracked.
@@ -1095,6 +1123,10 @@ struct Conversion<'w, 's> {
     cache: Res<'w, SurfaceCache>,
     variants: ResMut<'w, Variants>,
     materials: Res<'w, Assets<NifMaterial>>,
+    mat_events: Option<Res<'w, Messages<AssetEvent<NifMaterial>>>>,
+    mat_cursor: Local<'s, bevy::ecs::message::MessageCursor<AssetEvent<NifMaterial>>>,
+    mat_events_active: Option<Res<'w, NifMaterialEventsActive>>,
+    blended_cutouts: Option<Res<'w, nvf_assets::nif_material::BlendedCutouts>>,
     blends: ResMut<'w, Assets<NifBlendMaterial>>,
     shapes: ShapeQueries<'w, 's>,
     removals: Removals<'w, 's>,
@@ -1129,7 +1161,7 @@ fn shapes_changed(shapes: &mut ShapeQueries, removals: &mut Removals, variants: 
         removed[3] = removals.fading.read().fold(false, |hit, e| hit | tracked.contains(e));
         removed[4] = removals.overridden.read().fold(false, |hit, e| hit | tracked.contains(e));
     }
-    let changed = removed.contains(&true) || !shapes.p1().is_empty()
+    let changed = removed.contains(&true) || shapes.p1().any()
         || shapes.p2().iter().any(|(e, drawn)| variants.census_drawn.get(&e) != Some(&drawn.0.id()));
     (changed, removed)
 }
@@ -1172,7 +1204,14 @@ fn count_shape_signals(shapes: &mut ShapeQueries, variants: &mut Variants, remov
 /// every convertible shape that can blend already draws its clone and has no ordinary
 /// material, so the material swap (and the shadow marks it reads) is not reached.
 /// Returns the first reason ([`PASS_REASONS`]), `None` to skip.
-fn pass_needed(variants: &Variants, c: BlendConfig, published: Option<PublicationKey>, shapes: bool, materials: &Res<Assets<NifMaterial>>) -> Option<usize> {
+fn pass_needed(
+    variants: &Variants,
+    c: BlendConfig,
+    published: Option<PublicationKey>,
+    shapes: bool,
+    materials: &Res<Assets<NifMaterial>>,
+    watched_material_edited: Option<bool>,
+) -> Option<usize> {
     let Some(last) = &variants.last else { return Some(0) };
     [
         last.config != c,
@@ -1180,7 +1219,10 @@ fn pass_needed(variants: &Variants, c: BlendConfig, published: Option<Publicatio
         last.pending,
         shapes,
     ].iter().position(|&b| b).map(|i| i + 1).or_else(|| {
-        let edited = materials.is_changed() && variants.watched.iter().any(|(id, seen)| fingerprint(materials.get(*id), stamped(seen)) != *seen);
+        let edited = match watched_material_edited {
+            Some(hit) => hit,
+            None => materials.is_changed() && variants.watched.iter().any(|(id, seen)| fingerprint(materials.get(*id), stamped(seen)) != *seen),
+        };
         edited.then_some(5)
     })
 }
@@ -1237,8 +1279,37 @@ struct Outcome { pending: bool, census: Census, commands: usize, created: usize,
 // quiet frame follows the coverage, stores `settled` again and refreshes a deferred ready
 // line from the last pass's census.
 fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
-    let Conversion { commands, cache, variants, materials, blends, shapes, removals, pace } = p;
+    let Conversion { commands, cache, variants, materials, mat_events, mat_cursor, mat_events_active, blended_cutouts, blends, shapes, removals, pace } = p;
     let variants: &mut Variants = variants;
+    // Drain NifMaterial asset events every frame when `NifMaterialEventsActive` is present
+    // so we check fingerprints only for watched IDs that actually mutated (O(changed) instead
+    // of hashing all ~2,000 watched materials whenever an animated rig ticks). Also react on
+    // the exact same frame when `BlendedCutouts` flips.
+    let watched_material_edited = if mat_events_active.is_some() {
+        let cutout_flip = blended_cutouts.as_ref().is_some_and(|b| b.is_changed());
+        mat_events.as_deref().map(|events| {
+            let mut hit = cutout_flip;
+            for ev in mat_cursor.read(events) {
+                let id = match *ev {
+                    AssetEvent::Added { id }
+                    | AssetEvent::Modified { id }
+                    | AssetEvent::Removed { id }
+                    | AssetEvent::LoadedWithDependencies { id } => id,
+                    AssetEvent::Unused { .. } => continue,
+                };
+                if !hit {
+                    if let Some(seen) = variants.watched.get(&id) {
+                        if fingerprint(materials.get(id), stamped(seen)) != *seen {
+                            hit = true;
+                        }
+                    }
+                }
+            }
+            hit
+        })
+    } else {
+        None
+    };
     let published = cache.published.as_ref().map(publication_key);
     let revision = published.map_or(0, |k| k.0);
     let clone_work = pace.as_deref().map_or(CLONE_WORK_PER_FRAME, |p| p.count(CLONE_WORK_PER_FRAME));
@@ -1257,7 +1328,7 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
         }
     }
     let (changed, removed) = shapes_changed(shapes, removals, variants);
-    let needed = pass_needed(variants, c, published, changed, materials);
+    let needed = pass_needed(variants, c, published, changed, materials, watched_material_edited);
     if let Some(reason) = needed { variants.verify.reasons[reason] += 1; }
     if needed == Some(4) && variants.verify.on { count_shape_signals(shapes, variants, removed); }
     if needed.is_none() && !variants.verify.on {

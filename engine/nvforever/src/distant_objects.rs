@@ -710,11 +710,15 @@ struct CellSpawn {
     refused_min: Option<u64>,
     /// An override of one of its references changed while it was spawned.
     dirty: bool,
+    /// Eligible static shapes accumulated for async merging on `read_pool`.
+    batch_items: Vec<crate::static_batch::BatchItem>,
+    /// Background merge task running after all planned refs are collected.
+    batch_task: Option<crate::static_batch::BatchTask>,
 }
 
 impl CellSpawn {
     fn done(&self) -> bool {
-        self.next >= self.plan.len() && self.later.is_empty()
+        self.next >= self.plan.len() && self.later.is_empty() && self.batch_items.is_empty() && self.batch_task.is_none()
     }
 }
 
@@ -1204,7 +1208,7 @@ pub fn stream(
     // given its share back before a spawn checks capacity.
     let mut budget = st.budget();
 
-    let ctx = SpawnCtx { world: &world, streamer: &streamer, simulated: sim.is_some() };
+    let ctx = SpawnCtx { world: &world, streamer: &streamer, sim: sim.as_deref() };
     let mut under_way: Vec<Grid> = st.spawning.keys().copied().collect();
     under_way.sort_by_key(|&c| order_key(c, centre));
     // Planning and spawning take at least one item a frame, past the deadline too (module
@@ -1291,7 +1295,7 @@ pub fn stream(
         let origin = cell_origin(c);
         let entity = commands.spawn((Name::new(format!("Distant cell {},{}", c.0, c.1)), DistantCell { grid: c }, nvf_play::DrawOnlyCell, Transform::from_translation(origin), Visibility::Hidden)).id();
         commands.entity(root).add_child(entity);
-        let mut sp = CellSpawn { entity, grid: c, replaces, list, plan, next: 0, later: Vec::new(), origin, stamp: now, segment, drawn: HashMap::new(), full_of: HashMap::new(), refused_min: None, dirty: false };
+        let mut sp = CellSpawn { entity, grid: c, replaces, list, plan, next: 0, later: Vec::new(), origin, stamp: now, segment, drawn: HashMap::new(), full_of: HashMap::new(), refused_min: None, dirty: false, batch_items: Vec::new(), batch_task: None };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
             finish(&mut commands, st, c, sp, fading, crossfade_ok(c, centre, reach));
@@ -1763,7 +1767,7 @@ fn overridden_here(s: &CellState, came: &HashSet<u32>) -> bool {
 struct SpawnCtx<'a> {
     world: &'a WorldData,
     streamer: &'a Streamer,
-    simulated: bool,
+    sim: Option<&'a nvf_play::sim::SimState>,
 }
 
 /// Spawn a distant cell's references until all are in or the deadline has passed (at least
@@ -1795,6 +1799,17 @@ fn spawn_refs(commands: &mut Commands, ctx: &SpawnCtx, st: &mut DistantState, sp
         sp.plan = std::mem::take(&mut sp.later);
         sp.next = 0;
     }
+    if sp.next >= sp.plan.len() && sp.later.is_empty() {
+        if sp.batch_task.is_none() && !sp.batch_items.is_empty() {
+            sp.batch_task = Some(crate::static_batch::spawn_merge_task(std::mem::take(&mut sp.batch_items)));
+        }
+        if let Some(task) = sp.batch_task.as_mut() {
+            if let Some(batches) = bevy::tasks::futures::check_ready(task) {
+                sp.batch_task = None;
+                crate::static_batch::spawn_built_batches(commands, sp.entity, batches, &mut models.meshes);
+            }
+        }
+    }
 }
 
 /// One planned reference; false when its model is not prepared (asked of the workers).
@@ -1809,7 +1824,7 @@ fn spawn_one(commands: &mut Commands, ctx: &SpawnCtx, st: &mut DistantState, sp:
     }
     // An override that came since the plan, or not shown for its enable state (the game's
     // simulation shows and hides the rest): recorded as left out, as the plan would.
-    if ctx.streamer.model_overrides.contains_key(&r) || !full_detail::drawn_for_enable_state(e.enabled, e.p.deleted(), ctx.simulated) {
+    if ctx.streamer.model_overrides.contains_key(&r) || !full_detail::drawn_for_enable_state(e.enabled, e.p.deleted(), ctx.sim.is_some()) {
         sp.drawn.insert(r, Choice::Skipped);
         return true;
     }
@@ -1833,7 +1848,28 @@ fn spawn_one(commands: &mut Commands, ctx: &SpawnCtx, st: &mut DistantState, sp:
         _ => BaseObject { world_model: Some(path.to_string()), world_alt_textures: Vec::new(), ..(*e.base).clone() },
     };
     let rt = Affine3A::from_translation(-sp.origin) * world::ref_affine(&e.p);
-    let drawn = world::spawn_model(commands, sp.entity, ctx.world, &e.p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut st.models, SpawnMode::Scenery);
+    let drawn = if let Some(shapes) = crate::static_batch::try_collect_static_ref(
+        ctx.world,
+        &e.p,
+        r,
+        &base,
+        path,
+        &base.world_alt_textures,
+        e.enabled,
+        rt,
+        ctx.sim,
+        &ctx.streamer.hide,
+        models,
+        emittance,
+        false,
+        &mut sp.batch_items,
+    ) {
+        st.models.shapes += shapes;
+        st.models.refs_drawn += 1;
+        true
+    } else {
+        world::spawn_model(commands, sp.entity, ctx.world, &e.p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut st.models, SpawnMode::Scenery)
+    };
     // The cell's reservation (read back by [`DistantState::budget`]) and this frame's copy.
     if drawn && ch == Choice::Full {
         sp.full_of.insert(r, tris);
@@ -2881,6 +2917,8 @@ mod tests {
             full_of: HashMap::from([(1, full_tris)]),
             refused_min: None,
             dirty: false,
+            batch_items: Vec::new(),
+            batch_task: None,
         }
     }
 

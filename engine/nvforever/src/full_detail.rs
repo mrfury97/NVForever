@@ -301,11 +301,17 @@ struct RingSpawn {
     /// In the ring's outermost step ([`SIZE_CUT`]), and what the cut left out.
     outer: bool,
     small: Vec<u32>,
+    /// Eligible static shapes accumulated for async merging on `read_pool`.
+    batch_items: Vec<crate::static_batch::BatchItem>,
+    /// Background merge task running after all refs of this cell are collected.
+    batch_task: Option<crate::static_batch::BatchTask>,
+    /// Whether this spawn pass batches static refs (`false` for synchronous `small_due` backfill).
+    enable_batch: bool,
 }
 
 impl RingSpawn {
     fn done(&self) -> bool {
-        self.next >= self.refs.len() && self.later.is_empty()
+        self.next >= self.refs.len() && self.later.is_empty() && self.batch_items.is_empty() && self.batch_task.is_none()
     }
 }
 
@@ -687,7 +693,7 @@ pub fn stream(
             break;
         }
         let Some(mut s) = ring.cells.remove(&c) else { continue };
-        let mut sp = RingSpawn { entity: s.entity, refs: std::mem::take(&mut s.small), next: 0, later: Vec::new(), origin: cell_origin(c), kept: std::mem::take(&mut s.kept), trees_kept: s.trees_kept, outer: false, small: Vec::new() };
+        let mut sp = RingSpawn { entity: s.entity, refs: std::mem::take(&mut s.small), next: 0, later: Vec::new(), origin: cell_origin(c), kept: std::mem::take(&mut s.kept), trees_kept: s.trees_kept, outer: false, small: Vec::new(), batch_items: Vec::new(), batch_task: None, enable_batch: false };
         spawn_refs(&mut commands, &ctx, &mut sp, deadline, &mut models, &mut emittance, &mut trees, ring);
         s.small = sp.refs.split_off(sp.next.min(sp.refs.len()));
         s.small.extend(sp.later);
@@ -719,7 +725,7 @@ pub fn stream(
             refs = cell.refs.clone();
         }
         refs.extend(world.persistent_by_grid.get(&c).into_iter().flatten());
-        let mut sp = RingSpawn { entity, refs, next: 0, later: Vec::new(), origin, kept: KeptRefs::default(), trees_kept: false, outer: steps(c, centre) == outer, small: Vec::new() };
+        let mut sp = RingSpawn { entity, refs, next: 0, later: Vec::new(), origin, kept: KeptRefs::default(), trees_kept: false, outer: steps(c, centre) == outer, small: Vec::new(), batch_items: Vec::new(), batch_task: None, enable_batch: true };
         spawn_refs(&mut commands, &ctx, &mut sp, deadline, &mut models, &mut emittance, &mut trees, ring);
         if sp.done() {
             finish(&mut commands, ring, c, sp, fading, loaded_at(c));
@@ -821,7 +827,8 @@ fn spawn_refs(commands: &mut Commands, ctx: &RefCtx, sp: &mut RingSpawn, deadlin
         let r = sp.refs[sp.next];
         sp.next += 1;
         let mut kept = Kept { refs: &mut sp.kept, trees: &mut sp.trees_kept };
-        match spawn_ring_ref(commands, ctx, target, &mut kept, r, models, emittance, trees, ring) {
+        let batch_out = sp.enable_batch.then_some(&mut sp.batch_items);
+        match spawn_ring_ref(commands, ctx, target, &mut kept, r, models, emittance, trees, ring, batch_out) {
             Spawned::Done => {}
             Spawned::Later => sp.later.push(r),
             Spawned::Small => sp.small.push(r),
@@ -830,6 +837,17 @@ fn spawn_refs(commands: &mut Commands, ctx: &RefCtx, sp: &mut RingSpawn, deadlin
     if sp.next >= sp.refs.len() && !sp.later.is_empty() {
         sp.refs = std::mem::take(&mut sp.later);
         sp.next = 0;
+    }
+    if sp.next >= sp.refs.len() && sp.later.is_empty() {
+        if sp.batch_task.is_none() && !sp.batch_items.is_empty() {
+            sp.batch_task = Some(crate::static_batch::spawn_merge_task(std::mem::take(&mut sp.batch_items)));
+        }
+        if let Some(task) = sp.batch_task.as_mut() {
+            if let Some(batches) = bevy::tasks::futures::check_ready(task) {
+                sp.batch_task = None;
+                crate::static_batch::spawn_built_batches(commands, sp.entity, batches, &mut models.meshes);
+            }
+        }
     }
 }
 
@@ -863,7 +881,7 @@ enum Spawned {
 /// keeps for it. Never prepares a model on this thread: one not prepared yet is asked of
 /// the worker threads and the reference waits ([`Spawned::Later`]).
 #[allow(clippy::too_many_arguments)]
-fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut Kept, r: u32, models: &mut ModelCtx, emittance: &mut EmittanceState, trees: &mut crate::tree::TreeCtx, ring: &mut FullDetailRing) -> Spawned {
+fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut Kept, r: u32, models: &mut ModelCtx, emittance: &mut EmittanceState, trees: &mut crate::tree::TreeCtx, ring: &mut FullDetailRing, batch_out: Option<&mut Vec<crate::static_batch::BatchItem>>) -> Spawned {
     let world = ctx.world;
     let Some(p) = world.index.placement(world.lo, world.schema, r) else { return Spawned::Done };
     let enabled = world.enabled(&p, 0);
@@ -924,6 +942,29 @@ fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut 
             if radius.is_some_and(|radius| radius < SIZE_CUT * distance) {
                 ring.stats.too_small += 1;
                 return Spawned::Small;
+            }
+        }
+        if let Some(out) = batch_out {
+            if let Some(shapes) = crate::static_batch::try_collect_static_ref(
+                world,
+                &p,
+                r,
+                &base,
+                &path,
+                &base.world_alt_textures,
+                enabled,
+                rt,
+                ctx.sim,
+                &ctx.streamer.hide,
+                models,
+                emittance,
+                true,
+                out,
+            ) {
+                ring.models.shapes += shapes;
+                ring.models.refs_drawn += 1;
+                kept.refs.record(r, flag, true);
+                return Spawned::Done;
             }
         }
     }
@@ -1431,7 +1472,7 @@ mod tests {
     }
 
     fn spawn_with(entity: Entity, kept: KeptRefs) -> RingSpawn {
-        RingSpawn { entity, refs: Vec::new(), next: 0, later: Vec::new(), origin: Vec3::ZERO, kept, trees_kept: false, outer: false, small: Vec::new() }
+        RingSpawn { entity, refs: Vec::new(), next: 0, later: Vec::new(), origin: Vec3::ZERO, kept, trees_kept: false, outer: false, small: Vec::new(), batch_items: Vec::new(), batch_task: None, enable_batch: false }
     }
 
     /// Round 3: a reference whose model spawned no shape is tracked against the cell entity

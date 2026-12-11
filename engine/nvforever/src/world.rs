@@ -2948,6 +2948,7 @@ pub(crate) mod tests {
             node,
             own,
             cpu: None,
+            static_cpu: None,
             segments: Vec::new(),
             external_emittance: false,
             look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),

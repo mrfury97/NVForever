@@ -254,6 +254,7 @@ mod imagespace;
 mod imposters;
 mod sky;
 mod solid_cores;
+mod static_batch;
 mod night_sky;
 mod start_times;
 mod sun_visibility;
