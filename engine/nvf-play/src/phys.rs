@@ -395,6 +395,10 @@ pub struct NpcBody {
     /// Whether this actor is a crouching human companion whose capsule should shrink under
     /// `sneak-bounding-box` (synced live from `Game` by `crate::player::sync_sneak_bounding_box`).
     pub sneak_crouch: bool,
+    /// Accumulated game time (seconds) since this actor last ran `plan_move_dt`.
+    pub step_accum: f32,
+    /// Duration (seconds) covered by the `prev_feet -> ch.feet` interval for interpolation.
+    pub last_step_dt: f32,
 }
 
 /// Why [`PhysState::npc_spot`] found no place.
@@ -913,7 +917,11 @@ impl PhysState {
     /// The body is drawn [`drawn_sink`] below the character's feet.
     pub fn npc_drawn_feet(&self, id: u32) -> Option<[f32; 3]> {
         let b = self.npcs.get(&id)?;
-        let a = self.draw_alpha();
+        let a = if b.last_step_dt > 0.0 {
+            ((b.step_accum + self.stepper.accumulated as f32) / b.last_step_dt).clamp(0.0, 1.0)
+        } else {
+            self.draw_alpha()
+        };
         Some(std::array::from_fn(|i| b.prev_feet[i] + (b.ch.feet[i] - b.prev_feet[i]) * a - if i == 2 { b.sink - b.lift.at(a) } else { 0.0 }))
     }
 
@@ -1898,7 +1906,7 @@ impl PhysState {
         ch.hold_when_stuck = true;
         ch.hold_when_idle_static = true;
         let standing_height = ch.params.height;
-        let mut b = NpcBody { prev_feet: ch.feet, ch, velocity: [0.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false };
+        let mut b = NpcBody { prev_feet: ch.feet, ch, velocity: [0.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false, step_accum: 0.0, last_step_dt: 0.0 };
         b.sink = drawn_sink(&b.ch, drawn);
         self.npcs.insert(id, b);
         true
@@ -1951,6 +1959,8 @@ impl PhysState {
         b.velocity = [0.0, 0.0];
         b.jump = false;
         b.lift = Default::default();
+        b.step_accum = 0.0;
+        b.last_step_dt = 0.0;
         b.sink = drawn_sink(&b.ch, self.drawn_ground(&b.ch));
         self.npcs.insert(id, b);
         true
@@ -1968,7 +1978,7 @@ impl PhysState {
         let mut ch = self.world.add_character(id, params, feet);
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         let standing_height = ch.params.height;
-        let b = NpcBody { prev_feet: ch.feet, ch, velocity: [0.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false };
+        let b = NpcBody { prev_feet: ch.feet, ch, velocity: [0.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false, step_accum: 0.0, last_step_dt: 0.0 };
         self.npcs.insert(id, b);
         true
     }
@@ -2133,6 +2143,7 @@ impl PhysState {
             None => {
                 let mut ch = self.world.add_character(0, CharacterParams::default(), at);
                 ch.hold_when_stuck_same_input = true;
+                ch.hold_when_idle_static = true;
                 self.player = Some(ch);
             }
         }
@@ -2169,6 +2180,7 @@ impl PhysState {
             None => {
                 let mut ch = self.world.add_character(0, params, a.feet);
                 ch.hold_when_stuck_same_input = true;
+                ch.hold_when_idle_static = true;
                 self.player = Some(ch);
             }
         }

@@ -774,11 +774,10 @@ fn finish_cell(commands: &mut Commands, streamer: &mut Streamer, c: (i32, i32), 
     commands.entity(sp.entity).insert(Visibility::Inherited);
     streamer.loaded.insert(c, sp.entity);
     bump_loaded_gen(loaded_gen);
-    if fading {
-        // Before the start square is in, cells appear at once; their meshes still need
-        // their (fully drawn) ranges (fade.rs).
-        let level = if streamer.settled { 0.0 } else { 1.0 };
-        streamer.fades.insert(c, CellFade::new(level, false));
+    if fading && streamer.settled {
+        // Only cells streamed in after the start square fade in; initial cells appear at
+        // full opacity without `VisibilityRange` so they keep hardware Early-Z.
+        streamer.fades.insert(c, CellFade::new(0.0, false));
     }
     let s = &mut streamer.stats;
     s.cells_loaded += 1;

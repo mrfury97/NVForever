@@ -12,11 +12,10 @@
 //! cover every step. Bevy keeps one GPU slot per distinct range for the whole run, which
 //! is why the levels are quantised.
 //!
-//! Bevy picks a mesh's pipeline (with or without the dither) only when its mesh or
-//! material changes, not when a range is added or removed: a mesh whose range went away
-//! would keep the dithering pipeline with no range to read and vanish. So with fades on,
-//! every mesh of a streamed cell gets a range in the frame it appears and keeps one for
-//! its whole life ([`drawn`]`(16)`, fully drawn, at rest), and LOD block parts likewise.
+//! `bevy_render::view::visibility::range::extract_visibility_ranges` marks live entities
+//! dirty in `DirtySpecializations` whenever their crossfading state flips (none <->
+//! crossfade), so settled cells strip `VisibilityRange` at `k == STEPS` and return to
+//! the non-dithering Early-Z pipeline, while initial cells never carry a range at all.
 //!
 //! Terrain fades with its cell but the LOD terrain under it stays solid until the cell is
 //! fully drawn (it is pushed behind the loaded terrain), so the ground never shows holes.
@@ -112,9 +111,9 @@ pub(crate) type Fading = Or<(
 )>;
 
 /// Give the meshes of every fading cell its current step (runs after `world::stream`,
-/// so a cell loaded this frame has its range before it is first drawn; cells loaded
-/// fully drawn come through here once too). A cell that has faded in fully drops its
-/// fade; its meshes keep the fully drawn range (module docs).
+/// so a cell loaded this frame has its range before it is first drawn). A cell that has
+/// faded in fully drops its fade and strips [`VisibilityRange`] from its meshes so they
+/// leave `check_visibility_ranges` and return to Early-Z pipelines.
 pub fn fade_cells(mut commands: Commands, mut streamer: ResMut<Streamer>, children: Query<&Children>, meshes: Query<(), Fading>) {
     let Streamer { fades, loaded, .. } = &mut *streamer;
     fades.retain(|c, f| {
@@ -122,8 +121,13 @@ pub fn fade_cells(mut commands: Commands, mut streamer: ResMut<Streamer>, childr
         let k = f.step();
         if f.applied != Some(k) {
             f.applied = Some(k);
+            let done = !f.leaving && k >= STEPS;
             for e in children.iter_descendants(cell).filter(|&e| meshes.contains(e)) {
-                commands.entity(e).insert(drawn(k));
+                if done {
+                    commands.entity(e).remove::<VisibilityRange>();
+                } else {
+                    commands.entity(e).insert(drawn(k));
+                }
             }
         }
         f.leaving || k < STEPS
@@ -194,5 +198,47 @@ mod tests {
         assert_eq!(step(-1.0), 0);
         assert_eq!(step(0.5), 8);
         assert_eq!(step(2.0), STEPS);
+    }
+
+    #[test]
+    fn fade_cells_strips_visibility_range_when_settled() {
+        let mut app = App::new();
+        let cell = app.world_mut().spawn(Transform::default()).id();
+        let mesh = app.world_mut().spawn((MeshMaterial3d::<NifMaterial>(Handle::default()), ChildOf(cell))).id();
+        let mut streamer = Streamer {
+            radius: 2,
+            loaded: Default::default(),
+            fades: Default::default(),
+            fade_secs: 0.5,
+            settled: true,
+            arrival: None,
+            per_frame: 1,
+            spawning: Default::default(),
+            dying: Default::default(),
+            ahead: Default::default(),
+            hide: Vec::new(),
+            interior: None,
+            light_scale: 1.0,
+            managed: Default::default(),
+            manage_actors: false,
+            stats: Default::default(),
+            buffer: Default::default(),
+            centre: None,
+            waiting: Vec::new(),
+            model_overrides: Default::default(),
+            coop_areas: Vec::new(),
+            travels: 0,
+        };
+        streamer.loaded.insert((0, 0), cell);
+        streamer.fades.insert((0, 0), CellFade::new(0.5, false));
+        app.insert_resource(streamer).add_systems(Update, fade_cells);
+
+        app.update();
+        assert!(app.world().get::<VisibilityRange>(mesh) == Some(&drawn(8)));
+
+        app.world_mut().resource_mut::<Streamer>().fades.get_mut(&(0, 0)).unwrap().level = 1.0;
+        app.update();
+        assert!(app.world().get::<VisibilityRange>(mesh).is_none(), "settled fade removes VisibilityRange");
+        assert!(!app.world().resource::<Streamer>().fades.contains_key(&(0, 0)));
     }
 }

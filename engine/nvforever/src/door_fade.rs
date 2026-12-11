@@ -92,11 +92,16 @@ pub fn fade(
                 continue;
             }
             apply(&mut commands, e, fade::step(1.0 - share), &children, &mut meshes);
+        } else if share >= 1.0 {
+            for child in children.iter_descendants(e) {
+                let Ok((material, blend, ranged)) = meshes.get_mut(child) else { continue };
+                if (material.is_some() || blend.is_some()) && ranged {
+                    commands.entity(child).remove::<VisibilityRange>();
+                }
+            }
+            commands.entity(e).remove::<DoorFade>();
         } else {
             apply(&mut commands, e, fade::step(share), &children, &mut meshes);
-            if share >= 1.0 {
-                commands.entity(e).remove::<DoorFade>();
-            }
         }
     }
 }

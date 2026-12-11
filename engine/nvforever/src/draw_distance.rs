@@ -296,6 +296,7 @@ pub(crate) fn apply_ranges(
     distances: Res<DrawDistances>,
     world: Option<Res<WorldData>>,
     changed: Query<Entity, (With<RefVisual>, Or<(With<MeshMaterial3d<NifMaterial>>, With<MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>)>, Or<(Added<RefVisual>, Changed<VisibilityRange>)>)>,
+    mut removed_ranges: RemovedComponents<VisibilityRange>,
     all: Query<Entity, (With<RefVisual>, Or<(With<MeshMaterial3d<NifMaterial>>, With<MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>)>)>,
     mut meshes: Query<(&RefVisual, Option<&mut MeshMaterial3d<NifMaterial>>, Option<&mut MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>, Option<&VisibilityRange>, Option<&DrawClass>)>,
     parents: Query<&ChildOf>,
@@ -303,7 +304,18 @@ pub(crate) fn apply_ranges(
     mut known: Local<HashMap<u32, DrawClass>>,
     mut work: Option<ResMut<crate::quality_probe::Work>>,
 ) {
-    let entities: Vec<Entity> = if distances.is_changed() { all.iter().collect() } else { changed.iter().collect() };
+    let entities: Vec<Entity> = if distances.is_changed() {
+        for _ in removed_ranges.read() {}
+        all.iter().collect()
+    } else {
+        let mut list: Vec<Entity> = changed.iter().collect();
+        for e in removed_ranges.read() {
+            if all.contains(e) && !list.contains(&e) {
+                list.push(e);
+            }
+        }
+        list
+    };
     if let Some(work) = work.as_mut().filter(|_| distances.is_changed()) {
         work.ranges += 1;
         work.range_meshes += entities.len() as u64;
@@ -330,8 +342,8 @@ pub(crate) fn apply_ranges(
                 c
             }
         };
-        // The distant objects give their meshes their ranges themselves (#3014).
-        if class == DrawClass::Distant {
+        // Distant objects and full-detail ring copies manage their own ranges (`#3014`, `#2701`).
+        if matches!(class, DrawClass::Distant | DrawClass::Unranged) {
             continue;
         }
         let want = distances.distance(class);
@@ -350,12 +362,17 @@ pub(crate) fn apply_ranges(
             }
             // Fading in or out: the fade's own range until it rests.
             Some(r) if !fade::at_rest(r) => {}
-            Some(r) => {
-                let target = fade::drawn_within(want, FADE);
-                if *r != target {
-                    commands.entity(e).insert(target);
+            Some(r) => match want {
+                None => {
+                    commands.entity(e).remove::<VisibilityRange>();
                 }
-            }
+                Some(d) => {
+                    let target = fade::drawn_within(Some(d), FADE);
+                    if *r != target {
+                        commands.entity(e).insert(target);
+                    }
+                }
+            },
         }
     }
 }

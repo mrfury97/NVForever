@@ -604,11 +604,17 @@ impl PhysWorld {
     /// about 300 ms of CPU a second moving the characters one by one, CPU profile
     /// 2026-10-23].
     pub fn plan_move(&self, c: &mut Character, input: CharacterInput) -> (CharacterStep, Push) {
-        if let Some(held) = self.held_move(c, &input) {
+        self.plan_move_dt(c, input, self.params.dt)
+    }
+
+    /// Plan one character step over an explicit duration `dt` (seconds), letting callers
+    /// decouple NPC movement cadence from a higher world physics tick rate while keeping
+    /// displacement, gravity, and hold timers exact.
+    pub fn plan_move_dt(&self, c: &mut Character, input: CharacterInput, dt: f32) -> (CharacterStep, Push) {
+        if let Some(held) = self.held_move(c, &input, dt) {
             return held;
         }
         let start_feet = c.feet;
-        let dt = self.params.dt;
         let g = self.params.gravity;
         let surface = self.water_surface_for(c.feet);
         // Out of the water: no water here [hypothesis]. Feet above the surface do not end
@@ -1103,8 +1109,7 @@ impl PhysWorld {
     /// move that found it stuck left it, without sweeping; `None` when it is not held, or
     /// when this step is a full move ([`STUCK_RETRY_SECS`] after the hold, a jump, moved
     /// elsewhere, or a changed movement direction for `hold_when_stuck_same_input`).
-    fn held_move(&self, c: &mut Character, input: &CharacterInput) -> Option<(CharacterStep, Push)> {
-        let dt = self.params.dt;
+    fn held_move(&self, c: &mut Character, input: &CharacterInput, dt: f32) -> Option<(CharacterStep, Push)> {
         let held = c.held.as_mut()?;
         held.secs += dt;
         let active = if held.idle_static {

@@ -1947,7 +1947,7 @@ fn step(
             }
         }
         drop(move_span);
-        move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, dt);
+        move_npcs(&mut p.world, &mut p.npcs, walking, Some(c.feet), falls.as_deref_mut(), &mut fell, dt);
         {
             let _span = info_span!("phys::world_step").entered();
             p.world.step();
@@ -1979,38 +1979,77 @@ fn step(
     }
 }
 
+/// Target NPC character-controller step period (seconds), decoupled from high display
+/// physics rates (`physics-rate=144`/`160`) while keeping smooth `npc_drawn_feet`
+/// interpolation across frames. Near/airborne/jumping NPCs run at 60 Hz; mid-range at
+/// 30 Hz; far NPCs at 20 Hz. During VATS/kill-cam slow-mo (`dt < 1/165`), follow `dt`.
+pub(crate) fn npc_step_period(dist_sq: f32, grounded: bool, jumping: bool, dt: f32) -> f32 {
+    if dt < 1.0 / 165.0 {
+        return dt;
+    }
+    let target: f32 = if jumping || !grounded || dist_sq <= 1500.0 * 1500.0 {
+        1.0 / 60.0
+    } else if dist_sq <= 3000.0 * 3000.0 {
+        1.0 / 30.0
+    } else {
+        1.0 / 20.0
+    };
+    target.max(dt)
+}
+
 /// The actors another system walks, by the velocity it gave each: their moves planned at
-/// once on the compute pool (`PhysWorld::plan_move`, which only reads the world), then put
-/// into the world in turn, as each would have been alone.
+/// once on the compute pool (`PhysWorld::plan_move_dt`, which only reads the world), then
+/// put into the world in turn, as each would have been alone.
 fn move_npcs(
     world: &mut fnv_phys::PhysWorld,
     npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>,
     walking: Vec<[f32; 2]>,
+    player_feet: Option<[f32; 3]>,
     mut falls: Option<&mut crate::falls::Falls>,
     fell: &mut MessageWriter<crate::falls::Fell>,
     dt: f32,
 ) {
     let plan_span = info_span!("phys::npc_plan").entered();
+    let mut moving: Vec<(u32, &mut crate::phys::NpcBody, [f32; 2], f32)> = Vec::new();
+    for ((&id, b), v) in npcs.iter_mut().zip(walking) {
+        b.step_accum += dt;
+        let dist_sq = player_feet.map_or(0.0, |pf| {
+            let dx = b.ch.feet[0] - pf[0];
+            let dy = b.ch.feet[1] - pf[1];
+            let dz = b.ch.feet[2] - pf[2];
+            dx * dx + dy * dy + dz * dz
+        });
+        let period = player_feet.map_or(dt, |_| npc_step_period(dist_sq, b.ch.grounded, b.jump, dt));
+        let waking = b.ch.velocity == [0.0, 0.0] && v != [0.0, 0.0];
+        if b.last_step_dt == 0.0 || b.jump || waking || b.step_accum + 1e-5 >= period {
+            let step_dt = b.step_accum;
+            moving.push((id, b, v, step_dt));
+        }
+    }
+    if moving.is_empty() {
+        return;
+    }
     world.update_queries_for(fnv_phys::QueryConsumer::Npc);
     let reader = &*world;
-    let mut moving: Vec<(u32, &mut crate::phys::NpcBody, [f32; 2])> = npcs.iter_mut().zip(walking).map(|((&id, b), v)| (id, b, v)).collect();
-    let plan = |b: &mut crate::phys::NpcBody, v: [f32; 2]| {
+    let plan = |b: &mut crate::phys::NpcBody, v: [f32; 2], step_dt: f32| {
         b.prev_feet = b.ch.feet;
         let was_footing = crate::phys::step_lift::footing(&b.ch);
-        let (s, push) = reader.plan_move(&mut b.ch, CharacterInput { velocity: v, jump: std::mem::take(&mut b.jump), ..Default::default() });
+        let (s, push) = reader.plan_move_dt(&mut b.ch, CharacterInput { velocity: v, jump: std::mem::take(&mut b.jump), ..Default::default() }, step_dt);
         (was_footing, s, push)
     };
     let plans: Vec<_> = if moving.len() < PARALLEL_MOVES {
-        moving.iter_mut().map(|(_, b, v)| plan(b, *v)).collect()
+        moving.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect()
     } else {
-        moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v)| plan(b, *v)).collect::<Vec<_>>()).into_iter().flatten().collect()
+        moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect::<Vec<_>>()).into_iter().flatten().collect()
     };
     drop(plan_span);
     let _apply = info_span!("phys::npc_apply").entered();
-    for ((id, b, _), (was_footing, s, push)) in moving.into_iter().zip(plans) {
+    for ((id, b, _, step_dt), (was_footing, s, push)) in moving.into_iter().zip(plans) {
+        b.last_step_dt = step_dt;
+        b.step_accum = 0.0;
         world.apply_move(&b.ch, push);
         let (f, from) = (b.ch.feet, b.prev_feet);
-        b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), dt);
+        b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), step_dt);
         if let Some(height) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s)) {
             fell.write(crate::falls::Fell { actor: FormId(id), height, feet: s.feet });
         }
@@ -2069,7 +2108,7 @@ fn step_npcs_alone(
         all.truncate(placed);
         b.list = all;
     }
-    move_npcs(world, npcs, walking, falls, fell, dt);
+    move_npcs(world, npcs, walking, player.map(|p| p.0), falls, fell, dt);
     listed
 }
 
@@ -2684,6 +2723,8 @@ mod tests {
                 lift: Default::default(),
                 standing_height: companion_standing,
                 sneak_crouch: true,
+                step_accum: 0.0,
+                last_step_dt: 0.0,
             },
         );
 
@@ -2775,5 +2816,22 @@ mod tests {
         assert!(pitch.abs() < 0.05, "a second of lead leaves the view near level: {pitch}");
         assert_eq!(lead_pitch(-0.3, 0.0), -0.3);
         assert!(lead_pitch(-0.3, 0.1) > -0.3 && lead_pitch(-0.3, 0.1) < 0.0);
+    }
+
+    #[test]
+    fn npc_step_period_decouples_high_hz_by_distance_and_preserves_slowmo() {
+        let dt_144 = 1.0 / 144.0;
+        let dt_60 = 1.0 / 60.0;
+        let dt_vats = 1.0 / 240.0;
+        // At 144 Hz: near/airborne/jumping cap to 60 Hz; mid 30 Hz; far 20 Hz.
+        assert!((npc_step_period(500.0 * 500.0, true, false, dt_144) - 1.0 / 60.0).abs() < 1e-6);
+        assert!((npc_step_period(4000.0 * 4000.0, false, false, dt_144) - 1.0 / 60.0).abs() < 1e-6);
+        assert!((npc_step_period(4000.0 * 4000.0, true, true, dt_144) - 1.0 / 60.0).abs() < 1e-6);
+        assert!((npc_step_period(2000.0 * 2000.0, true, false, dt_144) - 1.0 / 30.0).abs() < 1e-6);
+        assert!((npc_step_period(4000.0 * 4000.0, true, false, dt_144) - 1.0 / 20.0).abs() < 1e-6);
+        // At 60 Hz: near stays 60 Hz.
+        assert!((npc_step_period(100.0 * 100.0, true, false, dt_60) - dt_60).abs() < 1e-6);
+        // Slow-mo VATS step passes through unchanged.
+        assert_eq!(npc_step_period(4000.0 * 4000.0, true, false, dt_vats), dt_vats);
     }
 }

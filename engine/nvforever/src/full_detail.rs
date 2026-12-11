@@ -1034,9 +1034,17 @@ pub fn fade_ring(
         if s.applied != Some(want) {
             let was = s.applied.replace(want);
             if fading {
-                let range = want.range();
-                for e in children.iter_descendants(s.entity).filter(|&e| meshes.contains(e)) {
-                    commands.entity(e).insert(range.clone());
+                if want == RingRange::Own(fade::STEPS) {
+                    if was.is_some() {
+                        for e in children.iter_descendants(s.entity).filter(|&e| meshes.contains(e)) {
+                            commands.entity(e).remove::<VisibilityRange>();
+                        }
+                    }
+                } else {
+                    let range = want.range();
+                    for e in children.iter_descendants(s.entity).filter(|&e| meshes.contains(e)) {
+                        commands.entity(e).insert(range.clone());
+                    }
                 }
             } else if was.is_none_or(|w| w.hidden() != want.hidden()) {
                 commands.entity(s.entity).insert(if want.hidden() { Visibility::Hidden } else { Visibility::Inherited });

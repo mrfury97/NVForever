@@ -4,7 +4,7 @@
 use super::VisibilityRange;
 use bevy_app::{App, Plugin};
 use bevy_ecs::{
-    entity::Entity,
+    entity::{Entities, Entity},
     lifecycle::RemovedComponents,
     query::Changed,
     resource::Resource,
@@ -19,6 +19,7 @@ use nonmax::NonMaxU16;
 use wgpu::{BufferBindingType, BufferUsages};
 
 use crate::{
+    camera::{DirtySpecializationSystems, DirtySpecializations, DirtyWireframeSpecializations},
     render_resource::BufferVec,
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, MainEntityHashMap},
@@ -50,7 +51,10 @@ impl Plugin for RenderVisibilityRangePlugin {
 
         render_app
             .init_gpu_resource::<RenderVisibilityRanges>()
-            .add_systems(ExtractSchedule, extract_visibility_ranges)
+            .add_systems(
+                ExtractSchedule,
+                extract_visibility_ranges.in_set(DirtySpecializationSystems::CheckForChanges),
+            )
             .add_systems(
                 Render,
                 write_render_visibility_ranges.in_set(RenderSystems::PrepareResourcesFlush),
@@ -103,19 +107,17 @@ impl Default for RenderVisibilityRanges {
 }
 
 impl RenderVisibilityRanges {
-    /// Clears the per-frame entity table in preparation for a new frame.
-    ///
-    /// `range_to_index` and `buffer` are deliberately *not* cleared: the
-    /// GPU-driven path bakes a range's buffer index into the mesh's
-    /// `MeshInputUniform` at extraction and only refreshes it on re-extraction,
-    /// so a range must keep the same index for the lifetime of the app or
-    /// still-visible meshes would end up pointing at the wrong slot.
-    fn clear(&mut self) {
-        self.entities.clear();
+    /// Removes an entity from [`RenderVisibilityRanges`], returning its previous entry if any.
+    fn remove(&mut self, entity: MainEntity) -> Option<RenderVisibilityEntityInfo> {
+        self.entities.remove(&entity)
     }
 
-    /// Inserts a new entity into the [`RenderVisibilityRanges`].
-    fn insert(&mut self, entity: MainEntity, visibility_range: &VisibilityRange) {
+    /// Inserts a new entity into the [`RenderVisibilityRanges`], returning its previous entry.
+    fn insert(
+        &mut self,
+        entity: MainEntity,
+        visibility_range: &VisibilityRange,
+    ) -> Option<RenderVisibilityEntityInfo> {
         // Reuse this range's slot, or append a new one. Indices are never
         // reused, so any index already baked into a mesh stays valid.
         let buffer_index = match self.range_to_index.get(visibility_range) {
@@ -148,7 +150,7 @@ impl RenderVisibilityRanges {
                 buffer_index,
                 is_abrupt: visibility_range.is_abrupt(),
             },
-        );
+        )
     }
 
     /// Rebuilds the GPU buffer from `range_to_index` in index order. Only runs
@@ -198,23 +200,58 @@ impl RenderVisibilityRanges {
     }
 }
 
-/// Extracts all [`VisibilityRange`] components from the main world to the
-/// render world and inserts them into [`RenderVisibilityRanges`].
+/// Extracts [`VisibilityRange`] additions, edits, and removals incrementally from the
+/// main world to [`RenderVisibilityRanges`], and marks live entities in
+/// [`DirtySpecializations`] whenever their crossfading (`VISIBILITY_RANGE_DITHER`) state
+/// flips so pipelines switch cleanly between dithered and Early-Z paths.
 pub fn extract_visibility_ranges(
     mut render_visibility_ranges: ResMut<RenderVisibilityRanges>,
-    visibility_ranges_query: Extract<Query<(Entity, &VisibilityRange)>>,
-    changed_ranges_query: Extract<Query<Entity, Changed<VisibilityRange>>>,
+    changed_ranges_query: Extract<Query<(Entity, &VisibilityRange), Changed<VisibilityRange>>>,
     mut removed_visibility_ranges: Extract<RemovedComponents<VisibilityRange>>,
+    entities: Extract<&Entities>,
+    mut dirty_specializations: Option<ResMut<DirtySpecializations>>,
+    mut dirty_wireframe_specializations: Option<ResMut<DirtyWireframeSpecializations>>,
 ) {
-    if changed_ranges_query.is_empty() && removed_visibility_ranges.read().next().is_none() {
-        return;
+    let mut any = false;
+    for entity in removed_visibility_ranges.read() {
+        any = true;
+        if changed_ranges_query.contains(entity) {
+            continue;
+        }
+        let main_entity = MainEntity::from(entity);
+        let was_crossfading = render_visibility_ranges
+            .remove(main_entity)
+            .is_some_and(|info| !info.is_abrupt);
+        if was_crossfading && entities.contains(entity) {
+            if let Some(dirty) = dirty_specializations.as_deref_mut() {
+                dirty.changed_renderables.insert(main_entity);
+            }
+            if let Some(dirty) = dirty_wireframe_specializations.as_deref_mut() {
+                dirty.0.changed_renderables.insert(main_entity);
+            }
+        }
     }
 
-    render_visibility_ranges.clear();
-    for (entity, visibility_range) in visibility_ranges_query.iter() {
-        render_visibility_ranges.insert(entity.into(), visibility_range);
+    for (entity, visibility_range) in changed_ranges_query.iter() {
+        any = true;
+        let main_entity = MainEntity::from(entity);
+        let was_crossfading = render_visibility_ranges
+            .insert(main_entity, visibility_range)
+            .is_some_and(|info| !info.is_abrupt);
+        let now_crossfading = !visibility_range.is_abrupt();
+        if was_crossfading != now_crossfading {
+            if let Some(dirty) = dirty_specializations.as_deref_mut() {
+                dirty.changed_renderables.insert(main_entity);
+            }
+            if let Some(dirty) = dirty_wireframe_specializations.as_deref_mut() {
+                dirty.0.changed_renderables.insert(main_entity);
+            }
+        }
     }
-    render_visibility_ranges.rebuild_buffer_if_dirty();
+
+    if any {
+        render_visibility_ranges.rebuild_buffer_if_dirty();
+    }
 }
 
 /// Writes the [`RenderVisibilityRanges`] table to the GPU.

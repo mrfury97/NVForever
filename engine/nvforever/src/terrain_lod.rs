@@ -588,15 +588,14 @@ pub fn next_pause(last: u32) -> u32 {
 }
 
 /// A replacement mesh's visibility range (module notes): the cell's fade step when it is
-/// fading (`fade_step`, the streamer's this frame), else, where the old meshes have a range
-/// (fades on), theirs if it is a fully drawn one, or the fully drawn range if it is still a
-/// fade's step (the fade finished this frame); none where fades are off.
+/// fading (`fade_step`, the streamer's this frame), else, where the old meshes kept an
+/// explicit draw-distance range (`at_rest`), preserve it; if the cell just finished fading
+/// in (or never had a range), return `None` so settled meshes stay off the dither pipeline.
 pub fn replacement_range(fade_step: Option<u8>, old: Option<VisibilityRange>) -> Option<VisibilityRange> {
     match (fade_step, old) {
         (Some(k), _) => Some(fade::drawn(k)),
-        (None, Some(r)) if fade::at_rest(&r) => Some(r),
-        (None, Some(_)) => Some(fade::drawn(fade::STEPS)),
-        (None, None) => None,
+        (None, Some(r)) if fade::at_rest(&r) && r != fade::drawn(fade::STEPS) => Some(r),
+        (None, _) => None,
     }
 }
 
@@ -802,7 +801,7 @@ mod tests {
         // VisibilityRange has no Debug: compared with ==.
         assert!(replacement_range(Some(9), Some(fade::drawn(8))) == Some(fade::drawn(9)));
         assert!(replacement_range(Some(4), None) == Some(fade::drawn(4)));
-        assert!(replacement_range(None, Some(fade::drawn(15))) == Some(fade::drawn(fade::STEPS)), "a fade that finished this frame");
+        assert!(replacement_range(None, Some(fade::drawn(15))).is_none(), "a fade that finished this frame drops VisibilityRange");
         let within = fade::drawn_within(Some(9000.0), 0.1);
         assert!(replacement_range(None, Some(within.clone())) == Some(within), "a fully drawn range is kept");
         assert!(replacement_range(None, None).is_none());

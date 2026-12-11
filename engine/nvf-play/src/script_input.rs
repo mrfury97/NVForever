@@ -601,6 +601,8 @@ mod kill_cam_state_tests {
                 sink: 0.0,
                 lift: crate::phys::step_lift::StepLift::default(),
                 sneak_crouch: false,
+                step_accum: 0.0,
+                last_step_dt: 0.0,
             },
         );
         app.insert_resource(phys);

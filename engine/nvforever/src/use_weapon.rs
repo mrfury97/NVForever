@@ -1049,7 +1049,7 @@ mod tests {
                     } else {
                         let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), at);
                         let standing_height = ch.params.height;
-                        phys.npcs.insert(id, NpcBody { ch, prev_feet: at, velocity: [25.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
+                        phys.npcs.insert(id, NpcBody { ch, prev_feet: at, velocity: [25.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false, step_accum: 0.0, last_step_dt: 0.0 });
                     }
                 }
                 let bodies = CombatBodies::new(Some(&phys), Some(&blocks));

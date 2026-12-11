@@ -1098,7 +1098,7 @@ mod tests {
                         if walking[i] {
                             let ch = phys.world.add_character(ids[i], fnv_phys::CharacterParams::default(), feet[i]);
                             let standing_height = ch.params.height;
-                            phys.npcs.insert(ids[i], NpcBody { ch, prev_feet: feet[i], velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
+                            phys.npcs.insert(ids[i], NpcBody { ch, prev_feet: feet[i], velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false, step_accum: 0.0, last_step_dt: 0.0 });
                         }
                     }
                 }
