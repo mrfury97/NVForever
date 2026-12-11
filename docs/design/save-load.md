@@ -148,6 +148,11 @@ shot    u32 length + PNG/WebP  thumbnail for the load menu (optional, may be 0)
 body    u32 length + zstd(JSON or postcard) of SaveBody
 ```
 
+[design] The save container is limited to 1 GiB, with a 4 MiB header and a
+16 MiB thumbnail limit. Both save-list and full-load reads check container and
+section sizes before reading their contents. The header can list up to 256 code
+mods, with up to 1,024 UTF-8 bytes apiece for IDs and versions.
+
 - `SaveHeader` (serde): save format version, NVForever version and git hash, real time
   saved, play time, game date and hour, player name, level, karma title, location name,
   current cell/worldspace, the plugin list (file names and sizes or hashes) and a slot kind
@@ -384,7 +389,9 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   new run's whole command line. The new run gets none of the old run's test aids
   (`NVF_PLAY_TEST_*`) except `NVF_PLAY_TEST_HANDOFF_EXIT=1` (end once it has taken over
   and its world or main menu is in; smoke `load-handoff`; the smoke runner waits for the
-  processes a launch starts).
+  processes a launch starts) and `NVF_PLAY_TEST_HANDOFF_HOLD=<s>` (once the old run has ended,
+  its main thread stops that long, as on a slow machine; smoke
+  `split-screen-p2-stays-through-load`).
 - **A save that cannot be loaded** [owner 2026-11-01] (made with plugins that cannot be
   loaded now, damaged, of another format; nvforever `start_from_save`): the run opens the
   main menu instead, and once its window is up a message box says the save could not be

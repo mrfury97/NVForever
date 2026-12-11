@@ -406,10 +406,28 @@ impl Game<'_> {
     /// The host's story to take off this guest's character in its own save
     /// (`crate::coop_story`): all of it, except the uniques of quests it claimed a stage
     /// of, which it keeps (coop-shared-progress.md §4.1).
+    ///
+    /// What the host's quests handed out and this guest took (`crate::coop_story::HandOut`)
+    /// is kept only when this character claimed the stage that gave it: its own game
+    /// replays that stage, so its story reaches the item, note or card. A hand-out of a
+    /// stage it did not claim (its prerequisites were not met there, or it joined after,
+    /// or the host went on without it) goes with the rest of the host's story [design: only
+    /// progress made together reaches the own save, coop-shared-progress.md §2].
     pub fn coop_story_to_undo(&self) -> crate::coop_story::CoopStory {
         let uniques = self.coop_uniques();
         let claims = &self.player.claims;
-        self.coop_story.without(|f| !uniques.is_companion_perk(f) && uniques.quest_of(f).is_some_and(|q| claimed_any(claims, q)))
+        self.coop_story.without(|f| !uniques.is_companion_perk(f) && uniques.quest_of(f).is_some_and(|q| claimed_any(claims, q))).with_hand_outs_settled(|h| hand_out_earned(claims, h))
+    }
+}
+
+/// Whether `ledger` claimed the stage that gave `h` (waiting or replayed): a hand-out of a
+/// quest with no stage known counts on any claimed stage of its quest, and one of no
+/// quest is the character's own.
+pub fn hand_out_earned(ledger: &crate::coop_joint::ClaimLedger, h: &crate::coop_story::HandOut) -> bool {
+    match (h.quest, h.stage) {
+        (Some(q), Some(s)) => ledger.claimed(q, s),
+        (Some(q), None) => claimed_any(ledger, q),
+        (None, _) => true,
     }
 }
 

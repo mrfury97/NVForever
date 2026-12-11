@@ -134,8 +134,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var c = to_srgb(clamp(lin, vec3(0.0), vec3(1.0)));
     // HDR output (hdr.rs): light above 1, which an SDR screen clips, is graded apart and
     // added back to the graded picture. With SDR output the tonemapping pass has clipped
-    // it already, so this part is zero.
+    // it already, so this part is zero, and its grade is skipped: of zero it gives zero.
     var excess = max(lin - vec3(1.0), vec3(0.0));
+    let has_excess = any(excess > vec3(0.0));
     let marked = abs(src.a - SCREEN_MARK) < 0.02;
     if !marked {
         let lum = dot(c, vec3(0.2125, 0.7154, 0.0721));
@@ -144,10 +145,12 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         c = c * grade.brightness;
         c = mix(vec3(grade.contrast_avg_lum), c, grade.contrast);
         c = clamp(c, vec3(0.0), vec3(1.0));
-        let le = dot(excess, vec3(0.2125, 0.7154, 0.0721));
-        excess = mix(vec3(le), excess, grade.saturation);
-        excess = mix(excess, le * grade.tint.rgb, grade.tint.a);
-        excess = max(excess * grade.brightness, vec3(0.0));
+        if has_excess {
+            let le = dot(excess, vec3(0.2125, 0.7154, 0.0721));
+            excess = mix(vec3(le), excess, grade.saturation);
+            excess = mix(excess, le * grade.tint.rgb, grade.tint.a);
+            excess = max(excess * grade.brightness, vec3(0.0));
+        }
     }
     // VATS mode: the amber grade left of the swipe's edge, the band riding the edge, the
     // wash over the whole screen.

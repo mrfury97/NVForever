@@ -48,6 +48,22 @@ three things [design]:
   heights of the distant-object LOD block that covers it, so mesas, cliffs and large
   buildings that are objects rather than LAND cast terrain shadows too
   (`RecordSource::cell_occluder_tile`, `run_request`).
+- Not in the cells the sun's cascades reach (#6482): a publication holds the LAND heights
+  alone in every cell within ⌈R / 4,096⌉ cells (Chebyshev) of the camera's cell, R the last
+  cascade's far bound (8,000 units: the 5 × 5 cells around the camera; 12,000 with Longer
+  sun shadows: 7 × 7), while the sun casts shadow maps. The cascades shade the drawn objects
+  there, and `Vsolid = min(C, T)` would shade them a second time with the Level-4 stand-in,
+  a texel wider than the object and solid under any opening [design: `ObjectCut`,
+  `HeightGrid::heights_cut`, `update_heightfield`; test
+  `object_occluders_stay_out_of_the_cascades_cells`]. The grid keeps each cell's LAND tile
+  beside its merged one; a new cut (the camera's cell or the cascades change) publishes
+  again. Whole cells, so the cut moves only with the camera's cell: objects between the
+  cascades' end and the cut's edge cast no shadow, as with the row off, and a near object no
+  longer casts a long shadow past the cascades through T. With Sun shadows off nothing is
+  cut. The cascades end at a view depth, not a distance, so toward the screen's sides they
+  reach past R and past the cut's edge; the objects there are drawn from the LOD blocks
+  beyond the loaded 5 × 5 cells, so C and T see about the same shape [hypothesis: read from
+  the code, not pictured].
 
 The object occluders come from the Level-4 object LOD blocks the game already draws
 (`lod.rs`: `meshes\landscape\lod\<world>\blocks\<world>.level4.x<X>.y<Y>.nif`, the square
@@ -241,6 +257,17 @@ caster's horizontal distance, B = the ground's relief around the texel (below), 
 southernmost; `uv = P.xz · uv_scale + uv_offset`, texel (i, j) spans uv `[i, i+1]/side`.
 Where nothing casts, and on texels with no terrain, R = −1e30 and B = 0.
 
+**A, the ground's height** [design, #6079]. Since #6079 the producer also writes the texel's
+own ground height (Bevy y, world units, the height input's R) into A, and −1e30
+(`NO_SHADOW`) on texels with no terrain; before, A was always 0. It is written whether or not
+there is a light to march towards (steps 0 included), so the map keeps the ground's height at
+night. The shadow filter above does not read A. Its one reader is the local-light and ground
+haze pass of the volumetric medium (`medium_air_local.wesl` `sample_terrain_haze`, under
+Physical lighting only), which mixes the four texels' A bilinearly, leaving out those below
+−1e18, to place the ground dust and the valley mist above the ground (graphics-enhanced.md,
+Volumetric light). The CPU mirror `produce_output` writes the same value (test
+`relief_is_the_slope_not_the_cliff` checks A against the input heights).
+
 **The filter.** The texel-space position `x = uv · side` is taken half a texel back
 (`c = x − 0.5`); the four texels around it (`floor(c)` and `+1`, indices clamped to the map,
 since the shared sampler repeats and the format is not filterable) are read with
@@ -429,8 +456,9 @@ both lighting modes. At 8,000 units with Longer sun shadows the far bounds are 7
 4,096), 1,500 / 4,500 / 12,000 (Performance) [design: `sky.rs` `shadow_cascade_layout` and
 its test]. A draft of #6074 stretched the row to 3.5 times (28,000 units) under Physical
 lighting, holding the next-to-last bound at 0.34 of the last; that was taken out after
-review, so the row keeps its one meaning. Under Physical lighting T0's finer grid and object
-occluders shade from the cascades' end on as they do in display-value mode.
+review, so the row keeps its one meaning. Under Physical lighting T0's finer grid shades from
+the cascades' end on as in display-value mode, and the object occluders from the edge of
+the cells the cascades reach (#6482; "Under Physical lighting" above).
 
 **Not run or not shown yet**: the producer's own GPU time, spikes and a lower-end GPU;
 upscalers and MSAA with the row on; how a publication looks while the sun moves (the run

@@ -21,12 +21,14 @@
 //! [design] Census (round 6): every spawned STAT or SCOL shape carries a [`BlendCensus`]
 //! with the reasons its reference and shape cannot blend, recorded before any filtering
 //! (world.rs::spawn_model); the conversion adds the material and ownership reasons in each
-//! full pass ([`pass_needed`]) and reports counts on the ready line and bounded `census-shape` lines. The census
+//! full pass ([`pass_needed`]) and reports counts on the ready line and bounded DEBUG
+//! `census-shape` lines. The census
 //! is separate from [`BlendShape`]: only shapes without reference or shape reasons get a
 //! `BlendShape`, so tracking a shape never makes it convertible.
 
 use crate::terrain_surface::{SurfaceCache, update_cache};
 use bevy::light::NotShadowCaster;
+use bevy::log::tracing;
 use bevy::pbr::MaterialGate;
 use bevy::prelude::*;
 use nvf_assets::nif_material::{Falloff, MaterialOverride, NifMaterial, SeeThroughNoShadow};
@@ -1567,17 +1569,19 @@ fn full_pass(
     o
 }
 
-/// One bounded `census-shape` line per distinct base form, shape index and reason mask;
-/// shapes whose source material is not loaded yet are left for later.
+/// [design] One bounded DEBUG `census-shape` line per distinct base form, shape index
+/// and reason mask. Shapes whose source material is not loaded yet are left for later.
 fn log_shape(variants: &mut Variants, t: &BlendCensus, mask: u32) {
-    if mask & reason::MISSING_SOURCE != 0 || variants.shape_lines > SHAPE_LINES { return; }
+    if !tracing::enabled!(tracing::Level::DEBUG) || mask & reason::MISSING_SOURCE != 0 || variants.shape_lines > SHAPE_LINES {
+        return;
+    }
     if !variants.logged.insert((t.base, t.shape, mask)) { return; }
     variants.shape_lines += 1;
     if variants.shape_lines > SHAPE_LINES {
-        info!("mesh terrain blend: census-shape lines stopped at {SHAPE_LINES}; the ready line still counts every shape");
+        tracing::debug!("mesh terrain blend: census-shape lines stopped at {SHAPE_LINES}; the ready line still counts every shape");
         return;
     }
-    info!("{}", shape_line(t, mask));
+    tracing::debug!("{}", shape_line(t, mask));
 }
 
 /// `census-shape ref=0x... base=0x... model=... shape=N status=eligible|excluded
@@ -1904,15 +1908,26 @@ mod tests {
         let scol = BlendCensus { base_type: BaseType::Scol, model: "scol/synthetic_road.nif".into(), ..t.clone() };
         assert!(shape_line(&scol, 0).ends_with(" model=scol/synthetic_road.nif shape=2 status=eligible first-reason=none reasons=none base-type=SCOL"));
         // Bounded: one line per base, shape and mask; pending shapes wait; a hard cap.
+        use bevy::log::tracing_subscriber::fmt;
+        let subscriber = |level: tracing::Level| {
+            fmt().with_max_level(level).with_writer(std::io::sink).finish()
+        };
         let mut variants = Variants::default();
-        log_shape(&mut variants, &t, 0);
-        log_shape(&mut variants, &BlendCensus { reference: 7, ..t.clone() }, 0);
-        log_shape(&mut variants, &t, reason::MISSING_SOURCE);
-        assert_eq!(variants.shape_lines, 1);
-        log_shape(&mut variants, &t, reason::TEMPORARY);
-        assert_eq!(variants.shape_lines, 2);
-        for shape in 0..SHAPE_LINES + 10 { log_shape(&mut variants, &BlendCensus { shape: shape + 10, ..t.clone() }, 0); }
-        assert_eq!(variants.shape_lines, SHAPE_LINES + 1, "stops after the cap and its one notice");
+        tracing::subscriber::with_default(subscriber(tracing::Level::INFO), || {
+            log_shape(&mut variants, &t, 0);
+            assert_eq!(variants.shape_lines, 0);
+            assert!(variants.logged.is_empty());
+        });
+        tracing::subscriber::with_default(subscriber(tracing::Level::DEBUG), || {
+            log_shape(&mut variants, &t, 0);
+            log_shape(&mut variants, &BlendCensus { reference: 7, ..t.clone() }, 0);
+            log_shape(&mut variants, &t, reason::MISSING_SOURCE);
+            assert_eq!(variants.shape_lines, 1);
+            log_shape(&mut variants, &t, reason::TEMPORARY);
+            assert_eq!(variants.shape_lines, 2);
+            for shape in 0..SHAPE_LINES + 10 { log_shape(&mut variants, &BlendCensus { shape: shape + 10, ..t.clone() }, 0); }
+            assert_eq!(variants.shape_lines, SHAPE_LINES + 1, "stops after the cap and its one notice");
+        });
         // Every name is distinct and the precedence is the bit order.
         let names: HashSet<&str> = reason::NAMES.iter().map(|(_, n)| *n).collect();
         assert_eq!(names.len(), reason::NAMES.len());

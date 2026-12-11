@@ -263,6 +263,45 @@ fn a_body_that_moves_into_the_next_square_changes_cell() {
     assert_eq!(sim.peek(FormId(DROPPED)).unwrap().cell, Some(FormId(CELL_10)));
 }
 
+/// A drop put into a wall is pulled back in front of it, towards where it was dropped
+/// from; one with a free way stays, and a drop that moved forgets where it came from (#6804).
+#[test]
+fn a_drop_put_into_a_wall_is_pulled_back_in_front_of_it() {
+    let ix = index();
+    // A wall whose near face is at y 150 (a box 20 thick round y 160).
+    let mut phys = PhysState::default();
+    let wall = RefPose { form_id: 0x500, position: [100.0, 160.0, 40.0], rotation: ref_rotation([0.0; 3]), scale: 1.0 };
+    phys.world.add_ref(&wall, &[object(Motion::Static, 10.0, Iso::IDENTITY)]);
+    let from = [100.0, 100.0, 40.0];
+    // Put 55 ahead, inside the wall: its box (half 3) ends 2 short of the face.
+    let pose = RefPose { form_id: DROPPED, position: [100.0, 155.0, 40.0], rotation: ref_rotation([0.0; 3]), scale: 1.0 };
+    phys.world.add_ref(&pose, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
+    assert!(phys.pull_back_from_wall(DROPPED, from));
+    let c = phys.world.ref_collision_middle(DROPPED).unwrap();
+    assert!((c[1] - (150.0 - crate::phys::DROP_WALL_CLEARANCE - 3.0)).abs() < 0.1, "{c:?}");
+    assert!((c[0] - 100.0).abs() < 1e-3 && (c[2] - 40.0).abs() < 1e-3, "{c:?}");
+    // In front of the wall with room to spare: left where it is.
+    assert!(!phys.pull_back_from_wall(DROPPED, from));
+    phys.world.remove_ref(DROPPED);
+    let free = RefPose { position: [100.0, 130.0, 40.0], ..pose };
+    phys.world.add_ref(&free, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
+    assert!(!phys.pull_back_from_wall(DROPPED, from));
+    // Beyond the wall: back in front of it.
+    phys.world.remove_ref(DROPPED);
+    let beyond = RefPose { position: [100.0, 200.0, 40.0], ..pose };
+    phys.world.add_ref(&beyond, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
+    assert!(phys.pull_back_from_wall(DROPPED, from));
+    assert!(phys.world.ref_collision_middle(DROPPED).unwrap()[1] < 150.0);
+    // Written back once physics moves it, it forgets where it was dropped from.
+    let mut s = state(Some(CELL_00), beyond.position);
+    s.dropped_from = Some(from);
+    let mut sim = world_with(s);
+    phys.created.insert(DROPPED, CreatedBody { local: Some(Iso::IDENTITY), dynamic: true, start: beyond.position, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
+    phys.world.step();
+    assert_eq!(phys.settle_created(&ix, WORLD, &mut sim), vec![DROPPED]);
+    assert_eq!(sim.peek(FormId(DROPPED)).unwrap().dropped_from, None);
+}
+
 #[test]
 fn falling_through_the_world_puts_it_back_without_collision() {
     let ix = index();

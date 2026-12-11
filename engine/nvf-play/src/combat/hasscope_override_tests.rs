@@ -250,3 +250,105 @@ fn touch_scope_caption_follows_live_has_scope_edits() {
         assert_eq!(world.resource::<Combat>().player_weapon(), Some(SCOPED));
     }
 }
+
+#[test]
+fn weapon_flag_20_and_21_map_to_dnam_flags2_and_drive_player_scope() {
+    let mut app = fixture();
+    // Authored DNAM/flags2 bit 13 (Scope from Mod) reads back via WeaponHasFlag 21.
+    assert_eq!(query(&mut app, "SetFunctionValue (WeaponHasFlag 21 ModScopeGun)"), XVal::Num(1.0));
+    assert_eq!(query(&mut app, "SetFunctionValue (WeaponHasFlag 20 ScopedGun)"), XVal::Num(0.0));
+
+    // SetWeaponFlag 20 toggles DNAM/flags2 bit 12 (Scope has NightVision) without altering flags1.
+    equip(&mut app, SCOPED);
+    check(&mut app, SCOPED, true);
+    assert!(!app.world().resource::<Scope>().night_vision);
+
+    query(&mut app, "SetWeaponFlag 20 1 ScopedGun");
+    assert_eq!(query(&mut app, "SetFunctionValue (WeaponHasFlag 20 ScopedGun)"), XVal::Num(1.0));
+    assert_eq!(query(&mut app, "SetFunctionValue (WeaponHasFlag 2 ScopedGun)"), XVal::Num(1.0));
+    check(&mut app, SCOPED, true);
+    assert!(app.world().resource::<Scope>().night_vision);
+
+    query(&mut app, "SetWeaponFlag 20 0 ScopedGun");
+    assert_eq!(query(&mut app, "SetFunctionValue (WeaponHasFlag 20 ScopedGun)"), XVal::Num(0.0));
+    check(&mut app, SCOPED, true);
+    assert!(!app.world().resource::<Scope>().night_vision);
+
+    // Clearing Scope from Mod (flag 21) lets a Has Scope weapon scope without a zoom mod.
+    equip(&mut app, MOD_SCOPE);
+    query(&mut app, "SetWeaponFlag 2 1 ModScopeGun");
+    check(&mut app, MOD_SCOPE, false);
+    query(&mut app, "SetWeaponFlag 21 0 ModScopeGun");
+    assert_eq!(query(&mut app, "SetFunctionValue (WeaponHasFlag 21 ModScopeGun)"), XVal::Num(0.0));
+    check(&mut app, MOD_SCOPE, true);
+}
+
+#[test]
+fn remove_and_set_scope_model_path_drive_player_scope() {
+    let mut app = fixture();
+    equip(&mut app, SCOPED);
+    check(&mut app, SCOPED, true);
+
+    query(&mut app, "RemoveScopeModelPath ScopedGun");
+    check(&mut app, SCOPED, false);
+
+    query(&mut app, "SetScopeModelPath \"interface/hud/custom_scope.nif\" ScopedGun");
+    let world = app.world_mut();
+    world.resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(ZOOM_SECONDS));
+    world.run_system_once(zoom).unwrap();
+    let scope = world.resource::<Scope>();
+    assert!(scope.on);
+    assert_eq!(scope.model.as_deref(), Some("interface/hud/custom_scope.nif"));
+}
+
+#[test]
+fn set_sight_fov_overrides_aim_zoom_and_get_sight_fov() {
+    let mut app = fixture();
+    equip(&mut app, SCOPED);
+    check(&mut app, SCOPED, true);
+    let baseline = app.world().resource::<Scope>().sight_fov;
+    assert!((baseline - 25.0).abs() < 1e-4, "baseline sight_fov should match ESM stats (25.0), got {baseline}");
+
+    // SetSightFOV / GetSightFOV (FOSE/NVSE aliases for SetWeaponSightFOV / GetWeaponSightFOV)
+    // drive aim_zoom::zoom and Combat::player_weapon_scoped live.
+    query(&mut app, "SetSightFOV 75.0 ScopedGun");
+    assert_eq!(query(&mut app, "SetFunctionValue (GetSightFOV ScopedGun)"), XVal::Num(75.0));
+    {
+        let world = app.world_mut();
+        world.resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(ZOOM_SECONDS));
+        world.run_system_once(zoom).unwrap();
+        let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+        assert!(world.resource::<Combat>().player_weapon_scoped(Some(game)));
+        let scope = world.resource::<Scope>();
+        assert!(scope.on);
+        assert!(
+            (scope.sight_fov - 75.0).abs() < 1e-4,
+            "expected SetSightFOV 75.0 to update Scope::sight_fov, got {}",
+            scope.sight_fov
+        );
+    }
+
+    // Setting Sight FOV to 0.0 disables both player_weapon_scoped and aim_zoom::zoom.
+    query(&mut app, "SetSightFOV 0.0 ScopedGun");
+    {
+        let world = app.world_mut();
+        world.resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(ZOOM_SECONDS));
+        world.run_system_once(zoom).unwrap();
+        let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+        assert!(!world.resource::<Combat>().player_weapon_scoped(Some(game)));
+        assert!(!world.resource::<Scope>().on);
+    }
+
+    // Restoring a positive Sight FOV re-enables both player_weapon_scoped and aim_zoom::zoom.
+    query(&mut app, "SetSightFOV 25.0 ScopedGun");
+    {
+        let world = app.world_mut();
+        world.resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(ZOOM_SECONDS));
+        world.run_system_once(zoom).unwrap();
+        let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+        assert!(world.resource::<Combat>().player_weapon_scoped(Some(game)));
+        let scope = world.resource::<Scope>();
+        assert!(scope.on);
+        assert!((scope.sight_fov - 25.0).abs() < 1e-4, "expected restored sight_fov 25.0, got {}", scope.sight_fov);
+    }
+}

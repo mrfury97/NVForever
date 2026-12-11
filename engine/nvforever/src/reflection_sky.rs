@@ -86,6 +86,12 @@
 //!   main thread's slowest gather and apply and the fills discarded for a replaced camera or
 //!   cube). The gather time starts after the per-frame room-marker search for the wait's
 //!   key, which runs every frame either way.
+//! - **How a refill shows** ([`fades`], #6954): a refill of the same place (the eye's step,
+//!   the lamps, the box, the light) blends in over [`FADE_SECONDS`]
+//!   (nvf_assets `ReflectionCube::fade_to`); a first fill, a new camera or cube, indoors
+//!   against outdoors, another cell and a new or lost dome profile are shown at once. Shown at once, the ground lamps'
+//!   and the room's refills made every authored surface's reflection jump as the eye moved
+//!   (the owner's playtest, 2026-12-08: shimmer in motion with a PBR pack) [design].
 //! - **Where** (maintainer decision 2026-11-22, #3238): the main thread only gathers the
 //!   inputs (the sky's state, the lamps, the room marker or the six rays, which need the
 //!   physics world) into owned data ([`FillRequest`]); the fill itself ([`fill`]: the
@@ -151,6 +157,19 @@ pub const COLOUR_STEP: f32 = 1.0 / 128.0;
 pub const SUN_STEP_DEGREES: f32 = 3.0;
 /// Real seconds between two checks of the inputs [design: at most four fills a second].
 pub const CHECK_INTERVAL: f64 = 0.25;
+/// Real seconds over which a refill blends in from what the cube shows (#6954;
+/// [`fades`]) [design: twice the check interval, so walking keeps the cube moving smoothly
+/// instead of in steps].
+pub const FADE_SECONDS: f32 = 0.5;
+
+/// Whether a refill for `reason` blends in (`true`) or is shown at once: a first fill, a new
+/// camera or cube (no reason), indoors against outdoors and another interior cell are a
+/// different place, and a new or lost dome profile a different sky, shown at once; the eye's
+/// step, the lamps, the room box and the light change the same place and fade (#6954)
+/// [design].
+pub fn fades(reason: Option<Refill>) -> bool {
+    !matches!(reason, None | Some(Refill::Mode | Refill::Cell | Refill::Profile))
+}
 /// Samples of each hemisphere's profile over the sine of elevation 0..1.
 const SAMPLES: usize = 33;
 /// The room and the ground lamps are drawn around the eye: they are refilled once the eye
@@ -1010,12 +1029,14 @@ pub enum Decision {
 /// asked only under Physical lighting with both rows on). With the display-value lighting it
 /// is the two rows: the reflection gate is in `pbr_functions` in every run, and the opt-in
 /// def changes nothing in a view without a cube. Under Physical lighting the state also
-/// decides who has the world views' environment map (graphics-enhanced.md §3.25): on, the
-/// reflection cube ([`decide`] then makes it) with the gate after the physical light loop
-/// and no sky image-based light (physical_ibl.rs); off, the sky's image-based light on every
-/// surface. So there it is on only where the mount has an authored set, the one case in
-/// which [`decide`] makes a cube: without one, the run lights as with the row off (#5131)
-/// [design].
+/// decides what the world view's environment map holds (graphics-enhanced.md §3.25): on, the
+/// sky's image-based diffuse light with the reflection cube's specular paired onto it
+/// ([`decide`] then makes the cube; physical_ibl.rs `select_specular_map`) and the pairing
+/// after the physical light loop (lights.rs, lights/reflection_gate.rs `PHYSICAL_PAIR_EDITS`:
+/// authored materials alone read the cube); off, the sky's image-based light, diffuse and
+/// specular, on every surface. So there it is on only where the mount has an authored set,
+/// the one case in which [`decide`] makes a cube: without one, the run lights as with the row
+/// off (#5131) [design].
 pub fn run_switch(row: bool, authored: bool, physical: bool, has_sets: impl FnOnce() -> bool) -> bool {
     row && authored && (!physical || has_sets())
 }
@@ -1392,7 +1413,11 @@ fn apply_fill(
     let started = Instant::now();
     let Filled { levels, samples, ms } = filled;
     let specular = if let Some(mut cube) = cube {
-        cube.set_levels(levels);
+        if fades(request.reason) {
+            cube.fade_to(levels, FADE_SECONDS);
+        } else {
+            cube.set_levels(levels);
+        }
         cube.specular.id()
     } else {
         let mut cube = ReflectionCube::new(images);

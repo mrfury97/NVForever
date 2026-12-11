@@ -906,8 +906,10 @@ them was moving around on its own; it should stay where it is then fly off".
   put; the owner saw the ravens sit still in the game]. Test
   `a_rooted_actor_stays_where_it_is`.
 - **No collision for perched birds** [engineering choice, from the owner's wish]: a
-  rooted creature whose base has the Flies flag is in nobody's way
-  (`ActorBlocks::in_nobodys_way`): it has no block (physics.md §6.8), so the player
+  rooted creature flagged Flies is in nobody's way
+  (`ActorBlocks::in_nobodys_way`); the flag is read through its leveled list's pick and
+  its "Use Model/Animation" template (`fnv_game::Game::flies`, #7069) [hypothesis: the
+  flag goes with the Animation tab]. It has no block (physics.md §6.8), so the player
   walks through it. It keeps its hit volume, so a shot still makes it fly off (OnHit).
   Nothing in the data read says how the original keeps the player and a raven apart.
 - **Checked** [observed, `--play --cell Goodsprings --pos=-73500,2300,8800 --hour 12`,

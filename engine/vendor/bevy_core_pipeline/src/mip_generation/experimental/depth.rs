@@ -12,7 +12,7 @@ use bevy_camera::MainPassResolutionOverride;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
-    entity::Entity,
+    entity::{Entity, EntityHashMap},
     prelude::Without,
     query::{Or, With},
     resource::Resource,
@@ -29,15 +29,15 @@ use bevy_render::{
     render_resource::{
         binding_types::{sampler, texture_2d, texture_2d_multisampled, texture_storage_2d},
         BindGroup, BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor,
-        BindGroupLayoutEntries, CachedComputePipelineId, ComputePassDescriptor, ComputePipeline,
-        ComputePipelineDescriptor, Extent3d, IntoBinding, PipelineCache, Sampler,
-        SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedComputePipeline,
+        BindGroupLayoutEntries, BindGroupLayoutId, CachedComputePipelineId, ComputePassDescriptor,
+        ComputePipeline, ComputePipelineDescriptor, Extent3d, IntoBinding, PipelineCache, Sampler,
+        SamplerBindingType, SamplerDescriptor, SamplerId, ShaderStages, SpecializedComputePipeline,
         SpecializedComputePipelines, StorageTextureAccess, TextureAspect, TextureDescriptor,
         TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-        TextureViewDescriptor, TextureViewDimension,
+        TextureViewDescriptor, TextureViewDimension, TextureViewId,
     },
     renderer::{RenderContext, RenderDevice, ViewQuery},
-    texture::TextureCache,
+    texture::{CachedTexture, TextureCache},
     view::{ExtractedView, NoIndirectDrawing, ViewDepthStencilTexture},
 };
 use bevy_shader::Shader;
@@ -592,6 +592,23 @@ impl ViewDepthPyramid {
             },
         );
 
+        Self::from_cached_texture(
+            &depth_pyramid,
+            depth_pyramid_mip_count,
+            depth_pyramid_dummy_texture,
+            source_rect,
+            texture_view_label,
+        )
+    }
+
+    // NVForever (#5873): Split view creation so prepare_view_depth_pyramids can reuse existing mip views.
+    fn from_cached_texture(
+        depth_pyramid: &CachedTexture,
+        depth_pyramid_mip_count: u32,
+        depth_pyramid_dummy_texture: &TextureView,
+        source_rect: URect,
+        texture_view_label: &'static str,
+    ) -> Self {
         // Create individual views for each level of the depth pyramid.
         let depth_pyramid_mips = array::from_fn(|i| {
             if (i as u32) < depth_pyramid_mip_count {
@@ -718,29 +735,71 @@ pub fn prepare_view_depth_pyramids(
     mut texture_cache: ResMut<TextureCache>,
     depth_pyramid_dummy_texture: Res<DepthPyramidDummyTexture>,
     views: Query<
-        (Entity, &ExtractedView, Option<&MainPassResolutionOverride>),
+        (
+            Entity,
+            &ExtractedView,
+            Option<&MainPassResolutionOverride>,
+            Option<&ViewDepthPyramid>,
+        ),
         (With<OcclusionCulling>, Without<NoIndirectDrawing>),
     >,
-    stale_views: Query<Entity, (With<ViewDepthPyramid>, Without<OcclusionCulling>)>,
+    stale_views: Query<
+        Entity,
+        (
+            With<ViewDepthPyramid>,
+            Or<(Without<OcclusionCulling>, With<NoIndirectDrawing>)>,
+        ),
+    >,
 ) {
-    // Remove old resources when occlusion culling gets disabled
+    // Remove old resources when occlusion culling or indirect drawing gets disabled
     for view_entity in &stale_views {
         commands
             .entity(view_entity)
             .remove::<(ViewDepthPyramid, ViewDownsampleDepthBindGroup)>();
     }
 
-    for (view_entity, view, resolution_override) in &views {
+    for (view_entity, view, resolution_override, existing) in &views {
         // The pyramid covers only the region the main pass renders to.
         let viewport = view.main_pass_viewport(resolution_override);
-        commands.entity(view_entity).insert(ViewDepthPyramid::new(
+        let source_rect = URect::from_corners(viewport.xy(), viewport.xy() + viewport.zw());
+        let size = source_rect.size();
+        let depth_pyramid_size = Extent3d {
+            width: previous_power_of_two(size.x),
+            height: previous_power_of_two(size.y),
+            depth_or_array_layers: 1,
+        };
+        let depth_pyramid_mip_count = depth_pyramid_size.max_mips(TextureDimension::D2);
+        // NVForever (#5873): Always claim from `TextureCache` each frame so the underlying texture
+        // remains marked in use across frames, then skip recreating mip views when unchanged.
+        let depth_pyramid = texture_cache.get(
             &render_device,
-            &mut texture_cache,
-            &depth_pyramid_dummy_texture,
-            URect::from_corners(viewport.xy(), viewport.xy() + viewport.zw()),
-            "view depth pyramid texture",
-            "view depth pyramid texture view",
-        ));
+            TextureDescriptor {
+                label: Some("view depth pyramid texture"),
+                size: depth_pyramid_size,
+                mip_level_count: depth_pyramid_mip_count,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::R32Float,
+                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        if let Some(existing) = existing
+            && existing.all_mips.id() == depth_pyramid.default_view.id()
+            && existing.mip_count == depth_pyramid_mip_count
+            && existing.source_rect == source_rect
+        {
+            continue;
+        }
+        commands
+            .entity(view_entity)
+            .insert(ViewDepthPyramid::from_cached_texture(
+                &depth_pyramid,
+                depth_pyramid_mip_count,
+                &depth_pyramid_dummy_texture,
+                source_rect,
+                "view depth pyramid texture view",
+            ));
     }
 }
 
@@ -750,6 +809,29 @@ pub fn prepare_view_depth_pyramids(
 /// This will only be present for a view if occlusion culling is enabled.
 #[derive(Component, Deref, DerefMut)]
 pub struct ViewDownsampleDepthBindGroup(BindGroup);
+
+// NVForever (#5873): Per-view bind group cache for prepare_downsample_depth_view_bind_groups.
+#[derive(PartialEq, Eq)]
+struct DownsampleDepthBindGroupKey {
+    layout_id: BindGroupLayoutId,
+    source_image: TextureViewId,
+    mips: [TextureViewId; DEPTH_PYRAMID_MIP_COUNT],
+    sampler: SamplerId,
+}
+
+struct CachedDownsampleDepthBindGroup {
+    last_frame: u64,
+    key: DownsampleDepthBindGroupKey,
+    bind_group: BindGroup,
+}
+
+/// Per-view bind group cache for [`prepare_downsample_depth_view_bind_groups`].
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DownsampleDepthBindGroupCache {
+    frame: u64,
+    views: EntityHashMap<CachedDownsampleDepthBindGroup>,
+}
 
 /// Creates the [`ViewDownsampleDepthBindGroup`]s for all views with occlusion
 /// culling enabled.
@@ -764,12 +846,22 @@ pub fn prepare_downsample_depth_view_bind_groups(
             &ViewDepthPyramid,
             Option<&ViewDepthStencilTexture>,
             Option<&OcclusionCullingSubview>,
+            Option<&ViewDownsampleDepthBindGroup>,
         ),
         Or<(With<ViewDepthStencilTexture>, With<OcclusionCullingSubview>)>,
     >,
+    mut cache: Local<DownsampleDepthBindGroupCache>,
 ) {
-    for (view_entity, view_depth_pyramid, view_depth_texture, shadow_occlusion_culling) in
-        &view_depth_textures
+    cache.frame = cache.frame.wrapping_add(1);
+    let frame = cache.frame;
+
+    for (
+        view_entity,
+        view_depth_pyramid,
+        view_depth_texture,
+        shadow_occlusion_culling,
+        existing_bind_group,
+    ) in &view_depth_textures
     {
         let depth_view =
             view_depth_texture.map(|t| t.attachment.depth_stencil_views().depth_only_view());
@@ -787,28 +879,54 @@ pub fn prepare_downsample_depth_view_bind_groups(
         };
         let is_multisampled = view_depth_texture
             .is_some_and(|view_depth_texture| view_depth_texture.texture().sample_count() > 1);
+        let bind_group_layout = pipeline_cache.get_bind_group_layout(if is_multisampled {
+            &downsample_depth_pipelines
+                .first_multisample
+                .bind_group_layout
+        } else {
+            &downsample_depth_pipelines.first.bind_group_layout
+        });
+        let key = DownsampleDepthBindGroupKey {
+            layout_id: bind_group_layout.id(),
+            source_image: source_image.id(),
+            mips: array::from_fn(|i| view_depth_pyramid.mips[i].id()),
+            sampler: downsample_depth_pipelines.sampler.id(),
+        };
+        if let Some(cached) = cache.views.get_mut(&view_entity) {
+            cached.last_frame = frame;
+            if cached.key == key {
+                if existing_bind_group.is_none() {
+                    commands
+                        .entity(view_entity)
+                        .insert(ViewDownsampleDepthBindGroup(cached.bind_group.clone()));
+                }
+                continue;
+            }
+        }
+        let bind_group = view_depth_pyramid.create_bind_group(
+            &render_device,
+            if is_multisampled {
+                "downsample multisample depth bind group"
+            } else {
+                "downsample depth bind group"
+            },
+            &bind_group_layout,
+            source_image,
+            &downsample_depth_pipelines.sampler,
+        );
+        cache.views.insert(
+            view_entity,
+            CachedDownsampleDepthBindGroup {
+                last_frame: frame,
+                key,
+                bind_group: bind_group.clone(),
+            },
+        );
         commands
             .entity(view_entity)
-            .insert(ViewDownsampleDepthBindGroup(
-                view_depth_pyramid.create_bind_group(
-                    &render_device,
-                    if is_multisampled {
-                        "downsample multisample depth bind group"
-                    } else {
-                        "downsample depth bind group"
-                    },
-                    &pipeline_cache.get_bind_group_layout(if is_multisampled {
-                        &downsample_depth_pipelines
-                            .first_multisample
-                            .bind_group_layout
-                    } else {
-                        &downsample_depth_pipelines.first.bind_group_layout
-                    }),
-                    source_image,
-                    &downsample_depth_pipelines.sampler,
-                ),
-            ));
+            .insert(ViewDownsampleDepthBindGroup(bind_group));
     }
+    cache.views.retain(|_, cached| cached.last_frame == frame);
 }
 
 /// Returns the previous power of two of x, or, if x is exactly a power of two,

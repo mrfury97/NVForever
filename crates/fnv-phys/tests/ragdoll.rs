@@ -543,6 +543,87 @@ fn a_cut_joint_lets_the_limb_fall_away() {
     assert_eq!(w.ragdoll_cut(0x10), vec![2]);
 }
 
+/// A corpse whose cut leg lies apart from it, set aside (its ground unloaded, or lifted
+/// out of the terrain) and built again from that pose: the leg stays cut, nothing is
+/// yanked together and flung (#6140: a dismembered radscorpion rebuilt whole flew
+/// thousands of units). A plain removal forgets the cuts.
+#[test]
+fn a_ragdoll_set_aside_is_built_again_with_its_cuts() {
+    let mut w = ground();
+    let rag = figure();
+    // Lying on its back, the left leg (bodies 3 and 4) 300 units away along x.
+    let lying = Iso { translation: [0.0, 0.0, 12.0], rotation: [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0] };
+    let poses: Vec<Iso> = rag
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let mut p = lying.compose(&b.rest());
+            if i == 3 || i == 4 {
+                p.translation[0] += 300.0;
+            }
+            p
+        })
+        .collect();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert_eq!(w.cut_ragdoll(0x10, &[3, 4]), 1);
+    assert!(w.set_ragdoll_aside(0x10));
+    assert!(!w.has_ragdoll(0x10));
+    assert_eq!(w.ragdoll_cut(0x10), vec![2], "kept while set aside");
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert_eq!(w.ragdoll_cut(0x10), vec![2], "cut again in the new build");
+    for _ in 0..120 {
+        w.step();
+    }
+    let n = nodes(&w, 0x10);
+    for (i, (now, was)) in n.iter().zip(&poses).enumerate() {
+        let moved = (0..3).map(|k| (now.translation[k] - was.translation[k]).powi(2)).sum::<f32>().sqrt();
+        assert!(moved < 60.0, "body {i} moved {moved} units in 2 s");
+    }
+    // Removed for good (a cell reset, a revival): the next build is whole.
+    assert!(w.set_ragdoll_aside(0x10));
+    assert!(!w.remove_ragdoll(0x10), "nothing left in the world");
+    assert!(w.ragdoll_cut(0x10).is_empty());
+    let whole: Vec<Iso> = rag.bodies.iter().map(|b| at([100.0, 100.0, 6.0]).compose(&b.rest())).collect();
+    w.add_ragdoll(&start(0x10, &rag, &whole));
+    assert!(w.ragdoll_cut(0x10).is_empty());
+}
+
+/// A whole pose holds its joints' pivots together; a leg pulled away opens its hip,
+/// unless that joint is cut.
+#[test]
+fn a_torn_pose_shows_in_its_widest_joint_gap() {
+    let rag = figure();
+    let whole: Vec<Option<Iso>> = rag.bodies.iter().map(|b| Some(at([5.0, 5.0, 0.0]).compose(&b.rest()))).collect();
+    let (_, gap) = fnv_phys::ragdoll::widest_joint_gap(&rag, 1.0, &[], &whole).unwrap();
+    assert!(gap < 1.0, "whole: {gap}");
+    let mut torn = whole.clone();
+    for i in [3, 4] {
+        torn[i].as_mut().unwrap().translation[2] += 900.0;
+    }
+    assert_eq!(fnv_phys::ragdoll::widest_joint_gap(&rag, 1.0, &[], &torn).map(|g| (g.0, g.1 > 899.0)), Some((2, true)));
+    let (_, cut) = fnv_phys::ragdoll::widest_joint_gap(&rag, 1.0, &[2], &torn).unwrap();
+    assert!(cut < 1.0, "the hip cut: {cut}");
+    // At twice the size the whole pose (twice as far apart) is still whole.
+    let big: Vec<Option<Iso>> = rag.bodies.iter().map(|b| { let mut r = b.rest(); r.translation = r.translation.map(|v| v * 2.0); Some(r) }).collect();
+    assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
+}
+
+/// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
+#[test]
+fn a_ragdolls_speed_is_capped() {
+    let mut w = ground();
+    let rag = figure();
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([0.0, 0.0, 400.0]).compose(&b.rest())).collect();
+    w.add_ragdoll(&RagdollStart { velocity: [3000.0, 0.0, 2000.0], ..start(0x10, &rag, &poses) });
+    w.step();
+    assert_eq!(w.cap_ragdoll_speed(0x10, 500.0, 6.0), rag.bodies.len());
+    let (speed, _) = w.ragdoll_speed(0x10).unwrap();
+    assert!(speed <= 500.0 + 1e-2, "{speed}");
+    assert_eq!(w.cap_ragdoll_speed(0x10, 500.0, 6.0), 0);
+    assert_eq!(w.cap_ragdoll_speed(0x99, 500.0, 6.0), 0);
+}
+
 /// Gore pieces (docs/spec-notes/dismemberment.md §6) fly, land on the ground and settle;
 /// rays find the corpse they belong to; characters walk through them.
 #[test]

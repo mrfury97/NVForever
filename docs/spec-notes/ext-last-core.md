@@ -387,7 +387,9 @@ authored `ActorDef` fields: `can_knock_down` (`No Knockdowns`, `Immobile`),
 `no_vats_melee` (`No VATS Melee`), `no_blood` (`No Blood Spray`/`Decal`),
 `allows_pc_dialogue` (`Allow PC Dialogue`), `cant_open_doors` (`Can't Open Doors`),
 `keeps_out_of_water` (`Walks`/`Flies`/`Swims`), `no_combat_in_water`
-(`No Combat in Water`), `base_is_ghost` (`Is Ghost`), `is_fixture` (`Immobile`),
+(`No Combat in Water`), `flies` (`Flies`, the Model/Animation source as
+`keeps_out_of_water`), `base_is_ghost` (`Is Ghost`), `is_immobile` (`Immobile`, the
+Base Data source; read by `is_fixture` and the engine's residents, #7069),
 `actor_level` (`PC Level Mult`), `max_health` (`Auto-calc stats`),
 `no_low_level_processing` (`No Low Level Processing`), `is_immune` (`Invulnerable`),
 `essential_flagged` (`Essential`, below saved `SetEssential` overrides), `respawns`

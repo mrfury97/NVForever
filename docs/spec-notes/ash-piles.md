@@ -73,7 +73,9 @@ FalloutNV.esm, read with `fnvtool esm decode`]:
   targeted.
 - When the player killed the actor, the statistic Disintegrations counts one
   [hypothesis: by its name; misc-stats.md].
-- ResurrectActor on the actor removes its pile [hypothesis].
+- ResurrectActor on the actor removes its pile [hypothesis], and so does a cell reset
+  that brings a Respawn actor back (dead-on-spawn.md §4) [hypothesis: as ResurrectActor,
+  #7044]; the removed pile no longer names the actor as its source.
 - Where the body lies: the pile goes to the actor reference's position, which is where it
   stood when it died; the ragdoll's drift in the 0.5–1.4 s before is not followed
   [hypothesis: small].

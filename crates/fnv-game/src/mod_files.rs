@@ -244,7 +244,9 @@ pub struct ModFiles {
     /// ShowOff's cached INI files, by lower-case Data path: key -> value, read once.
     cache: HashMap<String, HashMap<String, String>>,
     /// ShowOff's cached JSON files (ReadFromJSON, WriteToJSON with useCache), by the
-    /// lower-case path under the game's folder.
+    /// lower-case path under the game's folder. Stored as parsed documents independent of
+    /// `parserMode`, so `useCache = 1` reuses an already-cached document across modes
+    /// while `useCache = 0` re-parses from the file under the requested mode [design].
     showoff_json: HashMap<String, serde_json::Value>,
     /// Folders CreateFolder made this session (under the game's folder, lower case).
     folders: std::collections::HashSet<String>,
@@ -303,7 +305,9 @@ fn find_dir(base: &Path, rel: &str) -> Option<PathBuf> {
         p = if direct.is_dir() {
             direct
         } else {
-            std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()).find(|e| e.is_dir() && e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(part)))?
+            // The name first (read with the listing), then whether it is a folder (a
+            // system call): only the entries of that name are asked, the same first match.
+            std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()).find(|e| e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(part)) && e.is_dir())?
         };
     }
     Some(p)
@@ -426,7 +430,8 @@ fn find_file(base: &Path, rel: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    std::fs::read_dir(&d).ok()?.flatten().map(|e| e.path()).find(|e| e.is_file() && e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
+    // The name first, then whether it is a file (as in `find_dir`).
+    std::fs::read_dir(&d).ok()?.flatten().map(|e| e.path()).find(|e| e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)) && e.is_file())
 }
 
 /// A loose Data file's bytes through the read roots (the first that has it), the path's
@@ -1123,7 +1128,11 @@ fn json_set(root: &mut serde_json::Value, pointer: &str, value: serde_json::Valu
     let Some(rest) = pointer.strip_prefix('/') else { return false };
     let parts: Vec<String> = rest.split('/').map(|p| p.replace("~1", "/").replace("~0", "~")).collect();
     if root.is_null() {
-        *root = J::Object(serde_json::Map::new());
+        *root = if parts.first().is_some_and(|p| p == "-") {
+            J::Array(Vec::new())
+        } else {
+            J::Object(serde_json::Map::new())
+        };
     }
     let mut cur = root;
     let mut value = Some(value);
@@ -1161,23 +1170,428 @@ fn json_set(root: &mut serde_json::Value, pointer: &str, value: serde_json::Valu
     false
 }
 
+/// Strip JAXN `//` line comments, `/* ... */` block comments, and trailing commas
+/// before `}` or `]` outside JSON string literals, failing on unterminated block
+/// comments [observed: comments and trailing commas accepted in mode `1` and rejected
+/// in mode `0`, `w4d_38_showoff_perk_stagger_fade`; design: unterminated `/*`
+/// rejection and preserving leading/double commas so `serde_json` rejects `[,]` and
+/// `[1,,]`].
+fn preprocess_jaxn(input: &str) -> Option<String> {
+    let bytes = input.trim_start_matches('\u{feff}').as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+        } else if bytes[i..].starts_with(b"//") {
+            i += 2;
+            while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                i += 1;
+            }
+            no_comments.push(b' ');
+        } else if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"*/") {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            no_comments.push(b' ');
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut in_string = false;
+    let mut escape = false;
+    let mut prev_sig: Option<u8> = None;
+    for (idx, &b) in no_comments.iter().enumerate() {
+        if in_string {
+            out.push(b);
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+                prev_sig = Some(b'"');
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+        } else if b.is_ascii_whitespace() {
+            out.push(b);
+        } else if b == b',' {
+            let next_sig = no_comments[idx + 1..]
+                .iter()
+                .copied()
+                .find(|c| !c.is_ascii_whitespace());
+            let is_trailing = matches!(next_sig, Some(b'}' | b']'))
+                && !matches!(prev_sig, None | Some(b'[' | b'{' | b',' | b':'));
+            if !is_trailing {
+                out.push(b);
+                prev_sig = Some(b);
+            }
+        } else {
+            out.push(b);
+            prev_sig = Some(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parser_mode(args: &[XVal], index: usize) -> i32 {
+    let raw = num(args, index, 0.0);
+    if raw.is_finite() {
+        raw.trunc() as i32
+    } else {
+        0
+    }
+}
+
+/// Deepest { / [ nesting TaoConfig mode accepts, matching `serde_json`'s default recursion limit
+/// [design]; deeper input fails to parse instead of overflowing the stack.
+const MAX_TAO_DEPTH: usize = 128;
+
+fn is_tao_bare_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+struct TaoParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> TaoParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, bytes: src.as_bytes(), pos: 0, depth: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Option<()> {
+        loop {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.bytes[self.pos..].starts_with(b"//") {
+                self.pos += 2;
+                while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\r' | b'\n') {
+                    self.pos += 1;
+                }
+            } else if self.bytes[self.pos..].starts_with(b"#") {
+                self.pos += 1;
+                while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\r' | b'\n') {
+                    self.pos += 1;
+                }
+            } else if self.bytes[self.pos..].starts_with(b"/*") {
+                self.pos += 2;
+                let mut closed = false;
+                while self.pos < self.bytes.len() {
+                    if self.bytes[self.pos..].starts_with(b"*/") {
+                        self.pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            } else {
+                return Some(());
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\\' {
+                self.pos += 2;
+                if self.pos > self.bytes.len() {
+                    return None;
+                }
+            } else if b == b'"' {
+                self.pos += 1;
+                return serde_json::from_str(&self.src[start..self.pos]).ok();
+            } else {
+                self.pos += 1;
+            }
+        }
+        None
+    }
+
+    fn parse_bare_token(&mut self) -> Option<String> {
+        let start = self.pos;
+        while self.pos < self.bytes.len() && is_tao_bare_key_byte(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        (self.pos > start).then(|| self.src[start..self.pos].to_string())
+    }
+
+    fn parse_key(&mut self) -> Option<String> {
+        if self.peek() == Some(b'"') {
+            self.parse_string()
+        } else {
+            self.parse_bare_token()
+        }
+    }
+
+    fn parse_number_or_keyword(&mut self) -> Option<serde_json::Value> {
+        let start = self.pos;
+        // One scan for every token (negative or not), so glued input such as `-1foo` is one
+        // malformed token that `serde_json` rejects, never two entries.
+        while self.pos < self.bytes.len() && is_tao_bare_key_byte(self.bytes[self.pos]) {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if matches!(b, b'e' | b'E') && matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+        }
+        (self.pos > start).then(|| serde_json::from_str(&self.src[start..self.pos]).ok()).flatten()
+    }
+
+    fn parse_value(&mut self) -> Option<serde_json::Value> {
+        self.skip_ws_and_comments()?;
+        match self.peek()? {
+            b'{' => self.parse_braced_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(serde_json::Value::String),
+            _ => self.parse_number_or_keyword(),
+        }
+    }
+
+    fn parse_entry_into(&mut self, map: &mut serde_json::Map<String, serde_json::Value>, key: String) -> Option<()> {
+        self.skip_ws_and_comments()?;
+        if !matches!(self.peek(), Some(b':' | b'=')) {
+            return None;
+        }
+        self.pos += 1;
+        let value = self.parse_value()?;
+        map.insert(key, value);
+        Some(())
+    }
+
+    fn parse_braced_object(&mut self) -> Option<serde_json::Value> {
+        if self.depth >= MAX_TAO_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = self.parse_braced_object_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_braced_object_inner(&mut self) -> Option<serde_json::Value> {
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        let mut map = serde_json::Map::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Some(serde_json::Value::Object(map));
+            }
+            let key = self.parse_key()?;
+            self.parse_entry_into(&mut map, key)?;
+            self.skip_ws_and_comments()?;
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {}
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Option<serde_json::Value> {
+        if self.depth >= MAX_TAO_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = self.parse_array_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_array_inner(&mut self) -> Option<serde_json::Value> {
+        if self.peek() != Some(b'[') {
+            return None;
+        }
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Some(serde_json::Value::Array(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws_and_comments()?;
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Some(serde_json::Value::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn finish_implicit_object(&mut self, mut map: serde_json::Map<String, serde_json::Value>) -> Option<serde_json::Value> {
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.pos == self.bytes.len() {
+                return Some(serde_json::Value::Object(map));
+            }
+            let key = self.parse_key()?;
+            self.parse_entry_into(&mut map, key)?;
+            self.skip_ws_and_comments()?;
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn parse_document(&mut self) -> Option<serde_json::Value> {
+        self.skip_ws_and_comments()?;
+        let first = self.peek()?;
+        let val = match first {
+            b'{' => self.parse_braced_object()?,
+            b'[' => self.parse_array()?,
+            b'"' => {
+                let s = self.parse_string()?;
+                self.skip_ws_and_comments()?;
+                if matches!(self.peek(), Some(b':' | b'=')) {
+                    let mut map = serde_json::Map::new();
+                    self.parse_entry_into(&mut map, s)?;
+                    self.skip_ws_and_comments()?;
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                    }
+                    return self.finish_implicit_object(map);
+                }
+                serde_json::Value::String(s)
+            }
+            _ => {
+                let saved = self.pos;
+                if let Some(key) = self.parse_bare_token() {
+                    self.skip_ws_and_comments()?;
+                    if matches!(self.peek(), Some(b':' | b'=')) {
+                        let mut map = serde_json::Map::new();
+                        self.parse_entry_into(&mut map, key)?;
+                        self.skip_ws_and_comments()?;
+                        if self.peek() == Some(b',') {
+                            self.pos += 1;
+                        }
+                        return self.finish_implicit_object(map);
+                    }
+                }
+                self.pos = saved;
+                self.parse_number_or_keyword()?
+            }
+        };
+        self.skip_ws_and_comments()?;
+        (self.pos == self.bytes.len()).then_some(val)
+    }
+}
+
+/// Parse ShowOff `parserMode = 2` (TaoConfig) documents: standard JSON as well as
+/// implicit top-level objects (`a = 42\nb = "tao"`), `=` or `:` separators, unquoted
+/// `[A-Za-z0-9_.-]+` keys, optional commas/trailing commas, and `//` / `#` / `/* ... */`
+/// comments [observed: standard JSON and `a = 42\nb = "tao"\n` accepted in mode `2` and
+/// rejected in mode `0`, `w4d_38_showoff_perk_stagger_fade`; hypothesis: `#` comments,
+/// nested `{}`/`[]`, optional commas; design: rejecting unterminated `/*` and keeping
+/// advanced features like `@include` / `+` append / raw strings `[not built]`].
+fn parse_taoconfig(input: &str) -> Option<serde_json::Value> {
+    // The caller (parse_showoff_json) has already stripped any BOM.
+    TaoParser::new(input).parse_document()
+}
+
+fn parse_showoff_json(text: &str, mode: i32) -> Option<serde_json::Value> {
+    let stripped = text.trim_start_matches('\u{feff}');
+    match mode {
+        1 => {
+            let cleaned = preprocess_jaxn(stripped)?;
+            serde_json::from_str(&cleaned).ok()
+        }
+        2 => parse_taoconfig(stripped),
+        // Mode 0 is strict JSON; unsupported non-0/1/2 modes fall back to strict
+        // standard JSON [design].
+        _ => serde_json::from_str(stripped).ok(),
+    }
+}
+
 /// A JSON file under the game's folder: with `use_cache`, the cache's copy when present;
 /// otherwise the UTF-8 file parsed fresh (UTF-8 BOM stripped). All three parser modes
-/// (`0` JSON, `1` JAXN, `2` TaoConfig) read standard JSON [observed: Fallout: New Vegas
-/// 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-24, `GSDocMitchellHouse`
-/// (`0x00103DF9`), 10 official base masters, `w4d_38_showoff_perk_stagger_fade`
+/// (`0` JSON, `1` JAXN, `2` TaoConfig) read standard JSON, while JAXN comments and
+/// trailing commas succeed in mode `1` and fail in mode `0`, and TaoConfig `key = value`
+/// succeeds in mode `2` and fails in mode `0` [observed: Fallout: New Vegas 1.4.0.525 +
+/// xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`), 10
+/// official base masters, `w4d_38_showoff_perk_stagger_fade`
 /// (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679):
 /// `json(42,42,42,0/1,0/1)` (standard JSON across modes 0/1/2, JAXN in modes 0/1,
-/// TaoConfig in modes 0/2); no DLL or source consulted]; JAXN (1) and
-/// TaoConfig (2) syntax extensions are [not built], so such files fail to parse.
-fn json_file(g: &Game, path: &str, use_cache: bool) -> Option<serde_json::Value> {
+/// TaoConfig in modes 0/2); no DLL or source consulted]. Mode `1` supports `//` line
+/// comments, `/* ... */` block comments (rejecting unterminated `/*` [design]), and
+/// trailing commas before `}` or `]` (rejecting leading/double commas [design]); other
+/// unprobed JAXN extensions (e.g., unquoted keys, single-quoted strings, hex integers)
+/// remain [not built]. Mode `2` parses standard JSON and TaoConfig key/value entries
+/// (`=`/`:`, unquoted keys, nested `{}`/`[]`, optional/trailing commas, `//`/`#`/`/* */`
+/// comments [hypothesis]; unterminated `/*` rejected [design]; `@include`/`+`/raw strings
+/// `[not built]`). Unsupported non-0/1/2 modes fall back to strict standard JSON [design].
+fn json_file(g: &Game, path: &str, mode: i32, use_cache: bool) -> Option<serde_json::Value> {
     if use_cache {
         if let Some(v) = g.mod_files.showoff_json.get(&norm(path)) {
             return Some(v.clone());
         }
     }
     let text = g.mod_files.read_root_utf8(path)?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+    parse_showoff_json(&text, mode)
 }
 
 /// The functions of this file; `None` for any other name.
@@ -1545,10 +1959,11 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         "readfromjson" => {
             let path = text(args, 0).unwrap_or_default();
             let pointer = text(args, 1).unwrap_or_default();
+            let mode = parser_mode(args, 2);
             let use_cache = num(args, 3, 0.0) != 0.0;
-            let Some(root) = json_file(g, &path, use_cache) else { return Some(Err(format!("ReadFromJSON: no JSON file {path}"))) };
+            let Some(root) = json_file(g, &path, mode, use_cache) else { return Some(Err(format!("ReadFromJSON: no JSON file {path}"))) };
             if use_cache {
-                g.mod_files.showoff_json.insert(norm(&path), root.clone());
+                g.mod_files.showoff_json.entry(norm(&path)).or_insert_with(|| root.clone());
             }
             match root.pointer(&pointer) {
                 Some(v) => {
@@ -1560,10 +1975,12 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         }
         // `toWrite filepath [jsonPointer] [parserMode] [useCache] [saveFile]
         // [compactFormatting]`: the value converted and put at the pointer of the file's
-        // JSON (a missing file, malformed non-JSON file, or `null` root starts from `null`
-        // and promotes the root to `{}` for a single-level pointer, while missing
-        // intermediate segments return `0` without creating intermediate objects
-        // [hypothesis]); cached when
+        // JSON (parsed with `parserMode` so mode `1` updates existing JAXN files and
+        // mode `2` updates existing TaoConfig files without resetting to `null`; saved
+        // files emit standard JSON without preserving comments [design]; a missing file,
+        // malformed non-JSON file, or `null` root starts from `null` and promotes the
+        // root to `{}` for a single-level pointer, while missing intermediate segments
+        // return `0` without creating intermediate objects [hypothesis]); cached when
         // asked, saved unless saveFile is 0, minified or indented [documented:
         // WriteToJSON]. Saved into NVForever's layer, never the game's folder
         // (`write_root`). 1 when done [documented: "success"].
@@ -1574,10 +1991,11 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                 return Some(Ok(zero));
             }
             let pointer = text(args, 2).unwrap_or_default();
+            let mode = parser_mode(args, 3);
             let use_cache = num(args, 4, 0.0) != 0.0;
             let save_file = num(args, 5, 1.0) != 0.0;
             let new = xval_to_json(g, value, 0);
-            let mut root = json_file(g, &path, use_cache).unwrap_or(serde_json::Value::Null);
+            let mut root = json_file(g, &path, mode, use_cache).unwrap_or(serde_json::Value::Null);
             if !json_set(&mut root, &pointer, new) {
                 return Some(Ok(zero));
             }
@@ -1659,17 +2077,13 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
             let p = text(args, 0).unwrap_or_default().replace('/', "\\");
             let folder = num(args, 1, 0.0) != 0.0;
             let r = roots();
-            // The host's index first (a Mod Organizer 2 merge's mod folders are not walked
-            // on disk, `Roots::disk_roots`); then the disk roots, in any case and never
-            // outside the root (`find_dir`, `find_file`).
-            let hosted = if folder { r.hosted() && !host_listing(&r, &p).is_empty() } else { r.lookup.as_ref().is_some_and(|f| f(&p) == 1) };
-            let loose = hosted
-                || (!folder && g.mod_files.written.contains_key(&norm(&p)))
-                || (if folder { r.disk_roots() } else { r.disk_roots_for(&p) }).into_iter().any(|root| if folder { find_dir(root, &p).is_some() } else { find_file(root, &p).is_some() });
-            if loose {
+            // The host's answer, asked once (an index lookup): 1 a loose file, 2 in an
+            // archive, 0 none.
+            let host = if folder { 0 } else { r.lookup.as_ref().map_or(0, |f| f(&p)) };
+            if fileexists_loose(&g.mod_files, &r, &p, folder, host) {
                 XVal::Num(1.0)
             } else if !folder {
-                XVal::Num(f64::from(r.lookup.as_ref().map_or(0, |f| f(&p))))
+                XVal::Num(f64::from(host))
             } else {
                 zero
             }
@@ -1700,11 +2114,11 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                 let Some(dir) = find_dir(root, &p) else { continue };
                 if let Ok(rd) = std::fs::read_dir(dir) {
                     for e in rd.flatten() {
-                        if e.path().is_dir() == folders {
-                            let n = e.file_name().to_string_lossy().to_string();
-                            if glob(&filter, &n.to_ascii_lowercase()) && !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
-                                names.push(n);
-                            }
+                        // The name's tests first (read with the listing), then whether it
+                        // is a folder (a system call): the same names, fewer calls.
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if glob(&filter, &n.to_ascii_lowercase()) && !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) && e.path().is_dir() == folders {
+                            names.push(n);
                         }
                     }
                 }
@@ -1716,6 +2130,37 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         _ => return None,
     };
     Some(Ok(v))
+}
+
+/// FileExists's "a loose file (or, with `folder`, a folder) is there": the answers that
+/// need no disk first ([`fileexists_known`]), then the walks of real folders
+/// ([`fileexists_on_disk`]), which run only when nothing before answered. `host` is the
+/// host's answer for the path (`Roots::lookup`, 0 for a folder).
+///
+/// [observed: a 300+ plugin Mod Organizer 2 list's start, FileExists 652 calls in 1.7 s;
+/// design: the GameRoot\Data walk had been made on every call, even when the host's index
+/// had answered.]
+fn fileexists_loose(files: &ModFiles, r: &Roots, p: &str, folder: bool, host: u8) -> bool {
+    fileexists_known(files, r, p, folder, host) || fileexists_on_disk(r, p, folder)
+}
+
+/// The answers without a disk walk: the host's index (a Mod Organizer 2 merge's mod folders
+/// are not walked on disk, `Roots::disk_roots`) and this session's written files (by Data
+/// path, or under the game's folder as `<root>\data\...`).
+fn fileexists_known(files: &ModFiles, r: &Roots, p: &str, folder: bool, host: u8) -> bool {
+    if folder {
+        return r.hosted() && !host_listing(r, p).is_empty();
+    }
+    let key = norm(p);
+    host == 1 || files.written.contains_key(&key) || files.written.contains_key(&format!("<root>\\data\\{key}"))
+}
+
+/// The walks on disk, in any case and never outside the root (`find_dir`, `find_file`):
+/// NVForever's copy of the game's folder (`GameRoot\Data`), then the read roots.
+fn fileexists_on_disk(r: &Roots, p: &str, folder: bool) -> bool {
+    let found = |base: &Path| if folder { find_dir(base, p).is_some() } else { find_file(base, p).is_some() };
+    r.write.as_ref().and_then(|w| find_dir(&w.join(GAME_ROOT), "Data")).is_some_and(|data_dir| found(&data_dir))
+        || (if folder { r.disk_roots() } else { r.disk_roots_for(p) }).into_iter().any(|root| found(root.as_path()))
 }
 
 /// A `*` / `?` file-name pattern.
@@ -1730,6 +2175,113 @@ fn glob(pat: &str, s: &str) -> bool {
         }
     }
     go(pat.as_bytes(), s.as_bytes())
+}
+
+#[cfg(test)]
+mod fileexists_tests {
+    use super::{fileexists_known, fileexists_loose, find_dir, find_file, host_listing, norm, ModFiles, Roots, GAME_ROOT};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// FileExists's loose answer as it was before the cheap sources were asked first
+    /// (every source evaluated, the disk walks eagerly): the oracle the new order must match.
+    fn eager(files: &ModFiles, r: &Roots, p: &str, folder: bool) -> bool {
+        let hosted = if folder { r.hosted() && !host_listing(r, p).is_empty() } else { r.lookup.as_ref().is_some_and(|f| f(p) == 1) };
+        let written_root_data = !folder && files.written.contains_key(&format!("<root>\\data\\{}", norm(p)));
+        let in_game_root_data = r.write.as_ref().and_then(|w| find_dir(&w.join(GAME_ROOT), "Data")).is_some_and(|d| if folder { find_dir(&d, p).is_some() } else { find_file(&d, p).is_some() });
+        hosted
+            || (!folder && files.written.contains_key(&norm(p)))
+            || written_root_data
+            || in_game_root_data
+            || (if folder { r.disk_roots() } else { r.disk_roots_for(p) }).into_iter().any(|root| if folder { find_dir(root, p).is_some() } else { find_file(root, p).is_some() })
+    }
+
+    /// A file at a `\`-separated path under `base` (each part a real folder on any system).
+    fn touch(base: &Path, rel: &str) {
+        let p = rel.split('\\').fold(base.to_path_buf(), |p, part| p.join(part));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+
+    #[test]
+    fn fileexists_answers_as_before_for_each_kind_of_source() {
+        let base = std::env::temp_dir().join(format!("nvf-fileexists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // A made-up layout: NVForever's layer (also the write root), one hosted mod folder,
+        // the game's Data.
+        let (layer, mod_a, data) = (base.join("layer"), base.join("modA"), base.join("Data"));
+        touch(&layer, "Config\\Layer.ini");
+        touch(&layer, &format!("{GAME_ROOT}\\Data\\NVSE\\RootData.txt"));
+        touch(&mod_a, "Meshes\\Hosted\\a.nif");
+        touch(&mod_a, "TopLevel.esp");
+        touch(&data, "Textures\\Disk\\B.dds");
+        std::fs::create_dir_all(data.join("NVSE").join("Plugins")).unwrap();
+        let r = Roots {
+            read: vec![layer.clone(), mod_a, data],
+            write: Some(layer),
+            hosted_from: Some(1),
+            lookup: Some(Arc::new(|p: &str| match p.to_ascii_lowercase().as_str() {
+                "meshes\\hosted\\a.nif" => 1,
+                "meshes\\in_archive.nif" => 2,
+                _ => 0,
+            })),
+            list: Some(Arc::new(|pre: &str| if pre == "meshes\\hosted" { vec!["meshes\\hosted\\a.nif".to_string()] } else { Vec::new() })),
+            ..Roots::default()
+        };
+        let mut files = ModFiles::default();
+        files.written.insert("config\\written.ini".into(), String::new());
+        files.written.insert("<root>\\data\\config\\rootwritten.ini".into(), String::new());
+
+        let host = |p: &str| r.lookup.as_ref().map_or(0, |f| f(p));
+        let cases = [
+            ("meshes\\hosted\\a.nif", false, true),  // the host's index
+            ("Config\\Written.ini", false, true),     // written this session
+            ("Config\\RootWritten.ini", false, true), // written under the game's folder
+            ("NVSE\\rootdata.txt", false, true),      // NVForever's GameRoot\Data copy
+            ("config\\layer.ini", false, true),       // the layer on disk, any case
+            ("textures\\disk\\b.dds", false, true),   // the game's Data on disk, any case
+            ("toplevel.esp", false, true),            // a top-level file: every read root
+            ("meshes\\in_archive.nif", false, false), // in an archive only: not loose
+            ("meshes\\missing.nif", false, false),    // nowhere
+            ("NVSE", false, false),                   // a folder asked as a file
+            ("nvse\\plugins", true, true),            // a folder on disk
+            ("meshes\\hosted", true, true),           // a folder the host lists
+            ("nvse\\missing", true, false),           // no such folder
+            ("..\\Data", true, false),                // never outside a root
+        ];
+        for (p, folder, want) in cases {
+            let h = if folder { 0 } else { host(p) };
+            assert_eq!(fileexists_loose(&files, &r, p, folder, h), want, "{p} folder={folder}");
+            assert_eq!(eager(&files, &r, p, folder), want, "oracle: {p} folder={folder}");
+        }
+        // The archive answer is kept for the caller (FileExists gives 2).
+        assert_eq!(host("meshes\\in_archive.nif"), 2);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_hosted_or_written_hit_is_answered_before_any_disk_walk() {
+        // Read and write roots that do not exist: the answers come from the host's index
+        // and the session's writes alone (`fileexists_known`), which `fileexists_loose`
+        // asks first and, with `||`, without walking on.
+        let nowhere = PathBuf::from("nvf-no-such-root-for-fileexists");
+        let r = Roots {
+            read: vec![nowhere.join("layer"), nowhere.join("modA"), nowhere.join("Data")],
+            write: Some(nowhere.join("layer")),
+            hosted_from: Some(1),
+            lookup: Some(Arc::new(|_: &str| 0)),
+            list: Some(Arc::new(|pre: &str| if pre == "sound\\hosted" { vec!["sound\\hosted\\x.wav".to_string()] } else { Vec::new() })),
+            ..Roots::default()
+        };
+        let mut files = ModFiles::default();
+        files.written.insert("config\\w.ini".into(), String::new());
+        assert!(fileexists_known(&files, &r, "meshes\\a.nif", false, 1));
+        assert!(fileexists_known(&files, &r, "Config\\W.ini", false, 0));
+        assert!(fileexists_known(&files, &r, "sound\\hosted", true, 0));
+        assert!(!fileexists_known(&files, &r, "meshes\\b.nif", false, 0));
+        assert!(!fileexists_known(&files, &r, "meshes\\b.nif", false, 2));
+        assert!(!fileexists_loose(&files, &r, "meshes\\b.nif", false, 0));
+    }
 }
 
 #[cfg(test)]

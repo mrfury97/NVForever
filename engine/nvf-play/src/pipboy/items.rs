@@ -1070,6 +1070,7 @@ mod tests {
             folder: None,
             reference: None,
             live: false,
+            source: None,
             ysi: None,
         };
         assert_eq!(row_text(&r), "Stimpak (9)");
@@ -1081,7 +1082,7 @@ mod tests {
     }
 
     fn row(kind: Option<fnv_sim::forms::ItemKind>) -> Row {
-        Row { item: FormId(1), at: None, name: "Thing".into(), count: 1, weight: None, value: None, kind, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 0, mods_value: 0, folder: None, reference: None, live: false, ysi: None }
+        Row { item: FormId(1), at: None, name: "Thing".into(), count: 1, weight: None, value: None, kind, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 0, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None }
     }
 
     #[test]

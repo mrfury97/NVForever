@@ -181,10 +181,10 @@ fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_re
     assert_eq!(with_profile.crit_bonus, ordinary.crit_bonus);
     assert_eq!(with_profile.dealt, ordinary.dealt);
     // Preserve the dependency predicate and real message branch: `< 970` passes now that
-    // #3184 is promoted, while unpromoted `< 975` (#3193) still queues the real guard warning.
+    // #3184 is promoted, while unpromoted `< 980` (#3193) still queues the real guard warning.
     assert_eq!(source(&mut rt, "if eval (GetPluginVersion \"lStewieAl's Tweaks\") < 970\nMessageBoxEx \"Unsupported compatibility level\"\nSetFunctionValue 0\nreturn\nendif\nSetFunctionValue 1"), XVal::Num(1.0));
     assert!(rt.game.front_box().is_none(), "promoted 970 gate must not trigger warning");
-    assert_eq!(source(&mut rt, "if eval (GetPluginVersion \"lStewieAl's Tweaks\") < 975\nMessageBoxEx \"Unsupported compatibility level\"\nSetFunctionValue 0\nreturn\nendif\nSetFunctionValue 1"), XVal::Num(0.0));
+    assert_eq!(source(&mut rt, "if eval (GetPluginVersion \"lStewieAl's Tweaks\") < 980\nMessageBoxEx \"Unsupported compatibility level\"\nSetFunctionValue 0\nreturn\nendif\nSetFunctionValue 1"), XVal::Num(0.0));
     assert!(
         rt.game.front_box().is_some(),
         "the real guard warning stays queued; it is never suppressed or dismissed"
@@ -194,7 +194,7 @@ fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_re
             &mut rt,
             "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"
         ),
-        XVal::Num(970.0)
+        XVal::Num(975.0)
     );
     let saved = with_world(&mut rt, &mut sim, |rt| rt.game.snapshot());
     let bytes = serde_json::to_vec(&saved).unwrap();
@@ -333,7 +333,7 @@ fn scheduled_restore_reads_current_settings_at_restart_and_deferred_load() {
     app.add_plugins(crate::tweaks::TweaksPlugin)
         .insert_resource(SettingsFile(Some(files.nvf.clone())))
         .insert_resource(state)
-        .insert_resource(PendingGame(Box::new(saved), files.root.join("owned-restore.nvfsave")))
+        .insert_resource(PendingGame(Box::new(saved), files.root.join("owned-restore.nvfsave"), Default::default()))
         .insert_resource(SimState { forms, refs, world: World::new(forms, refs, default()) })
         .insert_resource(PlayWorld(PlayData {
             lo: &LO,

@@ -243,6 +243,9 @@ const TARGETS: &[(&str, RepairTile)] = &[("RM_RepairButton", RepairTile::Repair)
 struct Written {
     menu: Option<TileId>,
     rows: Vec<RowTile<RowKey>>,
+    window: Option<list::RowWindow>,
+    row_offsets: Option<list::RowOffsets>,
+    virtualize: bool,
     view: ListView<RowKey>,
     shown: Option<Shown>,
     sizes: SizesWritten,
@@ -341,41 +344,58 @@ impl RepairTiles {
     /// `index` when the row the tree shows there is still the row shown there.
     pub fn row_at(&self, index: usize) -> Option<usize> {
         let tile_key = self.written.rows.get(index)?.key;
-        (self.written.shown.as_ref()?.rows.get(index)?.key == tile_key).then_some(index)
+        let absolute = self.written.window.as_ref().map_or(index, |window| window.range.start + index);
+        (self.written.shown.as_ref()?.rows.get(absolute)?.key == tile_key).then_some(absolute)
     }
+}
+
+fn write_rows(ui: &mut Ui, s: &Shown, w: &mut Written, force: bool) {
+    let window = ui.find_tile(LIST).filter(|_| w.virtualize).and_then(|tile| list::RowWindow::prepare(ui, tile, (TEMPLATE, w.row_offsets.as_ref()), s.rows.len(), &mut w.view,
+        list::RowLayout { selected: s.highlight, group: 0, pointer_pick: s.pointer_pick, navigated: s.navigated,
+            text_scale: 1.0, minimum_height: 0.0 },
+        s.highlight.and_then(|index| s.rows.get(index)).map(|row| row.key)));
+    let range = window.as_ref().map_or(0..s.rows.len(), |window| window.range.clone());
+    let same = w.window.as_ref().map(|before| &before.range) == window.as_ref().map(|after| &after.range);
+    if force || !same || w.rows.iter().any(|row| !ui.is_live(row.tile)) {
+        let shown_rows = &s.rows[range.clone()];
+        let wanted: Vec<Wanted<'_, RowKey>> = shown_rows.iter().map(|row| Wanted { key: &row.key, name: &row.text }).collect();
+        list::reconcile_at(ui, LIST, TEMPLATE, &mut w.rows, &wanted, range.start);
+        for (row, shown) in w.rows.iter().zip(shown_rows) {
+            // [documented: the file names these for code; observed: private job run07c_repair_menu,
+            // 1280x720, `user1` 0 with the skill over 100, its use the file's comment only].
+            let is_item = shown.key.2;
+            ui.set_trait(row.tile, "_IsRepairItem", on(is_item));
+            ui.set_trait(row.tile, "user0", Value::Num(f64::from(shown.after)));
+            ui.set_trait(row.tile, "user1", Value::Num(0.0));
+            if let Some(t) = list::child(ui, row.tile, ROW_TEXT) {
+                ui.set_trait(t, "string", Value::Str(shown.text.clone()));
+                // The file leaves it to code, and the fill's and the square's copy it [documented:
+                // the file]. A row the skill cannot use was not seen [hypothesis: none dims].
+                ui.set_trait(t, "alpha", Value::Num(255.0));
+            }
+            if let Some(t) = list::child(ui, row.tile, ROW_MARK) {
+                ui.set_trait(t, "visible", on(shown.equipped));
+                if ui.tile(t).get("filename").is_none_or(|v| v.text().is_empty()) {
+                    ui.set_trait(t, "filename", Value::Str(MARK_PICTURE.into()));
+                }
+            }
+            if s.ysi_icons {
+                fnv_game::ui_ysi::apply_row_icon(ui, &fnv_ui::MemSource::default(), row.tile, shown.ysi.as_ref());
+            } else {
+                fnv_game::ui_ysi::remove_row_icon(ui, row.tile);
+            }
+        }
+    }
+    if let Some(window) = &window {
+        window.place(ui, &w.rows);
+    }
+    w.window = window;
 }
 
 /// [design] File places and textures stay in the tree; what the file leaves to code is written.
 /// Nothing writes the headline's title or the buttons' words: those are the file's settings.
 fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
-    let names: Vec<String> = s.rows.iter().map(|r| r.text.clone()).collect();
-    let wanted: Vec<Wanted<'_, RowKey>> = s.rows.iter().zip(&names).map(|(r, name)| Wanted { key: &r.key, name }).collect();
-    list::reconcile(ui, LIST, TEMPLATE, &mut w.rows, &wanted);
-    for (row, shown) in w.rows.iter().zip(&s.rows) {
-        // [documented: the file names these for code; observed: private job run07c_repair_menu,
-        // 1280x720, `user1` 0 with the skill over 100, its use the file's comment only].
-        let is_item = shown.key.2;
-        ui.set_trait(row.tile, "_IsRepairItem", on(is_item));
-        ui.set_trait(row.tile, "user0", Value::Num(f64::from(shown.after)));
-        ui.set_trait(row.tile, "user1", Value::Num(0.0));
-        if let Some(t) = list::child(ui, row.tile, ROW_TEXT) {
-            ui.set_trait(t, "string", Value::Str(shown.text.clone()));
-            // The file leaves it to code, and the fill's and the square's copy it [documented:
-            // the file]. A row the skill cannot use was not seen [hypothesis: none dims].
-            ui.set_trait(t, "alpha", Value::Num(255.0));
-        }
-        if let Some(t) = list::child(ui, row.tile, ROW_MARK) {
-            ui.set_trait(t, "visible", on(shown.equipped));
-            if ui.tile(t).get("filename").is_none_or(|v| v.text().is_empty()) {
-                ui.set_trait(t, "filename", Value::Str(MARK_PICTURE.into()));
-            }
-        }
-        if s.ysi_icons {
-            fnv_game::ui_ysi::apply_row_icon(ui, &fnv_ui::MemSource::default(), row.tile, shown.ysi.as_ref());
-        } else {
-            fnv_game::ui_ysi::remove_row_icon(ui, row.tile);
-        }
-    }
+    write_rows(ui, s, w, true);
     set(ui, LIST, "_num_filtered", Value::Num(0.0));
     set(ui, LIST, "_enabled", on(true));
     // The page's backing is the Pip-Boy's own (module notes).
@@ -439,14 +459,22 @@ pub(super) fn write_file_sizes(ui: &mut Ui, menu: TileId, pictures: &mut HashMap
 /// The brackets frame the item's row, whatever is hovered: `y` and `height` are code's, and the
 /// height is the row's less one [documented: the file; observed: private job run07c_repair_menu,
 /// 1280x720, 51 on a row of 52, y 0; hypothesis: they move with the scroll, no long list was seen].
-fn write_brackets(ui: &mut Ui, rows: &[RowTile<RowKey>], value: f64) {
-    write_brackets_of(ui, LIST, [LEFT_BRACKET, RIGHT_BRACKET], rows, value);
+fn write_brackets(ui: &mut Ui, w: &Written) {
+    if let Some(window) = &w.window {
+        write_bracket_height(ui, LIST, [LEFT_BRACKET, RIGHT_BRACKET], window.first_height(), w.view.value);
+    } else {
+        write_brackets_of(ui, LIST, [LEFT_BRACKET, RIGHT_BRACKET], &w.rows, w.view.value);
+    }
 }
 
 /// [`write_brackets`] for the list `list` and its brackets: on the first row, scrolled with it.
 pub(super) fn write_brackets_of<K>(ui: &mut Ui, list: &str, brackets: [&str; 2], rows: &[RowTile<K>], value: f64) {
     let Some(item) = rows.first() else { return };
     let height = ui.tile(item.tile).get("height").map_or(0.0, Value::num);
+    write_bracket_height(ui, list, brackets, height, value);
+}
+
+fn write_bracket_height(ui: &mut Ui, list: &str, brackets: [&str; 2], height: f64, value: f64) {
     let delta = ui.find_tile(list).and_then(|l| ui.tile(l).get("_scroll_delta")).map_or(0.0, Value::num);
     for bracket in brackets {
         set(ui, bracket, "y", Value::Num(-value * delta));
@@ -523,8 +551,28 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, secs: f64, t
     if w.menu != Some(menu) {
         *w = Written { menu: Some(menu), ..Default::default() };
     }
+    let virtualize = fonts.virtualize_lists();
+    if w.virtualize != virtualize {
+        w.virtualize = virtualize;
+        w.row_offsets = None;
+        w.shown = None;
+        w.sizes.clear();
+        if w.window.take().is_some() {
+            for row in w.rows.drain(..) {
+                ui.unload_tile(row.tile);
+            }
+        }
+    }
     let changed = w.shown.as_ref() != Some(&s);
     if changed {
+        if w.shown.as_ref().is_none_or(|before| before.rows != s.rows) {
+            w.row_offsets = if virtualize && s.rows.len() >= list::MIN_VIRTUALIZED_ROWS {
+                let labels = s.rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+                list::template_offsets(ui, LIST, TEMPLATE, ROW_TEXT, &labels, fonts)
+            } else {
+                None
+            };
+        }
         write(ui, &s, w);
         w.shown = Some(s);
         w.tell = true;
@@ -532,9 +580,18 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, secs: f64, t
     if changed || late {
         let Some(s) = w.shown.take() else { return Err("nothing written".into()) };
         ui.update();
+        if w.row_offsets.as_ref().is_some_and(|rows| rows.stale(ui, fonts.text_metrics())) {
+            let labels = s.rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+            w.row_offsets = list::template_offsets(ui, LIST, TEMPLATE, ROW_TEXT, &labels, fonts);
+        }
+        if virtualize {
+            write_rows(ui, &s, w, false);
+        }
+        ui.update();
         write_file_sizes(ui, menu, &mut w.pictures, fonts);
         ui.update();
-        write_meters(ui, &w.rows, &s.rows);
+        let start = w.window.as_ref().map_or(0, |window| window.range.start);
+        write_meters(ui, &w.rows, &s.rows[start..]);
         let texts = menus::texts(ui, menu);
         // Three rounds: a size leads to a place and a place to a wrap width [design: as
         // `super::stats_menu::page`].
@@ -549,10 +606,12 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, secs: f64, t
             write_frame_of(ui, title, line, device, &mut w.flat);
         }
         if let Some(list_tile) = ui.find_tile(LIST) {
-            list::settle_list(ui, list_tile, &w.rows, ROW_TEXT, &mut w.view, s.highlight, 0, s.pointer_pick, s.navigated);
+            if w.window.is_none() {
+                list::settle_list(ui, list_tile, &w.rows, ROW_TEXT, &mut w.view, s.highlight, 0, s.pointer_pick, s.navigated);
+            }
             w.view.rewrite(ui, list_tile);
         }
-        write_brackets(ui, &w.rows, w.view.value);
+        write_brackets(ui, w);
         ui.update();
         super::item_menu::mark_menu(ui, REPAIR_MENU, &[LIST]);
         w.shown = Some(s);

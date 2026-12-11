@@ -15,8 +15,12 @@
 //!   one that becomes a caster later without moving is in the grid.
 //! - Kept up to date from the meshes that moved, had their bounds or culling changed, or
 //!   went this frame; built anew from every mesh when the lamp shadows are switched on.
-//! - Only the game's lamps (a slot in `HoldLightShadowMaps`) get candidates; the
-//!   flashlight and the menu scenes' lights keep Bevy's search.
+//! - Serves the game's slotted lamps (`HoldLightShadowMaps`) and active shadowed player /
+//!   co-op flashlights (`PlayerFlashlight`, `PeerFlashlight`, #6218); menu scenes' lights
+//!   keep Bevy's search.
+//! - Grass (`grass::GrassChunk`, a caster under Physical lighting) is not filed: it casts
+//!   for the sun and the moon only. Its `NvfDirectionalShadowOnly` keeps it out of Bevy's
+//!   search too (the flashlight, the grid off) [design, #6075].
 //! - Test aid `NVF_LIGHT_SHADOW_CASTER_GRID=0`: no grid; Bevy searches every caster, as
 //!   before 2026-11-18.
 
@@ -30,7 +34,8 @@ use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::light_shadows::LightShadows;
+use crate::flashlight::{PeerFlashlight, PlayerFlashlight};
+use crate::light_shadows::{LightShadows, LightShadowsIdle};
 
 /// A grid cell's side, game units (about 15 m) [engineering choice: a lamp's light (300 to
 /// 1,000 units) reaches a few cells each way; a cell of a town holds some hundreds of meshes].
@@ -148,6 +153,25 @@ pub fn take_grid_counts() -> (u64, u64, u64, u64) {
     (SERVED.swap(0, Relaxed), CANDIDATES.swap(0, Relaxed), FILED.load(Relaxed), EVERYWHERE.load(Relaxed))
 }
 
+type FlashlightFilter = Or<(With<PlayerFlashlight>, With<PeerFlashlight>)>;
+
+/// Whether any player or co-op flashlight currently has shadow maps enabled (#6218).
+fn has_shadowed_flashlight(flashlights: &Query<(Option<&PointLight>, Option<&SpotLight>), FlashlightFilter>) -> bool {
+    flashlights.iter().any(|(p, s)| p.is_some_and(|l| l.shadow_maps_enabled) || s.is_some_and(|l| l.shadow_maps_enabled))
+}
+
+/// Run the caster grid whenever lamp shadows are live, a shadowed player/co-op flashlight
+/// exists, or stale candidates remain to clear (#6218). Unshadowed flashlights never wake
+/// or build the grid.
+fn casters_needed(
+    settings: Res<LightShadows>,
+    idle: Res<LightShadowsIdle>,
+    flashlights: Query<(Option<&PointLight>, Option<&SpotLight>), FlashlightFilter>,
+    out: Res<NvfShadowCasterCandidates>,
+) -> bool {
+    crate::light_shadows::live(settings, idle) || has_shadowed_flashlight(&flashlights) || !out.lights.is_empty()
+}
+
 pub struct LightShadowCastersPlugin;
 
 impl Plugin for LightShadowCastersPlugin {
@@ -159,16 +183,22 @@ impl Plugin for LightShadowCastersPlugin {
                 .after(TransformSystems::Propagate)
                 .after(VisibilitySystems::CalculateBounds)
                 .before(SimulationLightSystems::CheckLightVisibility)
-                // With the row Off it does not run (after it is switched off, it empties
-                // the candidates once: bevy_light then culls as upstream).
-                .run_if(crate::light_shadows::live),
+                // Runs while lamp shadows are active or a flashlight is spawned (and once
+                // after both turn off to clear candidates so bevy_light culls as upstream).
+                .run_if(casters_needed),
         );
     }
 }
 
 type Meshes<'a> = (Entity, &'a GlobalTransform, Option<&'a Aabb>, Has<NoFrustumCulling>);
 
-type ChangedMeshes = (With<Mesh3d>, Or<(Changed<GlobalTransform>, Changed<Aabb>, Added<NoFrustumCulling>)>);
+type ChangedMeshes = (
+    With<Mesh3d>,
+    Without<crate::grass::GrassChunk>,
+    Or<(Changed<GlobalTransform>, Changed<Aabb>, Added<NoFrustumCulling>)>,
+);
+
+type FlashlightLights<'a> = (Entity, &'a GlobalTransform, Option<&'a PointLight>, Option<&'a SpotLight>);
 
 /// A mesh's bounds' centre and bounding radius in the world, and whether it is bounded
 /// (culled by its bounds).
@@ -190,12 +220,17 @@ fn caster_candidates(
     hold: Res<HoldLightShadowMaps>,
     mut out: ResMut<NvfShadowCasterCandidates>,
     mut grid: Local<Option<CasterGrid>>,
-    all: Query<Meshes, With<Mesh3d>>,
+    all: Query<Meshes, (With<Mesh3d>, Without<crate::grass::GrassChunk>)>,
     changed: Query<Meshes, ChangedMeshes>,
     (mut gone, mut unbounded, mut culled): (RemovedComponents<Mesh3d>, RemovedComponents<Aabb>, RemovedComponents<NoFrustumCulling>),
     lights: Query<(&GlobalTransform, Option<&PointLight>, Option<&SpotLight>)>,
+    flashlights: Query<FlashlightLights, FlashlightFilter>,
 ) {
-    if settings.choice == 0 || !grid_on() {
+    let shadowed_flashlight = flashlights
+        .iter()
+        .any(|(_, _, p, s)| p.is_some_and(|l| l.shadow_maps_enabled) || s.is_some_and(|l| l.shadow_maps_enabled));
+    let want_grid = (settings.choice != 0 || shadowed_flashlight) && grid_on();
+    if !want_grid {
         // Off: no grid; switched on again it is built anew.
         *grid = None;
         if !out.lights.is_empty() {
@@ -240,13 +275,35 @@ fn caster_candidates(
     // the slots (a few dozen), not by going over every entity with a place.
     let out = &mut *out;
     out.lights.clear();
-    // (The far texture's lamps too: left out until 2026-11-25, they fell back to the search
-    // of every caster on each draw.)
-    for &e in hold.slots.keys().chain(hold.far_slots.keys()).chain(hold.spot_slots.keys()) {
-        let Ok((t, point, spot)) = lights.get(e) else { continue };
+    if settings.choice != 0 {
+        // (The far texture's lamps too: left out until 2026-11-25, they fell back to the search
+        // of every caster on each draw.)
+        for &e in hold.slots.keys().chain(hold.far_slots.keys()).chain(hold.spot_slots.keys()) {
+            let Ok((t, point, spot)) = lights.get(e) else { continue };
+            let (on, range) = match (point, spot) {
+                (Some(p), _) if hold.slots.contains_key(&e) || hold.far_slots.contains_key(&e) => (p.shadow_maps_enabled, p.range),
+                (None, Some(s)) if hold.spot_slots.contains_key(&e) => (s.shadow_maps_enabled, s.range),
+                _ => continue,
+            };
+            if !on {
+                continue;
+            }
+            let mut list = Vec::new();
+            grid.candidates(t.translation(), range, &mut list);
+            SERVED.fetch_add(1, Relaxed);
+            CANDIDATES.fetch_add(list.len() as u64, Relaxed);
+            out.lights.insert(e, list);
+        }
+    }
+    // #6218: player and co-op flashlights also use the spatial caster grid so Bevy does not
+    // scan every loaded world caster against the flashlight frustum(s) every frame.
+    for (e, t, point, spot) in &flashlights {
+        if out.lights.contains_key(&e) {
+            continue;
+        }
         let (on, range) = match (point, spot) {
-            (Some(p), _) if hold.slots.contains_key(&e) || hold.far_slots.contains_key(&e) => (p.shadow_maps_enabled, p.range),
-            (None, Some(s)) if hold.spot_slots.contains_key(&e) => (s.shadow_maps_enabled, s.range),
+            (Some(p), _) => (p.shadow_maps_enabled, p.range),
+            (None, Some(s)) => (s.shadow_maps_enabled, s.range),
             _ => continue,
         };
         if !on {
@@ -333,5 +390,170 @@ mod tests {
         assert!((c - Vec3::new(102.0, 0.0, 0.0)).length() < 1e-4 && (r - 2.0 * 6f32.sqrt()).abs() < 1e-4 && b);
         assert!(!bounds(&t, Some(&aabb), true).2, "NoFrustumCulling");
         assert!(!bounds(&t, None, false).2, "no bounds");
+    }
+
+    #[test]
+    fn flashlight_gets_grid_candidates_even_with_lamp_shadows_off() {
+        let mut app = App::new();
+        app.insert_resource(LightShadows { choice: 0 });
+        app.init_resource::<LightShadowsIdle>();
+        app.init_resource::<HoldLightShadowMaps>();
+        app.init_resource::<NvfShadowCasterCandidates>();
+        app.add_systems(Update, caster_candidates.run_if(casters_needed));
+
+        let near_mesh = app
+            .world_mut()
+            .spawn((Mesh3d::default(), GlobalTransform::from_xyz(100.0, 0.0, 0.0), Aabb::from_min_max(Vec3::splat(-10.0), Vec3::splat(10.0))))
+            .id();
+        let far_mesh = app
+            .world_mut()
+            .spawn((Mesh3d::default(), GlobalTransform::from_xyz(9000.0, 0.0, 0.0), Aabb::from_min_max(Vec3::splat(-10.0), Vec3::splat(10.0))))
+            .id();
+        let flashlight = app
+            .world_mut()
+            .spawn((PlayerFlashlight, SpotLight { range: 1200.0, shadow_maps_enabled: true, ..default() }, GlobalTransform::from_xyz(0.0, 0.0, 0.0)))
+            .id();
+
+        app.update();
+        let out = app.world().resource::<NvfShadowCasterCandidates>();
+        let list = out.lights.get(&flashlight).expect("flashlight receives candidates");
+        assert!(list.contains(&near_mesh), "near caster included");
+        assert!(!list.contains(&far_mesh), "far caster excluded");
+
+        // Despawning the flashlight with ALCS off runs one wind-down pass to clear candidates.
+        app.world_mut().despawn(flashlight);
+        app.update();
+        assert!(app.world().resource::<NvfShadowCasterCandidates>().lights.is_empty());
+
+        // An unshadowed Pip-Boy light never wakes the grid when ALCS is off.
+        let unshadowed = app
+            .world_mut()
+            .spawn((PlayerFlashlight, PointLight { range: 1200.0, shadow_maps_enabled: false, ..default() }, GlobalTransform::from_xyz(0.0, 0.0, 0.0)))
+            .id();
+        app.update();
+        assert!(app.world().resource::<NvfShadowCasterCandidates>().lights.is_empty());
+        app.world_mut().despawn(unshadowed);
+    }
+
+    #[test]
+    fn grass_chunks_are_excluded_from_local_lamp_caster_candidates() {
+        let mut app = App::new();
+        app.insert_resource(LightShadows { choice: 1 });
+        let mut hold = HoldLightShadowMaps::default();
+        let lamp = app
+            .world_mut()
+            .spawn((
+                GlobalTransform::from(Transform::from_xyz(0.0, 100.0, 0.0)),
+                PointLight { shadow_maps_enabled: true, range: 600.0, ..default() },
+            ))
+            .id();
+        hold.slots.insert(lamp, 0);
+        app.insert_resource(hold);
+        app.init_resource::<NvfShadowCasterCandidates>();
+        app.add_systems(Update, caster_candidates);
+
+        let prop = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                GlobalTransform::from(Transform::from_xyz(50.0, 0.0, 0.0)),
+                Aabb::from_min_max(Vec3::splat(-20.0), Vec3::splat(20.0)),
+            ))
+            .id();
+        let grass = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                crate::grass::GrassChunk::test_stub(),
+                GlobalTransform::from(Transform::from_xyz(0.0, 0.0, 0.0)),
+                Aabb::from_min_max(Vec3::splat(-1024.0), Vec3::splat(1024.0)),
+            ))
+            .id();
+
+        // Initial grid build (`all` query).
+        app.update();
+        let out = app.world().resource::<NvfShadowCasterCandidates>();
+        let list = out.lights.get(&lamp).expect("lamp candidates populated");
+        assert!(list.contains(&prop), "normal mesh within lamp range is included");
+        assert!(!list.contains(&grass), "GrassChunk must stay out of local lamp shadow cubemaps");
+
+        // Incremental update (`changed` query) after spawning another GrassChunk.
+        let grass2 = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                crate::grass::GrassChunk::test_stub(),
+                GlobalTransform::from(Transform::from_xyz(20.0, 0.0, 20.0)),
+                Aabb::from_min_max(Vec3::splat(-1024.0), Vec3::splat(1024.0)),
+            ))
+            .id();
+        app.update();
+        let list = app.world().resource::<NvfShadowCasterCandidates>().lights.get(&lamp).unwrap();
+        assert!(list.contains(&prop));
+        assert!(!list.contains(&grass) && !list.contains(&grass2), "incremental GrassChunk updates stay excluded");
+    }
+
+    /// A prop and a grass chunk beside a light, both casters bevy_light's
+    /// `check_point_light_mesh_visibility` takes without its frustum tests
+    /// (`NoFrustumCulling`), so only which casters it may consider decides.
+    fn prop_and_grass(world: &mut World) -> (Entity, Entity) {
+        let caster = |x: f32| {
+            (
+                Mesh3d::default(),
+                InheritedVisibility::VISIBLE,
+                ViewVisibility::default(),
+                GlobalTransform::from(Transform::from_xyz(x, 0.0, 0.0)),
+                Aabb::from_min_max(Vec3::splat(-20.0), Vec3::splat(20.0)),
+                NoFrustumCulling,
+            )
+        };
+        let prop = world.spawn(caster(50.0)).id();
+        let grass = world.spawn((caster(0.0), crate::grass::GrassChunk::test_stub())).id();
+        (prop, grass)
+    }
+
+    #[test]
+    fn grass_stays_out_of_the_flashlights_shadow_map() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::light::{check_point_light_mesh_visibility, NvfShadowLightsShown};
+        // The flashlight: a shadowed spot light with no lamp slot, so no candidates; bevy_light
+        // searches every caster for it (`NvfShadowLightsShown` stands in for a camera seeing it).
+        let mut world = World::new();
+        let (prop, grass) = prop_and_grass(&mut world);
+        let flashlight = world
+            .spawn((GlobalTransform::from(Transform::from_xyz(0.0, 100.0, 0.0)), SpotLight { shadow_maps_enabled: true, range: 1400.0, ..default() }))
+            .id();
+        world.init_resource::<NvfShadowCasterCandidates>();
+        world.insert_resource(NvfShadowLightsShown { lights: [flashlight].into_iter().collect() });
+        world.run_system_once(check_point_light_mesh_visibility).unwrap();
+        let seen = &world.get::<bevy::camera::visibility::VisibleMeshEntities>(flashlight).unwrap().entities;
+        assert!(seen.contains(&prop), "a prop by the flashlight casts into its map: {seen:?}");
+        assert!(!seen.contains(&grass), "grass casts for the sun and the moon only (#6075): {seen:?}");
+    }
+
+    #[test]
+    fn grass_stays_out_of_lamp_maps_with_the_grid_off_or_listed() {
+        use bevy::camera::visibility::CubemapVisibleEntities;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::light::{check_point_light_mesh_visibility, NvfShadowLightsShown};
+        for listed in [false, true] {
+            let mut world = World::new();
+            let (prop, grass) = prop_and_grass(&mut world);
+            let lamp = world
+                .spawn((GlobalTransform::from(Transform::from_xyz(0.0, 100.0, 0.0)), PointLight { shadow_maps_enabled: true, range: 600.0, ..default() }))
+                .id();
+            // `NVF_LIGHT_SHADOW_CASTER_GRID=0` leaves the candidates empty (bevy_light's search
+            // of every caster); a list naming the grass anyway must not bring it in either.
+            let mut candidates = NvfShadowCasterCandidates::default();
+            if listed {
+                candidates.lights.insert(lamp, vec![prop, grass]);
+            }
+            world.insert_resource(candidates);
+            world.insert_resource(NvfShadowLightsShown { lights: [lamp].into_iter().collect() });
+            world.run_system_once(check_point_light_mesh_visibility).unwrap();
+            let faces = world.get::<CubemapVisibleEntities>(lamp).unwrap();
+            assert!(faces.iter().all(|f| f.entities.contains(&prop)), "listed={listed}: the prop casts on every face");
+            assert!(faces.iter().all(|f| !f.entities.contains(&grass)), "listed={listed}: grass casts into no lamp map (#6075)");
+        }
     }
 }

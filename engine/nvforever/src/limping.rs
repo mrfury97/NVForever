@@ -150,6 +150,10 @@ fn limp(
         let game = &mut rt.game;
         for (rig, mut lo) in &mut actors {
             let id = FormId(rig.reference);
+            // A corpse does not limp (#6602: dead ghouls drawn again were set limping).
+            if game.is_dead(id) {
+                continue;
+            }
             let want = LEGS.iter().any(|&c| game.is_crippled(id, c));
             // Slower on crippled legs, limping clips or not; given next frame.
             let pace = game.leg_speed_mult(id) as f32;

@@ -285,7 +285,14 @@ impl Capture {
     }
 
     /// First attempted frame has null duration. A later zero is a real sample.
-    pub fn frame_at(&mut self, t_ns: u64, main_frame: u32, duration_ns: u64, phase: Phase) -> bool {
+    pub fn frame_at(
+        &mut self,
+        t_ns: u64,
+        main_frame: u32,
+        duration_ns: u64,
+        phase: Phase,
+        codemod_ns: std::collections::BTreeMap<String, u64>,
+    ) -> bool {
         if self.shared.frozen.load(Ordering::SeqCst) {
             return false;
         }
@@ -303,6 +310,7 @@ impl Capture {
                 duration_ns,
                 phase,
                 markers,
+                codemod_ns,
             })),
             marker_attempts,
             false,

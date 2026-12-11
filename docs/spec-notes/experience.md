@@ -92,14 +92,29 @@ applies, the perk owner's conditions are evaluated on the player, entries apply 
 priority order and multiply together (Swift Learner 3 with Skilled: × 1.17). The result
 drops its fraction after rounding to thousandths (the factors are 32-bit: 1.3 is
 1.2999999523, and 100 × 1.3 must be 130) [hypothesis for the fraction; design for the
-rounding]. A loss (`RewardXP` with a negative number) is not changed [hypothesis]. Logged
-`xp: +<n> XP from <source>[ (<before> before <perk EDIDs>)]`.
+rounding]. A loss (`RewardXP` with a negative number) goes through the same factors, so
+`RewardXP -n` then `RewardXP n` nets 0 (Skilled: -1000 takes 900 and 1000 gives 900;
+Swift Learner 1: 1100 each way); the experience goes below 0 and stays there (10 XP,
+-1000 twice: -1990), nothing clamps it at 0 or at the level's total, and no level is taken
+away (level 3 at -450 XP stays level 3) [observed: observer batch o37 on
+#6977]. The player's XP tweak scales a loss
+as it does a gain [design: the pair still nets 0]; the code mods' XP hook (below) sees
+gains only. Mods rely on the pair netting 0: Practice Makes Perfect measures the player's
+XP factor on every load with `RewardXP -1000` and gives it back (#6977). Logged
+`xp: <+n|-n> XP from <source>[ (<before> before <perk EDIDs>)]`.
 
 ## 3. Levels
 
 - **What a level needs** in all: (n − 1)((n − 2)/2 · `iXPBumpBase` + `iXPBase`)
   [documented: GECK wiki]; `iXPBumpBase` 150 [observed], `iXPBase` not in the master, 200
-  by the wiki. Level 2 needs 200, 3 550, 4 1,050, 30 66,700, 50 186,200.
+  by the wiki and in the running original, where `SetNumericGameSetting` changes it (a
+  built-in default, `fnv_sim::settings`) [observed: batch o37]. Level 2 needs 200, 3 550,
+  4 1,050, 30 66,700, 50 186,200.
+- **`player.SetLevel N`** sets the experience to level N's total from the settings as they
+  are then: 550 at 3, 2,500 at 6, 7,200 at 10, 200 going down to 2, and 6,500 at 6 with
+  `iXPBase` 1000. Max Health follows the level (5 a level, up and down); no level-up menu
+  opens [observed: observer batch o37 on #6977]
+  (`functions::actor::set_level`).
 - **The cap**: `iMaxCharacterLevel`, 30 in FalloutNV.esm [observed], plus 5 for each of
   the four story add-ons in the load order (Dead Money, Honest Hearts, Old World Blues,
   Lonesome Road): 50 with all four [owner]. None of the add-ons overrides the setting or
@@ -210,7 +225,8 @@ rounding]. A loss (`RewardXP` with a negative number) is not changed [hypothesis
   level-up menu opening by itself at level 2; screenshots `xp_meter.png`,
   `xp_level_up.png`, `xp_levelup_menu.png`.
 - Synthetic tests (`crates/fnv-game/tests/experience.rs`): Swift Learner by rank, with
-  Skilled, the fraction, a loss; RewardXP through the perks; a hacked terminal's XP by
+  Skilled, the fraction, a loss; RewardXP through the perks, losses too (-n then n nets 0,
+  below 0, the level kept); SetLevel's XP up, down and with `iXPBase` changed; a hacked terminal's XP by
   class and none for a locked-out one; a disarmed mine's 5. In
   `crates/fnv-game/tests/dialogue.rs`: a skill line gives none, a Very Easy speech
   challenge 5, a Hard one nothing.
@@ -258,3 +274,10 @@ as they are until one of these comes:
 
 The same video, with an enemy still searching, would also show whether the level-up menu
 waits out [CAUTION] as the owner described (§3).
+
+
+### Code mod XP reward hook
+[design] After the experience perk and player multiplier, before rounding and
+crediting positive awards, `XpRewardInput { source: u32, base: f64 }` yields
+`XpRewardOutput { xp: f64 }` in nonnegative experience points. Source codes
+0–8 are kill, lock, terminal, mine, speech, discovery, script, repair and pickpocket.

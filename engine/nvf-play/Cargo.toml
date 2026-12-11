@@ -6,6 +6,16 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+# The library's own unit tests are left out of a plain `cargo test` in engine/ and run as a
+# check of their own (#6725), on a CI runner of their own: built beside nvf-play's and
+# nvforever's libraries on one 4-core runner, they were the engine job's critical path
+# (932 s of its 1,763 s build, cargo's timing report). The check names the features that
+# nvforever's dev-dependencies turn on in the workspace build, so the same tests compile
+# (tools/smoke/tests/test_check_lists.py keeps the list equal). An explicit `--lib`, and
+# `--all-targets` (clippy), still select them.
+test = false
+
 [dependencies]
 bevy.workspace = true
 nvf-assets.workspace = true
@@ -17,6 +27,8 @@ fnv-phys.workspace = true
 fnv-collide.workspace = true
 fnv-script.workspace = true
 fnv-game.workspace = true
+fnv-codemod = { path = "../../crates/fnv-codemod" }
+semver = "1"
 fnv-ui.workspace = true
 fnv-save.workspace = true
 infinitier_bik_decoder = { workspace = true, optional = true }
@@ -34,6 +46,8 @@ swash = "0.2.10"
 fnv-dds.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Photo Mode's camera path files (photo_path.rs); the version nvforever reads TOML with.
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
 # A new hacking game on every visit to a terminal (terminal.rs); the generator
 # fnv-game's rules already use.
 rand_core = "0.9"
@@ -82,6 +96,8 @@ test-support = []
 intro-video = ["dep:infinitier_bik_decoder"]
 
 [dev-dependencies]
+wat = "=1.263.0"
+tracing-subscriber = "0.3"
 # Arbitrary bytes against the co-op blob decoders (coop_social::wire, world_marks; #4948).
 # MIT/Apache.
 proptest = "1"

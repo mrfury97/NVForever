@@ -120,16 +120,51 @@ IsWeaponSkillType take a WEAP as its own base (`fnv_game::functions::base_of`)
 
 Center of Mass and Sniper test GetVATSValue on tab 0, query 5 with the condition actor
 values 26 (torso) and 25 / 31 (head, brain) [observed], so query 5 is Targeted Part, not
-the page's sixth entry. The query codes are therefore the GECK wiki page's order with
-Weapon Type Is moved last [hypothesis; observed: across FalloutNV.esm's 248 GetVATSValue
-conditions codes 0, 2 and 3 take a form, 4, 7, 12–14, 16 and 17 none, 5 a condition
-actor value, 6 the numbers 15 or 18, 15 a small number 1–13 like an animation type]: 0
+the page's sixth entry. The GECK wiki page names sixteen queries and gives no numbers
+[documented: GECK wiki GetVATSValue, "GetVATSValue Queries"]. The codes 0–15 are therefore
+the page's order with Weapon Type Is moved last [hypothesis; observed: across
+FalloutNV.esm's 248 GetVATSValue conditions codes 0, 2 and 3 take a form, 4, 7, 12–14, 16
+and 17 none, 5 a condition actor value, 6 the numbers 15 or 18, 15 a small number 1–13
+like an animation type; of the add-ons only Dead Money has any, two on query 5]: 0
 WeaponIs, 1 Weapon In List, 2 Target Is, 3 Target In List, 4 Target Distance, 5 Targeted
 Part, 6 VATS Action, 7 Is Success, 8 Is Critical, 9 Crit Effect Is, 10 Crit Effect In
 List, 11 Is Fatal, 12 Explode Part, 13 Dismember Part, 14 Cripple Part, 15 Weapon Type
 Is. (`fnv_game::vats`; vats-mode.md §12.) GetVATSValue answers only while VATS mode's
 shot is leaving, so Center of Mass applies to VATS mode's shots that land while it fires
 [hypothesis].
+
+The masters use two codes past the page's list. Neither is named anywhere in the GECK
+wiki snapshot:
+
+- **16, read as Is Stranger** [hypothesis; observed: FalloutNV.esm's only condition on
+  16 is on the top-level camera path MysteriousStrangerCameras (00065741), with no
+  parameter, `== 1`; no other record of the masters uses it]. NVForever answers 1 while
+  the shot belongs to a Mysterious Stranger visit, so that path is chosen for the visit
+  (vats-mode.md §19).
+- **17, not read** [observed: one condition, on the IDLE VATSPralizingPalm (000C3A12),
+  with no parameter, `== 1`]. NVForever answers 0.
+
+**Crit Effect Is / In List (9, 10).** No record of the masters uses them [observed]. Per
+the page, they are 1 when the action is a critical and its critical effect, a
+self-targeted spell, is the parameter or is in the parameter's list [documented: GECK
+wiki GetVATSValue]. NVForever takes the critical effect to be the weapon's WEAP CRDT
+Effect [documented: xEdit wbDefinitionsFNV.pas WEAP CRDT, "Effect", a SPEL;
+hypothesis: that this is the spell the page means].
+
+**VATS Action (6) values.** The page's parameter is "a VATS action, such as Attack,
+Reload, Throw Grenade" [documented: GECK wiki GetVATSValue], with no numbers.
+
+- **18, read as a kill camera outside VATS** [hypothesis; observed: FalloutNV.esm tests 6
+  with 18 on 13 camera paths. Every path whose editor ID ends in KC tests `== 1`
+  (MrHouseKC, MeleeWeaponAttackKC, DefaultHitsKC, RightIsOpenCloseKC, LeftIsOpenCloseKC,
+  CloseSlowMoCamsRifleKC02, DocuCamKillRightRifleKC02). Its twin without KC tests `== 0`
+  (DefaultHits, RightIsOpenClose, LeftIsOpenClose, CloseSlowMoCamsRifle,
+  DocuCamKillRightRifle), as does ThrownCams]. A kill camera for a kill outside VATS
+  asks with action 18, so the KC paths are chosen there and their twins in VATS.
+- **15** [observed: CPTH PlayerDeath `== 1`, IDLE VATSMeleeAttacks `!= 1`]. NVForever
+  never asks with 15; vats-mode.md §19 reads it as the player's death [hypothesis].
+- A VATS mode attack asks with action 0 [design: #6909; no record tests 0, so any value
+  other than 15 and 18 picks the same paths].
 
 ## 5. Checks
 

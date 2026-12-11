@@ -48,13 +48,14 @@ mod trace;
 
 use crate::dropped;
 use crate::player::Player;
+use crate::seamless::{StageEvent, Staged};
 use crate::sim::SimState;
 use crate::{Location, PlayData, PlayWorld, RefChanged, Travel};
 use bevy::prelude::*;
 use cells::{PhysCell, Space};
 use fnv_collide::{Iso, Motion};
 use drawn::DrawnFloors;
-use fnv_phys::{Arrival, Character, CharacterParams, Filter, Owner, PhysParams, PhysWorld, RayHit, RefPose, Stepper, WaterArea};
+use fnv_phys::{Arrival, Character, CharacterInput, CharacterParams, Filter, Owner, PhysParams, PhysWorld, RayHit, RefPose, Stepper, WaterArea};
 use fnv_sim::{FormId, World};
 use fnv_world::reach::ReachIndex;
 use fnv_world::transform::{max_diff, ref_angles, ref_rotation};
@@ -62,7 +63,7 @@ use fnv_world::{cell_of, Placement, WorldIndex, CELL_SIZE};
 use nvf_assets::GameData;
 use prepare::{ms_since, Job, ModelCache, Prepared, RefShapes, Source};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Prepared cells inserted per frame at most. Inserting one costs about a millisecond
@@ -83,6 +84,12 @@ pub struct PhysState {
     pub stepper: Stepper,
     /// The player's character, once placed.
     pub player: Option<Character>,
+    /// Where the game's own placement last put the player in this space: the start's or
+    /// the save's position once its cells are in (`crate::player`'s `place_initial`), a
+    /// travel's arrival ([`travel`]) or a seamless crossing's ([`PhysState::swap_place`]).
+    /// `None` until then: the character's position may still be a default, and the
+    /// fall-through rule waits for it (#6805).
+    pub placed_at: Option<[f32; 3]>,
     /// Characters of actors another system walks (`nvforever`'s residents), by
     /// reference: each is moved by its velocity at every fixed step, with the player.
     pub npcs: BTreeMap<u32, NpcBody>,
@@ -178,13 +185,15 @@ pub struct PhysState {
     pub stats: PhysStats,
     /// Feet before the last fixed step (the camera interpolates from it).
     pub(crate) prev_feet: [f32; 3],
-    /// The worldspace's persistent references by the grid square they stand in.
-    persistent_by_grid: HashMap<(i32, i32), Vec<u32>>,
+    /// The worldspace's persistent references by the grid square they stand in (shared
+    /// with a staged place's state in the same worldspace, [`PhysState::staged_like`]).
+    persistent_by_grid: Arc<HashMap<(i32, i32), Vec<u32>>>,
     /// The worldspace's references placed in one square whose bounds reach into others
     /// (`fnv_world::reach`, #2795): each exterior square loads them too.
     pub(crate) reach: Arc<ReachIndex>,
-    /// [`Self::reach`] of each worldspace played so far, built on the first entry.
-    reach_by_world: HashMap<u32, Arc<ReachIndex>>,
+    /// [`Self::reach`] of each worldspace played so far, built on the first entry; one
+    /// table for the current place's state and a staged place's ([`PhysState::staged_like`]).
+    reach_by_world: ReachByWorld,
     /// How many loaded cells list each placed reference ([`LoadedCell::refs`]): a
     /// reference whose bounds reach over several loaded squares is in the world once, added
     /// with the first of them and removed with the last (#2795).
@@ -193,6 +202,10 @@ pub struct PhysState {
     models: Arc<ModelCache>,
     /// Cells being prepared on the loader thread.
     loader: loader::Loader,
+    /// The arrival a staged place's cells stream around ([`PhysState::stream_ahead`],
+    /// seamless doors, #5771); `None` for the current place's state and for the place a
+    /// crossing just left until it streams around its new arrival ([`staged_ready`]).
+    staged_at: Option<[f32; 3]>,
     /// Test aid: prepares cells instead of the plugins and archives.
     #[cfg(test)]
     fake: Option<fn(&Job) -> Prepared>,
@@ -234,11 +247,23 @@ fn play_world() -> PhysWorld {
     w
 }
 
+/// The reach index of each worldspace played so far ([`PhysState::set_world`]), shared by
+/// the current place's state and a staged place's (seamless doors, #5771).
+type ReachByWorld = Arc<Mutex<HashMap<u32, Arc<ReachIndex>>>>;
+
 impl Default for PhysState {
     fn default() -> Self {
+        PhysState::with_world(play_world())
+    }
+}
+
+impl PhysState {
+    /// A state around physics world `world`: nothing loaded, no worldspace set.
+    fn with_world(world: PhysWorld) -> PhysState {
         PhysState {
             travel_serial: 0,
-            world: play_world(),
+            placed_at: None,
+            world,
             stepper: Stepper::default(),
             player: None,
             npcs: BTreeMap::new(),
@@ -272,12 +297,13 @@ impl Default for PhysState {
             left: HashMap::new(),
             stats: PhysStats::default(),
             prev_feet: [0.0; 3],
-            persistent_by_grid: HashMap::new(),
+            persistent_by_grid: Arc::default(),
             reach: Arc::default(),
-            reach_by_world: HashMap::new(),
+            reach_by_world: Arc::default(),
             held: HashMap::new(),
             models: Arc::default(),
             loader: loader::Loader::default(),
+            staged_at: None,
             #[cfg(test)]
             fake: None,
         }
@@ -417,6 +443,8 @@ pub enum NpcSpotRefused {
 /// the border is not known until that square is in].
 const NPC_SPOT_MARGIN: f32 = 256.0;
 
+pub(crate) mod itr_contacts;
+
 /// Shared actor slope limit [design, #2511; physics.md §6.4.1/§6.9]: below the cone
 /// face's angle so thin walls higher than the step height block actors too.
 pub use fnv_phys::character::ACTOR_MAX_SLOPE_DEG as NPC_MAX_SLOPE_DEG;
@@ -490,6 +518,11 @@ pub struct CreatedBody {
 /// lifted onto it ([`PhysState::lift_onto_support`]), game units [design: twice the
 /// terrain's shell].
 pub const LIFT_ONTO_SUPPORT_MOST: f32 = 7.0;
+
+/// How far a dropped item's box is kept from a wall between it and where it was dropped
+/// from ([`PhysState::pull_back_from_wall`]), game units [design, #6804: past a mesh's
+/// contact shell].
+pub const DROP_WALL_CLEARANCE: f32 = 2.0;
 
 /// Seconds after its collision was added at which a moving dynamic created reference's
 /// pose is logged, so a log shows where it went.
@@ -684,6 +717,20 @@ pub struct PhysStats {
     pub loaded_inline: usize,
 }
 
+impl PhysStats {
+    /// Add `o`'s totals: a staged place's, once the player is there (seamless doors, #5771).
+    fn absorb(&mut self, o: PhysStats) {
+        self.cells_loaded += o.cells_loaded;
+        self.load_ms += o.load_ms;
+        for (what, n) in o.counts {
+            *self.counts.entry(what).or_default() += n;
+        }
+        self.times.add(&o.times);
+        self.worst_frame_ms = self.worst_frame_ms.max(o.worst_frame_ms);
+        self.loaded_inline += o.loaded_inline;
+    }
+}
+
 /// Milliseconds per part of loading cells.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LoadTimes {
@@ -782,14 +829,14 @@ impl PhysState {
     ///
     /// The first time a worldspace is played its reach index is built
     /// (`fnv_world::reach::ReachIndex`: every placed reference of its exterior cells read
-    /// once, #2795) and kept for the session. What that costs in time and memory is
-    /// [hypothesis: tens to hundreds of milliseconds for WastelandNV, not measured yet]; the
-    /// log line below says.
+    /// once, #2795) and kept for the session, in one table with a staged place's state
+    /// (seamless doors, #5771). What that costs in time and memory is [hypothesis: tens to
+    /// hundreds of milliseconds for WastelandNV, not measured yet]; the log line below says.
     pub fn set_world(&mut self, d: &PlayData, world: u32) {
         self.worldspace = world;
-        self.persistent_by_grid.clear();
-        self.reach = match self.reach_by_world.get(&world) {
-            Some(r) => r.clone(),
+        let known = self.reach_by_world.lock().unwrap_or_else(|e| e.into_inner()).get(&world).cloned();
+        self.reach = match known {
+            Some(r) => r,
             None => {
                 let t = Instant::now();
                 let r = Arc::new(ReachIndex::build(d.lo, d.schema, d.index, world));
@@ -799,7 +846,7 @@ impl PhysState {
                     r.entries(),
                     ms_since(t)
                 );
-                self.reach_by_world.insert(world, r.clone());
+                self.reach_by_world.lock().unwrap_or_else(|e| e.into_inner()).insert(world, r.clone());
                 r
             }
         };
@@ -819,13 +866,15 @@ impl PhysState {
                 w.default_water_height
             );
         }
+        let mut by_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         if let Some(pc) = ws.and_then(|w| w.persistent_cell).and_then(|c| d.index.cells.get(&c)) {
             for &r in &pc.refs {
                 if let Some(p) = d.index.placement(d.lo, d.schema, r) {
-                    self.persistent_by_grid.entry(cell_of(p.position[0], p.position[1])).or_default().push(r);
+                    by_grid.entry(cell_of(p.position[0], p.position[1])).or_default().push(r);
                 }
             }
         }
+        self.persistent_by_grid = Arc::new(by_grid);
     }
 
     /// The cell the player stands in at `feet`.
@@ -1130,10 +1179,10 @@ impl PhysState {
         #[cfg(test)]
         if let Some(fake) = self.fake {
             let job = Job { models: self.fake_models(), ..job };
-            return Box::new(move || fake(&job));
+            return Box::new(move || prepare::guarded_cell(cell, || fake(&job)));
         }
         let src = self.source(ctx);
-        Box::new(move || prepare::cell(&src, &job))
+        Box::new(move || prepare::guarded_cell(cell, || prepare::cell(&src, &job)))
     }
 
     /// Load one cell now, on this thread: terrain, then its references' collision by
@@ -1145,6 +1194,23 @@ impl PhysState {
         self.loader.cancel(cell);
         let p = self.work(ctx, cell)();
         self.insert(ctx, p);
+    }
+
+    /// Prepare the centre and neighboring arrival cells concurrently [design].
+    /// Travel has reset the old cells and pending requests before calling this.
+    fn load_arrival(&mut self, ctx: &LoadCtx, feet: [f32; 3]) {
+        let centre = self.cell_at(feet);
+        let PhysCell::Exterior(cx, cy) = centre else {
+            self.load(ctx, centre);
+            return;
+        };
+        let start = Instant::now();
+        let work = cells::wanted((cx, cy)).into_iter().map(|(x, y)| self.work(ctx, PhysCell::Exterior(x, y))).collect();
+        let ready = prepare::arrival(work);
+        for cell in ready {
+            self.insert(ctx, cell);
+        }
+        debug!("physics: prepared and installed arrival collision in {:.1} ms", ms_since(start));
     }
 
     /// Put a prepared cell into the world: water, terrain, then its references in the
@@ -1710,12 +1776,58 @@ impl PhysState {
             joined.map_or_else(String::new, |(n, _)| format!(": the model's {n} dynamic bodies joined into one"))
         );
         if dynamic {
+            if let Some(from) = s.dropped_from {
+                self.pull_back_from_wall(id, from);
+            }
             self.lift_onto_support(id);
             self.lift_out_of_terrain(id);
         }
         let added_at = self.world.stepped_secs();
         self.created.insert(id, CreatedBody { local, dynamic, start: s.pos, added_at, settled: false, marks: 0, rested_at: None, sank: false });
         self.bump_ref_cell_or_created();
+        true
+    }
+
+    /// A dropped item still where the drop put it ([`fnv_sim::world::RefState::dropped_from`]) is
+    /// pulled back towards the point it was dropped from when something fixed stands
+    /// between them or within its own reach beyond its middle, until its box clears that
+    /// by [`DROP_WALL_CLEARANCE`] (at most back to that point). A drop goes
+    /// `fnv_sim::world::DROP_AHEAD` in front of its holder with no look at what is there,
+    /// so a holder facing a wall put the item into the wall or behind it, and an interior
+    /// has nothing under the far side of its walls: the item fell out of the world, was
+    /// put back there and fell again [observed: smoke interior-drop-against-wall,
+    /// BisonSteve01, before this; players' logs, #6804]. The ray runs level at the
+    /// item's middle height, ignoring actors, loose bodies and the layers a character
+    /// passes through. Whether it moved.
+    pub(crate) fn pull_back_from_wall(&mut self, id: u32, from: [f32; 3]) -> bool {
+        let Some((lo, hi)) = self.world.ref_collision_box(id) else { return false };
+        let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+        let (dx, dy) = (mid[0] - from[0], mid[1] - from[1]);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.01 {
+            return false;
+        }
+        let dir = [dx / len, dy / len, 0.0];
+        // How far the box reaches past its middle along the way.
+        let reach = ((hi[0] - lo[0]) * dir[0].abs() + (hi[1] - lo[1]) * dir[1].abs()) / 2.0;
+        let filter = Filter { exclude: vec![fnv_phys::Key::Ref(id)], no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+        let Some(hit) = self.ray([from[0], from[1], mid[2]], dir, len + reach + DROP_WALL_CLEARANCE, filter) else { return false };
+        let to = (hit.distance - hit.shell - DROP_WALL_CLEARANCE - reach).clamp(0.0, len);
+        let back = len - to;
+        if back < 0.01 {
+            return false;
+        }
+        self.world.shift_ref(id, [-dir[0] * back, -dir[1] * back, 0.0]);
+        info!(
+            "collision of dropped 0x{id:08X} pulled back {back:.1} units towards where it was dropped from ({:.1}, {:.1}): {} stands {:.1} units along the way, at ({:.1}, {:.1}, {:.1})",
+            from[0],
+            from[1],
+            trace::owner_name(Some(hit.owner)),
+            hit.distance,
+            hit.point[0],
+            hit.point[1],
+            hit.point[2]
+        );
         true
     }
 
@@ -1783,6 +1895,8 @@ impl PhysState {
             if dist > 0.01 || max_diff(&ref_rotation(s.rot), &rot) > 1e-4 {
                 s.pos = pos;
                 s.rot = ref_angles(&rot);
+                // Moved from where the drop put it: its way from the holder was checked.
+                s.dropped_from = None;
                 // Outdoors the reference is in the grid cell containing it (as an actor
                 // is after a teleport into a worldspace [observed, simulation.md §5]).
                 let world = s.cell.and_then(|c| index.cells.get(&c.0)).and_then(|c| c.world);
@@ -2090,6 +2204,21 @@ impl PhysState {
     /// loader (nearest first), load the cell under `feet` now if it is not in, and insert
     /// up to `budget` prepared cells, in request order.
     pub fn stream(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize) {
+        self.stream_cells(ctx, feet, budget, true);
+    }
+
+    /// [`PhysState::stream`] for a seamless door's staged place (#5771), around its arrival
+    /// `at`: nobody stands there yet, so the cell under it comes from the loader thread
+    /// like the rest rather than being prepared on this one (3–60 ms a cell,
+    /// [`CELLS_PER_FRAME`]) [design, #5771]. [`staged_ready`] asks for this arrival.
+    pub fn stream_ahead(&mut self, ctx: &LoadCtx, at: [f32; 3], budget: usize) {
+        self.staged_at = Some(at);
+        self.stream_cells(ctx, at, budget, false);
+    }
+
+    /// [`PhysState::stream`]; the cell under `feet` is loaded on this thread when it is not
+    /// in only with `underfoot_now`.
+    fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, underfoot_now: bool) {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
         let plan = cells::plan(self.space, &known, feet);
@@ -2098,14 +2227,14 @@ impl PhysState {
         }
         let own = self.cell_at(feet);
         for c in plan.load {
-            if c != own {
+            if c != own || !underfoot_now {
                 let work = self.work(ctx, c);
                 if !self.loader.request(c, work) {
                     self.load(ctx, c);
                 }
             }
         }
-        if !self.cells.contains_key(&own) {
+        if underfoot_now && !self.cells.contains_key(&own) {
             // The start, or the loader fell behind the player: never let the player stand
             // where there is no collision yet.
             if self.player.is_some() {
@@ -2144,6 +2273,8 @@ impl PhysState {
                 let mut ch = self.world.add_character(0, CharacterParams::default(), at);
                 ch.hold_when_stuck_same_input = true;
                 ch.hold_when_idle_static = true;
+                // Freed when pinned by the feet under an overhanging edge (#6935).
+                ch.free_when_pinned = true;
                 self.player = Some(ch);
             }
         }
@@ -2181,6 +2312,8 @@ impl PhysState {
                 let mut ch = self.world.add_character(0, params, a.feet);
                 ch.hold_when_stuck_same_input = true;
                 ch.hold_when_idle_static = true;
+                // Freed when pinned by the feet under an overhanging edge (#6935).
+                ch.free_when_pinned = true;
                 self.player = Some(ch);
             }
         }
@@ -2188,6 +2321,177 @@ impl PhysState {
         self.prev_feet = a.feet;
         self.stepper = Stepper::default();
         a
+    }
+}
+
+/// The staged place's physics (seamless doors, #5771; docs/design/seamless-doors.md): a
+/// second [`PhysState`], with a rapier world, loader thread and cells of its own, for the
+/// place beyond the door `crate::seamless::Staged` names. Made on
+/// `StageEvent::Stage` ([`PhysState::staged_like`]), streamed ([`stream_staged`]) and
+/// stepped ([`step_staged`]) beside the current place; a crossing swaps the two
+/// ([`PhysState::swap_place`]). Each place has a world of its own, so nothing in the
+/// current world is marked by place [design, #5771]. `None` while nothing is staged:
+/// always with the `seamless-doors` row off.
+#[derive(Resource, Default)]
+pub struct StagedPhys(pub Option<Box<PhysState>>);
+
+/// Where a seamless crossing puts the player in the staged place ([`PhysState::swap_place`]):
+/// the door's XTEL, as door travel puts the player down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwapArrival {
+    /// Feet in the staged place, game space.
+    pub feet: [f32; 3],
+    /// Compass heading there, degrees (the view's: the caller turns `crate::player::Player`).
+    pub heading_deg: f32,
+}
+
+/// Whether the staged place's physics is ready for the player to arrive at `arrival`
+/// (seamless doors, #5771): every cell door travel loads around an arrival before it puts
+/// the player down is in ([`PhysState::ready_around`], as [`travel`] loads them), and the
+/// staged place streams around this arrival ([`PhysState::stream_ahead`]): one staged for
+/// an earlier door, streamed around that door's arrival, is never ready for a new one
+/// [design, #5771]. False with nothing staged.
+pub fn staged_ready(staged: &StagedPhys, arrival: [f32; 3]) -> bool {
+    staged.0.as_deref().is_some_and(|s| s.staged_at.is_none_or(|at| at == arrival) && s.ready_around(arrival))
+}
+
+/// A place for logs.
+fn place_name(l: Location) -> String {
+    match l.interior {
+        Some(c) => format!("interior {c:08X}"),
+        None => format!("worldspace {:08X}", l.world),
+    }
+}
+
+/// Whether `a` and `b` are the same place: the same interior, or outdoors the same
+/// worldspace (inside an interior the worldspace is only the one last walked in).
+fn same_place(a: Location, b: Location) -> bool {
+    match (a.interior, b.interior) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a.world == b.world,
+        _ => false,
+    }
+}
+
+impl PhysState {
+    /// The place this state holds: its worldspace, and its interior when it is one.
+    pub fn location(&self) -> Location {
+        let interior = match self.space {
+            Space::Interior(id) => Some(id),
+            Space::Exterior => None,
+        };
+        Location { world: self.worldspace, interior }
+    }
+
+    /// A state for place `to`, the staged place of a seamless door (#5771): a rapier world
+    /// with this one's step and hit-volume representation, a loader thread and cells of its
+    /// own (loaded as [`PhysState::stream_ahead`] asks), and this one's collision per model,
+    /// reach indexes and destruction models: a model is read once for both places
+    /// ([`ModelCache`]), a worldspace indexed once ([`PhysState::set_world`]), and a
+    /// destroyed reference's cell loads its destruction model as door travel would load it.
+    /// Into an interior, or outdoors in this state's worldspace, it keeps this state's
+    /// worldspace and shares its persistent references' squares (inside an interior the
+    /// worldspace stays the one last walked in, as door travel keeps it); outdoors in another
+    /// it reads them as door travel does [design, #5771].
+    pub fn staged_like(&self, d: &PlayData, to: Location) -> PhysState {
+        let mut world = PhysWorld::new(self.world.params);
+        world.set_standalone_hit_volumes(self.world.standalone_hit_volumes());
+        let mut s = PhysState {
+            models: self.models.clone(),
+            reach_by_world: self.reach_by_world.clone(),
+            destruction_models: self.destruction_models.clone(),
+            sneak_bounding_box_fix: self.sneak_bounding_box_fix,
+            #[cfg(test)]
+            fake: self.fake,
+            ..PhysState::with_world(world)
+        };
+        if to.interior.is_some() || to.world == self.worldspace {
+            s.worldspace = self.worldspace;
+            s.persistent_by_grid = self.persistent_by_grid.clone();
+            s.reach = self.reach.clone();
+        } else {
+            s.set_world(d, to.world);
+        }
+        s.space = match to.interior {
+            Some(id) => Space::Interior(id),
+            None => Space::Exterior,
+        };
+        s
+    }
+
+    /// Whether reference `id` is this state's to keep in line with the simulation: a
+    /// placed one its loaded cells list, or a dropped item, which goes to the place whose
+    /// loaded cell it stands in ([`PhysState::sync_ref`]).
+    fn holds(&self, id: u32) -> bool {
+        FormId(id).is_dynamic() || self.ref_cell.contains_key(&id)
+    }
+
+    /// Nothing to do with destruction models `want`: none wanted, none built.
+    fn destruction_idle(&self, want: &HashMap<u32, String>) -> bool {
+        want.is_empty() && self.destruction_models.is_empty() && self.built_models.is_empty()
+    }
+
+    /// Cross into the staged place (seamless doors, #5771): this state and `staged` swap, so
+    /// this one holds the place the player arrives in and `staged` the place left, which
+    /// stays loaded as the staged place (going back loads nothing). The player's character
+    /// is handed over ([`PhysWorld::move_character_to`]) and put down at `a.feet` by door
+    /// travel's arrival rule ([`PhysState::arrive_player`]), standing still. The place left
+    /// loses its actors' characters, as [`PhysState::reset`] takes them away but without
+    /// unloading its cells, and their hit volumes, which `crate::hitvol` keeps for the current
+    /// place only: its actors go on by the navmesh. A body the player's grab held stays there,
+    /// let go (`crate::grab` finds its grip gone). What goes with the player and the session
+    /// stays with this state: the step clock (nothing drawn between steps jumps), the body's
+    /// drawn lift and sink, the actors' measured sizes, the sneak setting and the running
+    /// totals (the arrival place's added). Returns where the player's feet rest. Furniture
+    /// holding the player is the caller's to let go (`crate::furniture::PlayerSeat::travelled`)
+    /// [design, #5771].
+    pub fn swap_place(&mut self, staged: &mut PhysState, a: SwapArrival) -> [f32; 3] {
+        std::mem::swap(self, staged);
+        std::mem::swap(&mut self.stepper, &mut staged.stepper);
+        std::mem::swap(&mut self.player_sink, &mut staged.player_sink);
+        std::mem::swap(&mut self.player_lift, &mut staged.player_lift);
+        std::mem::swap(&mut self.actor_heights, &mut staged.actor_heights);
+        std::mem::swap(&mut self.actor_block_radii, &mut staged.actor_block_radii);
+        std::mem::swap(&mut self.sneak_bounding_box_fix, &mut staged.sneak_bounding_box_fix);
+        std::mem::swap(&mut self.stats, &mut staged.stats);
+        self.stats.absorb(std::mem::take(&mut staged.stats));
+        // The references are another place's: readers that look again when these change
+        // (`crate::mines`, nvforever's `wrecks.rs`, the local map) must see a change.
+        self.ref_cell_or_created_rev = self.ref_cell_or_created_rev.max(staged.ref_cell_or_created_rev).wrapping_add(1);
+        self.refs_built = self.refs_built.max(staged.refs_built) + 1;
+        if let Some(c) = staged.player.take() {
+            self.player = Some(self.world.move_character_to(&mut staged.world, c, a.feet, [0.0; 3]));
+        }
+        // The arrival rule starts the step clock again, as door travel does; this one stays.
+        let clock = self.stepper;
+        let how = match self.arrive_player(a.feet).support {
+            Some(h) => format!("put down by the arrival rule, floor z {:.2} (shell {:.2})", h.point[2], h.shell),
+            None => "put down by the arrival rule, no floor found".to_string(),
+        };
+        self.stepper = clock;
+        self.placed_at = self.player.as_ref().map(|c| c.feet);
+        for id in staged.npcs.keys().copied().collect::<Vec<_>>() {
+            staged.remove_npc(id);
+        }
+        staged.standing.clear();
+        staged.left.clear();
+        for id in staged.world.actor_volumes().collect::<Vec<_>>() {
+            staged.world.remove_actor_volume(id);
+        }
+        staged.world.release_grip(None);
+        (self.staged_at, staged.staged_at) = (None, None);
+        let feet = self.player.as_ref().map_or(a.feet, |c| c.feet);
+        info!(
+            "physics: places swapped: the player {how} at ({:.0}, {:.0}, {:.2}), heading {:.0}, in {}; {} left with {} cells loaded",
+            feet[0],
+            feet[1],
+            feet[2],
+            a.heading_deg,
+            place_name(self.location()),
+            place_name(staged.location()),
+            staged.cells.len()
+        );
+        feet
     }
 }
 
@@ -2215,12 +2519,17 @@ impl Plugin for PhysPlugin {
             app.insert_resource(t);
         }
         app.init_resource::<PhysState>()
+            .init_resource::<StagedPhys>()
             .init_resource::<ObjectPoses>()
             .init_resource::<FrameTimes>()
             .add_systems(Startup, init_phys)
             .add_systems(Last, (frame_times, report).chain())
             .add_message::<crate::RefRepose>()
-            .add_systems(Update, (travel, ref_changed, destruction_models, stream, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics))
+            .add_message::<StageEvent>()
+            .add_systems(
+                Update,
+                (stage_events, travel, ref_changed, destruction_models, stream, stream_staged, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
+            )
             .add_systems(PostUpdate, trace::trace);
         // The physics rate, the slow clock's pace and the cost guard (`crate::phys_rate`).
         crate::phys_rate::setup(app);
@@ -2316,18 +2625,12 @@ fn travel(
     // The memory before the cells come in (#5687: a game ran out of memory a second after a
     // travel; `crate::mem_status`).
     info!("travel: memory before it: {}", crate::mem_status::MemNow::read());
-    let centre = phys.cell_at(t.feet);
-    let around: Vec<PhysCell> = match centre {
-        PhysCell::Exterior(cx, cy) => cells::wanted((cx, cy)).into_iter().map(|(x, y)| PhysCell::Exterior(x, y)).collect(),
-        c => vec![c],
-    };
-    for cell in around {
-        phys.load(&ctx, cell);
-    }
+    phys.load_arrival(&ctx, t.feet);
     let hit = phys.arrive_player(t.feet).support;
     let feet = phys.player.as_ref().map_or(t.feet, |c| c.feet);
     player.feet = feet;
     player.placed = Some(feet);
+    phys.placed_at = Some(feet);
     phys.travel_serial = phys.travel_serial.wrapping_add(1);
     player.heading = t.heading_deg.to_radians();
     if let Some(p) = t.pitch_deg {
@@ -2394,25 +2697,40 @@ fn ref_changed(
     d: Res<PlayWorld>,
     (sim, time): (Res<SimState>, Res<Time>),
     data: Option<Res<GameData>>,
-    mut phys: ResMut<PhysState>,
+    (mut phys, mut staged): (ResMut<PhysState>, ResMut<StagedPhys>),
 ) {
     let mut ids: Vec<u32> = msgs.read().map(|m| m.form_id).collect();
     if let Some(broken) = broken.as_deref() {
         ids.extend(broken_seen.read(broken).filter_map(|b| b.dropped).map(|r| r.0));
     }
     let moved: BTreeSet<u32> = repose.read().map(|m| m.form_id).collect();
-    if ids.is_empty() && moved.is_empty() && phys.repose_pending.is_empty() {
+    let staged = staged.0.as_deref_mut();
+    if ids.is_empty() && moved.is_empty() && phys.repose_pending.is_empty() && staged.as_ref().is_none_or(|s| s.repose_pending.is_empty()) {
         return;
     }
     let now = time.elapsed_secs_f64();
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
-    for id in ids {
+    for &id in &ids {
         phys.sync_ref(&ctx, id);
     }
-    for id in moved {
+    for &id in &moved {
         phys.repose_ref(&ctx, id, now);
     }
     phys.flush_reposes(&ctx, now);
+    // The staged place's too (seamless doors, #5771): the references its cells hold.
+    if let Some(s) = staged {
+        for id in ids {
+            if s.holds(id) {
+                s.sync_ref(&ctx, id);
+            }
+        }
+        for id in moved {
+            if s.holds(id) {
+                s.repose_ref(&ctx, id, now);
+            }
+        }
+        s.flush_reposes(&ctx, now);
+    }
 }
 
 /// How often the game's destruction models are looked at, seconds [design: as nvforever's
@@ -2427,7 +2745,7 @@ fn destruction_models(
     d: Res<PlayWorld>,
     sim: Res<SimState>,
     data: Option<Res<GameData>>,
-    mut phys: ResMut<PhysState>,
+    (mut phys, mut staged): (ResMut<PhysState>, ResMut<StagedPhys>),
 ) {
     *wait -= time.delta_secs();
     if *wait > 0.0 {
@@ -2436,10 +2754,15 @@ fn destruction_models(
     *wait = DESTRUCTION_LOOK_EVERY;
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     let want: HashMap<u32, String> = game.damaged_refs().filter_map(|r| game.destruction_model(r).map(|m| (r.0, m.to_string()))).collect();
-    if want.is_empty() && phys.destruction_models.is_empty() && phys.built_models.is_empty() {
+    let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
+    // The staged place's references too (seamless doors, #5771): its cells hold what door
+    // travel would load there.
+    if let Some(s) = staged.0.as_deref_mut().filter(|s| !s.destruction_idle(&want)) {
+        s.set_destruction_models(&ctx, want.clone());
+    }
+    if phys.destruction_idle(&want) {
         return;
     }
-    let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     phys.set_destruction_models(&ctx, want);
 }
 
@@ -2501,6 +2824,144 @@ fn stream(
     if playing && ms > phys.stats.worst_frame_ms {
         phys.stats.worst_frame_ms = ms;
         debug!("physics streaming took {ms:.1} ms this frame on the main thread (the longest so far)");
+    }
+}
+
+/// The staged place's physics follows the staging (seamless doors, #5771): a
+/// [`StageEvent::Stage`] makes it for the door's place ([`PhysState::staged_like`]; one
+/// staged for that place already keeps its cells); `Restaged` keeps it, the place a
+/// crossing just left ([`PhysState::swap_place`]); `Release`, and any door travel, drop it
+/// ([`release_staged`]). A door into the place the player is in stages nothing: two
+/// worlds would hold, and write back, the same references. Before [`travel`].
+fn stage_events(
+    mut events: MessageReader<StageEvent>,
+    mut travels: MessageReader<Travel>,
+    d: Res<PlayWorld>,
+    location: Res<Location>,
+    phys: Res<PhysState>,
+    mut staged: ResMut<StagedPhys>,
+) {
+    for e in events.read() {
+        match *e {
+            StageEvent::Stage(link) => {
+                if staged.0.as_ref().is_some_and(|s| same_place(s.location(), link.dest)) {
+                    continue;
+                }
+                release_staged(&mut staged);
+                if same_place(link.dest, *location) {
+                    info!("physics: nothing staged for door 0x{:08X}: it leads into {}, where the player is", link.door, place_name(link.dest));
+                    continue;
+                }
+                staged.0 = Some(Box::new(phys.staged_like(&d, link.dest)));
+                debug!("physics: staging {} for door 0x{:08X}", place_name(link.dest), link.door);
+            }
+            StageEvent::Restaged(_) => {}
+            StageEvent::Release { .. } => release_staged(&mut staged),
+        }
+    }
+    if travels.read().last().is_some() {
+        release_staged(&mut staged);
+    }
+}
+
+/// Drop the staged place's physics: its loader's requests are cancelled and the state is
+/// freed on a thread of its own, so that freeing a world's bodies, shapes and tables never
+/// lands on a frame [design, #5771]. (If no thread can be made, it is freed here.)
+fn release_staged(staged: &mut StagedPhys) {
+    let Some(mut p) = staged.0.take() else { return };
+    p.loader.clear();
+    debug!("physics: staged {} released with {} cells loaded", place_name(p.location()), p.cells.len());
+    let _ = std::thread::Builder::new().name("nvf-phys-release".into()).spawn(move || drop(p));
+}
+
+/// Keep the staged place's cells loaded around its arrival (seamless doors, #5771):
+/// [`PhysState::stream_ahead`], inserting a prepared cell a frame at most
+/// ([`CELLS_PER_FRAME`], the current place's own budget), for as long as a place is staged
+/// (the row turned off releases it, but not before a crossing under way, which waits for
+/// this, has finished). Not while the staged door leads elsewhere than the staged place (it
+/// would load the wrong squares): [`staged_ready`] stays false then. A frame it takes more
+/// than [`SLOW_STAGED_MS`] of is logged (#5771 review N8: it runs in play).
+fn stream_staged(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, link: Option<Res<Staged>>, mut staged: ResMut<StagedPhys>) {
+    let Some(s) = staged.0.as_deref_mut() else { return };
+    let Some(at) = link.as_deref().and_then(|l| l.place.as_ref()).filter(|p| same_place(p.link.dest, s.location())).map(|p| p.link.arrival.0) else { return };
+    let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
+    let (t0, had) = (std::time::Instant::now(), s.cells.len());
+    s.stream_ahead(&ctx, at, CELLS_PER_FRAME);
+    s.world.update_queries();
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    if ms > SLOW_STAGED_MS {
+        info!("physics: the staged {} took {ms:.1} ms of this frame ({} cell(s) more, {} in all)", place_name(s.location()), s.cells.len().saturating_sub(had), s.cells.len());
+    }
+}
+
+/// Milliseconds of a frame the staged place's physics streaming may take before it is
+/// logged: a quarter of a 60 Hz frame [our choice, #5771 review N8].
+const SLOW_STAGED_MS: f64 = 4.0;
+
+/// Step the staged place's world (seamless doors, #5771) while something in it can move:
+/// a dynamic body awake (clutter falling, a dropped item, a ragdoll; the wind blows only
+/// the current place's) or an actor's character. A world at rest takes no steps [design,
+/// #5771: a place waiting beyond a door costs next to nothing]. Its clock runs as the
+/// current place's does, at that place's step and catch-up (`crate::phys_rate`) and only
+/// while playing; what physics moves there is written back to the simulation as in the
+/// current place ([`settle_created`]).
+fn step_staged(
+    time: Res<Time>,
+    state: Res<State<crate::PlayState>>,
+    d: Res<PlayWorld>,
+    phys: Res<PhysState>,
+    mut sim: ResMut<SimState>,
+    mut staged: ResMut<StagedPhys>,
+) {
+    let Some(s) = staged.0.as_deref_mut() else { return };
+    if *state.get() != crate::PlayState::Playing {
+        return;
+    }
+    let (dt, catch_up) = (phys.world.params.dt, phys.world.params.max_substeps);
+    if (s.world.params.dt - dt).abs() > f32::EPSILON * dt {
+        s.stepper.rescale(s.world.params.dt, dt);
+        s.world.set_step(dt);
+    }
+    s.world.params.max_substeps = catch_up;
+    let n = s.stepper.advance(&s.world.params, time.delta_secs());
+    if n == 0 {
+        return;
+    }
+    s.world.update_queries();
+    if s.world.dynamic_bodies_awake() == 0 && s.npcs.is_empty() {
+        return;
+    }
+    for _ in 0..n {
+        if !s.npcs.is_empty() {
+            move_staged_characters(s);
+        }
+        s.world.step();
+    }
+    if !s.npcs.is_empty() {
+        s.update_drawn_sinks();
+    }
+    s.moved_now = if s.placed_dynamic.is_empty() { Vec::new() } else { s.settle_placed(&mut sim.world) };
+    s.update_between();
+    if !s.created.is_empty() {
+        let world = s.worldspace;
+        s.settle_created(d.index, world, &mut sim.world);
+    }
+}
+
+/// One step of the staged place's actor characters ([`step_staged`]): each moved by the
+/// velocity its owner gave it, as the current place's are (`crate::player`), without the
+/// actors' blocks, which only the current place keeps (`crate::blocking`) [design, #5771].
+fn move_staged_characters(p: &mut PhysState) {
+    let dt = p.world.params.dt;
+    p.world.update_queries_for(fnv_phys::QueryConsumer::Npc);
+    let (world, npcs) = (&mut p.world, &mut p.npcs);
+    for b in npcs.values_mut() {
+        b.prev_feet = b.ch.feet;
+        let footing = step_lift::footing(&b.ch);
+        let (_, push) = world.plan_move(&mut b.ch, CharacterInput { velocity: b.velocity, jump: std::mem::take(&mut b.jump), ..Default::default() });
+        world.apply_move(&b.ch, push);
+        let (f, from) = (b.ch.feet, b.prev_feet);
+        b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), footing && step_lift::footing(&b.ch), dt);
     }
 }
 

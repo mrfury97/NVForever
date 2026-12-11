@@ -62,6 +62,8 @@
 //!   creature with no weapon drawn in its hands fights with such an embedded gun when its
 //!   skeleton has the gun's node (before 2026-10-24 embedded guns were never fired: the
 //!   sentry bot only struck) [design: which of several; the first equipped or carried].
+//!   A round gravity bends (a Securitron's grenade launcher) goes up on the low arc
+//!   that lands it on that point ([`gun_shot`]; combat-rules.md "An NPC's lobbed shot").
 //!   Inside its spread: the documented actor
 //!   spread for its weapon skill and its gait ([`shot_gait`]: walking or running as it
 //!   fires widens it, #2125), plus an aim that settles over
@@ -354,6 +356,24 @@ pub const HIDE_MOVES: u8 = 2;
 pub use nvf_play::combat::{aims_down_sights, HIP_FIRE_WITHIN};
 /// Without a muzzle node, shots leave this far in front of the eyes, game units [design].
 pub(crate) const MUZZLE_AHEAD: f32 = 24.0;
+
+/// Where a gunman's shot starts and the way it leaves, before its spread: from the eyes,
+/// [`MUZZLE_AHEAD`] along the line to `aim_at`. A shot gravity does not bend goes along
+/// that line. One it does, `ballistics` = `(speed, gravity)` in units/s and units/s²
+/// (`Combat::projectile_ballistics`: a launcher's grenade, a thrown spear), goes up on the
+/// low arc that lands it on `aim_at` under the flight's own constant gravity, or at 45°
+/// beyond the arc's reach (`use_weapon::aim_dir`, the scripted weapon use's rule)
+/// [design; observed: player report, a Securitron's launcher grenade drops well short
+/// in NVForever and lands on its target in the original; hypothesis: the low arc;
+/// docs/spec-notes/combat-rules.md "An NPC's lobbed shot"].
+/// The muzzle a shot is drawn from does not change it (`fnv_combat::shot::leaving`).
+pub(crate) fn gun_shot(eyes: V3, aim_at: V3, ballistics: Option<(f32, f32)>) -> (V3, V3) {
+    let to = vec::sub(aim_at, eyes);
+    let straight = vec::scale(to, 1.0 / vec::len(to).max(1.0));
+    let origin = vec::add(eyes, vec::scale(straight, MUZZLE_AHEAD));
+    (origin, crate::use_weapon::aim_dir(origin, aim_at, ballistics, straight))
+}
+
 /// The chest as a fraction of the eye height (as `detection.rs` aims its sight).
 pub(crate) const CHEST: f32 = 0.75;
 /// A gunman fires only while its target is within this angle of straight ahead,
@@ -1439,7 +1459,7 @@ pub(crate) fn is_gun(c: &Combat, w: &WeaponStats, id: FormId) -> bool {
 /// The navmesh, the player's place, the battle's counts, and who the AI moves.
 type Where<'w> = (Option<Res<'w, NavState>>, Option<Res<'w, Location>>, ResMut<'w, Battle>, Option<Res<'w, crate::residents::Residents>>);
 
-type Fought<'w> = (&'w ActorRig, &'w GlobalTransform, &'w InheritedVisibility, Option<&'w WeaponHold>, Has<Dying>, Has<Corpse>, Option<&'w Flinch>, Option<&'w ActorIdle>, Option<&'w Locomotion>);
+type Fought<'w> = (Entity, &'w ActorRig, &'w GlobalTransform, &'w InheritedVisibility, Option<&'w WeaponHold>, Has<Dying>, Has<Corpse>, Option<&'w Flinch>, Option<&'w ActorIdle>, Option<&'w Locomotion>);
 
 /// The share of its running speed a fighter keeps (`Awarenesses::pace`, read by the AI
 /// that moves it): a two-handed weapon drawn costs `fMove2HBigPenalty` of it (item 61).
@@ -1605,14 +1625,17 @@ pub(crate) fn fight(
     (nav, location, mut battle, residents): Where,
     actors: Query<Fought>,
     (held, body, body_melee): (Query<&HeldWeapon>, Query<&BodyWeapon>, Query<&ActorRig, With<BodyMelee>>),
-    (muzzles, nodes): (Query<(&Muzzle, &GlobalTransform)>, Query<&GlobalTransform>),
+    (muzzles, nodes, staged): (Query<(&Muzzle, &GlobalTransform)>, Query<&GlobalTransform>, crate::world::StagedHold),
     (mut fire, mut strike, mut anims): (MessageWriter<ActorFire>, MessageWriter<ActorStrike>, MessageWriter<PlayAttack>),
-    (mut times, shooters): (ResMut<AttackTimes>, Option<Res<crate::use_weapon::Shooters>>),
+    (mut times, shooters, door): (ResMut<AttackTimes>, Option<Res<crate::use_weapon::Shooters>>, Option<Res<nvf_play::seamless::Staged>>),
     (cstats, control, mut grenade_probe): (Option<Res<CombatStats>>, Option<Res<PlayerControl>>, ResMut<nvf_play::combat::held_grenade_probe::Probe>),
 ) {
     let dt = time.delta_secs();
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
-    if rt.game.time_held() {
+    // A menu or a conversation holds the game; so does a loading screen (`Game::loading`) or
+    // a seamless door's black from E on (`Staged::holds_world`): nobody opens fire through
+    // it (#5771).
+    if rt.game.time_held() || rt.game.loading || door.is_some_and(|d| d.holds_world()) {
         return;
     }
     // Blows blocked since last frame (docs/design/combat-ai.md §14.3).
@@ -1630,17 +1653,19 @@ pub(crate) fn fight(
     let muzzle_at: HashMap<u32, V3> = muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect();
     // A creature's embedded weapon shoots from the node its WEAP names (NNAM), where its
     // skeleton has it (module notes).
-    let rigs: HashMap<u32, &ActorRig> = actors.iter().map(|(rig, ..)| (rig.reference, rig)).collect();
+    let rigs: HashMap<u32, &ActorRig> = actors.iter().map(|(_, rig, ..)| (rig.reference, rig)).collect();
     let embedded_at = |id: u32, ws: &WeaponStats| -> Option<V3> {
         let node = ws.embedded_node.as_deref().filter(|_| ws.embedded)?;
         let rig = rigs.get(&id)?;
         let i = embedded_node_index(&rig.skel.names, node)?;
         nodes.get(*rig.nodes.get(i)?).ok().map(|g| bevy_to_game(g.translation()).to_array())
     };
-    // Where everyone is: feet and chest (game space), and size.
+    // Where everyone is: feet and chest (game space), and size. Not the staged place's
+    // actors (behind a seamless door, `world::in_staged_place`): nobody there fights or is
+    // fought from here, as nobody in an unloaded place is.
     let mut places: HashMap<u32, (V3, V3, f32)> = HashMap::new();
-    for (rig, g, vis, _, dying, corpse, ..) in &actors {
-        if vis.get() && !dying && !corpse {
+    for (e, rig, g, vis, _, dying, corpse, ..) in &actors {
+        if vis.get() && !dying && !corpse && !crate::world::in_staged_place(&staged, e) {
             let feet = bevy_to_game(g.translation()).to_array();
             let scale = g.affine().transform_vector3(Vec3::Z).length().max(0.1);
             let eye = EYE_HEIGHT * scale * if crouched_now.contains(&rig.reference) { stance::CROUCH_EYE } else { 1.0 };
@@ -1717,7 +1742,7 @@ pub(crate) fn fight(
         }
         // No use is taken over until the fight says so again this frame.
         g.weapon_uses_untaken();
-        for (rig, global, _, hold, _, _, flinch, idle, loco) in &actors {
+        for (_, rig, global, _, hold, _, _, flinch, idle, loco) in &actors {
             let id = rig.reference;
             let me = FormId(id);
             let Some(&(feet, eyes, scale)) = places.get(&id) else { continue };
@@ -2339,12 +2364,13 @@ pub(crate) fn fight(
                         want_post = Some(Post { at, kind: PostKind::BackOff, run: false });
                     }
                 }
-                // The line of fire: a comrade (or the player, when not its target) in the way.
+                // The line of fire: a comrade (or the player, when not its target) in the way;
+                // for the player's teammate, anyone who would not attack the player (#6310).
                 let blocker = places
                     .iter()
                     .filter(|(k, _)| **k != id && **k != target.0)
                     .map(|(k, p)| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST]))
-                    .find(|(k, p)| tactics::in_line_of_fire(eyes, tchest, *p, tactics::LINE_OF_FIRE_WIDTH) && (*k == FormId::PLAYER_REF.0 || g.comrades(me, FormId(*k))) && !g.would_attack(me, FormId(*k)));
+                    .find(|(k, p)| tactics::in_line_of_fire(eyes, tchest, *p, tactics::LINE_OF_FIRE_WIDTH) && g.holds_fire_for(me, FormId(*k)));
                 match blocker {
                     Some((k, p)) => {
                         hold_fire = true;
@@ -2615,11 +2641,10 @@ pub(crate) fn fight(
             // Locked on its target (owner 2026-10-25: "if they have a target in sight they
             // should be locked on them"; "she still breaks focus to take cover"): a person
             // that sees its target faces it whatever it does, strafing on its way to cover
-            // or a post and fleeing to cover as well [design]. The original's gunmen held
-            // within about 1.5° of their target through every phase of the attack
-            // [observed 2026-10-25, observer campaign fiend_facing]. Not while it runs from
-            // its target away or by a door.
-            let running_off = flight.is_some_and(|fl| !matches!(fl.spot, Some((_, fnv_game::combat_group::FleeBy::Cover))));
+            // or a post [design]. The original's gunmen held within about 1.5° of their
+            // target through every phase of the attack [observed 2026-10-25, observer
+            // campaign fiend_facing]. Not while it flees ([`runs_off`]).
+            let running_off = runs_off(flight);
             // Who the AI does not run stands as it was put (and fires as it stands, above).
             if person && sees && !running_off && !reacting && residents.as_deref().is_some_and(|r| r.runs(id)) {
                 f.locks.insert(id, (target.0, tfeet));
@@ -3020,10 +3045,11 @@ pub(crate) fn fight(
                                 // has one (module notes).
                                 let embedded = if muzzle_at.contains_key(&id) { None } else { embedded_at(id, ws) };
                                 let muzzle = muzzle_at.get(&id).copied().or(embedded);
-                                let to = vec::sub(aim_at, eyes);
-                                let len = vec::len(to).max(1.0);
-                                let aim = vec::scale(to, 1.0 / len);
-                                let origin = vec::add(eyes, vec::scale(aim, MUZZLE_AHEAD));
+                                // A round gravity bends (a Securitron's grenade launcher) goes
+                                // up on the low arc that lands it on the aim point; any other
+                                // along the line ([`gun_shot`]).
+                                let ballistics = c.projectile_ballistics(&g.world, Some(g), me, *w, gravity);
+                                let (origin, aim) = gun_shot(eyes, aim_at, ballistics);
                                 if !fighter.opened_fire {
                                     fighter.opened_fire = true;
                                     let node = embedded.and(ws.embedded_node.as_deref()).map_or(String::new(), |n| format!(", shooting from its embedded weapon's node {n}"));
@@ -3035,6 +3061,15 @@ pub(crate) fn fight(
                                     None => f.stats.from_eyes += 1,
                                 }
                                 if first {
+                                    if let Some((speed, fall)) = ballistics {
+                                        let line = vec::normalize(vec::sub(aim_at, eyes));
+                                        info!(
+                                            "npc combat: {me} lobs its {} at {target_name}: {:.1} degrees above the line to it ({:.0} units, speed {speed:.0}, gravity {fall:.0})",
+                                            ws.edid.as_deref().unwrap_or("?"),
+                                            (aim[2].clamp(-1.0, 1.0).asin() - line[2].clamp(-1.0, 1.0).asin()).to_degrees(),
+                                            vec::len(vec::sub(aim_at, origin)),
+                                        );
+                                    }
                                     match muzzle {
                                         Some(m) => {
                                             let d = vec::sub(m, eyes);
@@ -3445,6 +3480,19 @@ fn describe(c: &Combat, arm: &Arm) -> String {
     }
 }
 
+/// Whether a fleeing actor is on its way and so not locked on its target: it turns to its
+/// way and runs forward, its body drawn at its walker's heading (`residents`: no lock and
+/// no aim, so no strafe and no backward clip). A fleeing actor in the original turned to its
+/// path and ran forward [observed: in the original game, by the player, 2026-12-10]; locked
+/// on the attacker it chased, a Freeside thug fleeing to cover ran backwards, facing his
+/// pursuer [observed in NVForever 2026-12-10, `flees from 0x4E000EC3 to cover`]. Arrived at
+/// a cover flee spot it waits facing the attacker, locked on it as before (combat-ai.md
+/// §12.2, "At the flee spot") [design]; a spot reached away or by a door, or none (cornered),
+/// keeps no lock, as before.
+pub(crate) fn runs_off(flight: Option<fnv_game::combat_group::Flight>) -> bool {
+    flight.is_some_and(|fl| fl.arrived.is_none() || !matches!(fl.spot, Some((_, fnv_game::combat_group::FleeBy::Cover))))
+}
+
 impl Fighters {
     /// Whom the person `reference` is locked on this frame, and where that target's feet
     /// are drawn, while it sees that target and does not run from it.
@@ -3579,6 +3627,27 @@ fn log_room(phys: Option<&mut PhysState>, name: &str, what: &str, feet: [f32; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fleeing actor on its way is never locked on its attacker, whatever its flee spot
+    /// (a Freeside thug fleeing to cover ran backwards facing his pursuer, 2026-12-10); at a
+    /// cover spot it is locked again, facing the attacker as it waits (combat-ai.md §12.2).
+    #[test]
+    fn a_fleeing_actor_on_its_way_is_not_locked_on_its_attacker() {
+        use fnv_game::combat_group::{FleeBy, Flight};
+        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false };
+        // Not fleeing: the lock is free to hold.
+        assert!(!runs_off(None));
+        // On its way, whatever it flees to (and before its way is planned): no lock.
+        for spot in [None, Some(FleeBy::Cover), Some(FleeBy::Away), Some(FleeBy::Door { door: FormId(0x10) })] {
+            assert!(runs_off(Some(flight(spot, None))), "on its way, {spot:?}");
+        }
+        // At a cover flee spot it waits facing the attacker.
+        assert!(!runs_off(Some(flight(Some(FleeBy::Cover), Some(5.0)))));
+        // Away, by a door, or cornered (no spot) it keeps no lock, as before.
+        for spot in [None, Some(FleeBy::Away), Some(FleeBy::Door { door: FormId(0x10) })] {
+            assert!(runs_off(Some(flight(spot, Some(5.0)))), "arrived, {spot:?}");
+        }
+    }
 
     fn ranged_cycle(ws: &WeaponStats) -> Cycle {
         Cycle::new(ws, Timing { interval: 0.1, fire_delay: 0.2, reload: 1.0, spin_up: 0.0, rounds: None, attach: None }, false, 2)
@@ -4523,5 +4592,74 @@ mod tests {
         assert!(!keep_fighter_while_target_absent(&mut x, State::Combat, true, false, 20.0));
         assert!(!keep_fighter_while_target_absent(&mut x, State::Combat, false, true, 20.0));
         assert!(!keep_fighter_while_target_absent(&mut x, State::Normal, true, true, 20.0));
+    }
+
+    /// A Securitron's launcher grenade (FalloutNV.esm `SecuritronGrenadeProjectile`:
+    /// Missile, speed 2,000, gravity 1.5, range 10,000 [observed: PROJ DATA]) fired by a
+    /// gunman goes up on the low arc and, flown by the engine's own step, comes down on
+    /// the aim point; aimed along the line it dropped hundreds of units short. A shot
+    /// gravity does not bend keeps the line exactly.
+    #[test]
+    fn gunman_lobs_a_gravity_round_onto_its_aim_point_and_fires_others_straight() {
+        use fnv_combat::data::ProjectileStats;
+        use fnv_combat::projectile::{ActorId, CombatWorld, Projectile, WorldHit};
+        use fnv_combat::tuning::CombatTuning;
+
+        /// Open air: nothing to hit, so the flight is the integrator's alone.
+        struct Open;
+        impl CombatWorld for Open {
+            fn ray(&self, _from: V3, _to: V3, _ignore: &[ActorId]) -> Option<WorldHit> {
+                None
+            }
+            fn actors_near(&self, _point: V3, _radius: f32) -> Vec<(ActorId, V3)> {
+                Vec::new()
+            }
+        }
+        const WORLD_GRAVITY: f32 = 686.7;
+        let round = ProjectileStats { kind: Some("Missile".into()), speed: 2000.0, gravity: 1.5, range: 10_000.0, ..Default::default() };
+        let ballistics = Some((round.speed, round.fall() * WORLD_GRAVITY));
+        // The height of the flight where it has come `flat` units out from `from`.
+        let height_at = |from: V3, dir: V3, flat: f32| -> f32 {
+            let mut p = Projectile::spawn(&round, None, from, dir, Some(1), WORLD_GRAVITY, &CombatTuning::default());
+            let out = |q: V3| ((q[0] - from[0]).powi(2) + (q[1] - from[1]).powi(2)).sqrt();
+            for _ in 0..2000 {
+                let before = p.pos;
+                p.step(&Open, 1.0 / 60.0);
+                let (a, b) = (out(before), out(p.pos));
+                if b >= flat {
+                    let t = ((flat - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
+                    return before[2] + (p.pos[2] - before[2]) * t;
+                }
+            }
+            panic!("the round never came {flat} units out");
+        };
+        let eyes = [0.0, 0.0, 150.0];
+        // Level, down to a target's chest, up a slope, and near the launcher's 2,000 reach.
+        for aim_at in [[0.0, 600.0, 150.0], [800.0, 900.0, 60.0], [0.0, 1500.0, 400.0], [-1400.0, 1400.0, 90.0]] {
+            let (origin, aim) = gun_shot(eyes, aim_at, ballistics);
+            let (straight_origin, straight) = gun_shot(eyes, aim_at, None);
+            assert_eq!(origin, straight_origin, "the shot starts where it did");
+            assert!(aim[2] > straight[2], "the arc goes above the line to {aim_at:?}");
+            assert!((vec::len(aim) - 1.0).abs() < 1e-4);
+            let flat = ((aim_at[0] - origin[0]).powi(2) + (aim_at[1] - origin[1]).powi(2)).sqrt();
+            let lobbed = height_at(origin, aim, flat);
+            assert!((lobbed - aim_at[2]).abs() < 2.0, "lobbed onto {aim_at:?}: comes down at height {lobbed:.1}");
+            // Same heading, only pitched up.
+            let (h_aim, h_line) = ([aim[0], aim[1]], [straight[0], straight[1]]);
+            let cross = h_aim[0] * h_line[1] - h_aim[1] * h_line[0];
+            assert!(cross.abs() < 1e-4 && h_aim[0] * h_line[0] + h_aim[1] * h_line[1] > 0.0);
+            // The bug: along the line it falls well short of the aim point.
+            let dropped = height_at(origin, straight, flat);
+            assert!(aim_at[2] - dropped > 30.0, "straight at {aim_at:?} drops {:.0} units", aim_at[2] - dropped);
+        }
+        // Beyond the arc's reach (2,000² / 1,030 ≈ 3,883 units): thrown at 45°.
+        let far = [0.0, 6000.0, 150.0];
+        let (_, aim) = gun_shot(eyes, far, ballistics);
+        assert!((aim[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        // A shot gravity does not bend: exactly the old line from the eyes.
+        let aim_at = [300.0, 900.0, 80.0];
+        let to = vec::sub(aim_at, eyes);
+        let line = vec::scale(to, 1.0 / vec::len(to).max(1.0));
+        assert_eq!(gun_shot(eyes, aim_at, None), (vec::add(eyes, vec::scale(line, MUZZLE_AHEAD)), line));
     }
 }

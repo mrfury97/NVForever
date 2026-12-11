@@ -388,14 +388,18 @@ fn publish_limbs(
     mut out: ResMut<ActorParts>,
     rigs: Query<(Entity, &ActorRig, &LimbRig, &InheritedVisibility, Ref<'_, GlobalTransform>, Option<&WeaponHold>, Has<crate::locomotion::Locomotion>)>,
     nodes: Query<&GlobalTransform>,
-    held: Query<(&HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
+    held: Query<(Entity, &HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
+    visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
     posed_actors: Option<Res<crate::locomotion::PosedActorsThisFrame>>,
     mut seen_weapons: Local<HashMap<u32, Option<FormId>>>,
 ) {
+    let base = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity));
+    let node = |entity| base(entity).or_else(|| nodes.get(entity).ok());
     let mut seen = HashSet::new();
     // The shapes of the weapons in hand, by actor.
     let mut weapons: HashMap<u32, (FormId, Vec<ShapeBox>)> = HashMap::new();
-    for (h, g, aabb) in &held {
+    for (entity, h, drawn, aabb) in &held {
+        let g = base(entity).unwrap_or(drawn);
         weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new())).1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
     }
     for (actor_e, rig, limb, vis, gt, hold, is_locomotion) in &rigs {
@@ -416,11 +420,11 @@ fn publish_limbs(
         let mut posed = PosedParts { data: limb.data, segments: Vec::new(), weapon: None };
         for (n, (part, kind, chain, tip)) in limb.chains.iter().enumerate() {
             // The ragdoll shape's width at the actor's scale (its bone's).
-            let scale = chain.first().and_then(|&e| nodes.get(e).ok()).map_or(1.0, |g| g.affine().matrix3.x_axis.length());
+            let scale = chain.first().and_then(|&e| node(e)).map_or(1.0, |g| g.affine().matrix3.x_axis.length());
             let radius = limb.radii.get(n).copied().flatten().map(|r| r * scale);
-            let mut pts: Vec<[f32; 3]> = chain.iter().filter_map(|&e| nodes.get(e).ok()).map(|g| nvf_play::space::to_game(g.translation())).collect();
+            let mut pts: Vec<[f32; 3]> = chain.iter().filter_map(|&e| node(e)).map(|g| nvf_play::space::to_game(g.translation())).collect();
             // A head that stops at the base of the skull ends at its crown instead.
-            if let (Some(tip), Some(end)) = (tip, chain.last().and_then(|&e| nodes.get(e).ok())) {
+            if let (Some(tip), Some(end)) = (tip, chain.last().and_then(|&e| node(e))) {
                 if pts.len() == chain.len() && pts.len() >= 2 {
                     *pts.last_mut().expect("two points") = nvf_play::space::to_game(end.transform_point(*tip));
                 }

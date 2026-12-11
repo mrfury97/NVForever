@@ -311,6 +311,7 @@ impl SettingsScope {
 /// The rail's first two lines [design: #1953].
 pub const SEARCH: &str = "Search";
 pub const CHANGED: &str = "Changed";
+pub(crate) const CODE_MODS_TAB: &str = "Code Mods";
 
 /// A line of the rail left of the column: Search, Changed, the tabs, then the page's
 /// Defaults and Back (drawn at the bottom right, reached by the rail's keys).
@@ -771,6 +772,7 @@ pub fn clamp_into_window(entries: &[ViewEntry], first: usize, selected: Option<R
 /// else the first row; and the lines listed.
 pub fn normalize(layout: &ResolvedLayout, list: &[Setting], scope: SettingsScope, selected: Option<RowId>, vis: &Visibility, found: &Found, folding: &Folding) -> (SettingsScope, Option<RowId>, Vec<ViewEntry>) {
     let scope = match (scope, selected) {
+        (SettingsScope::Tab(CODE_MODS_TAB), _) => return (scope, None, Vec::new()),
         (SettingsScope::Tab(_), Some(id)) => SettingsScope::Tab(home_tab(layout, id)),
         (SettingsScope::Tab(t), None) if layout.tab(t).is_none() => SettingsScope::default(),
         (s, _) => s,

@@ -253,6 +253,10 @@ impl Game<'_> {
             } else {
                 self.script_sequence_clock(actor, first) + sequence.clock_offset
             }
+        } else if let Some(pose) = self.knvse.pipboy_sequence.as_ref()
+            .filter(|pose| actor == FormId::PLAYER_REF && first && pose.path == key)
+        {
+            pose.time
         } else {
             self.script_sequence_clock(actor, false) + self.knvse.offsets.get(&(actor, key)).copied().unwrap_or(0.0)
         }
@@ -430,7 +434,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // [observed: Idle reads 1 on a standing actor]
         "isanimplayingalt" => {
             let want = text(args, 0);
-            XVal::Num(f64::from(u8::from(g.senses.anim.get(&a).and_then(|s| s.group).is_some_and(|gr| gr.eq_ignore_ascii_case(&want)))))
+            let pipboy = a == FormId::PLAYER_REF && want.eq_ignore_ascii_case("pipboy") && g.knvse.pipboy_sequence.is_some();
+            let locomotion = g.senses.anim.get(&a).and_then(|s| s.group).is_some_and(|gr| gr.eq_ignore_ascii_case(&want));
+            XVal::Num(f64::from(u8::from(pipboy || locomotion)))
         }
         "getanimationsbyanimgroup" => {
             let want = text(args, 0);

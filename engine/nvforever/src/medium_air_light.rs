@@ -581,6 +581,7 @@ mod tests {
             to_light: Vec3::Y,
             has_light: true,
             outdoors: true,
+            release_interior_volumes: false,
             share: 0.0,
             draws: false,
         };

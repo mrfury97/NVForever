@@ -493,8 +493,9 @@ fn batch_four_answers() {
     ] {
         assert_eq!(n(&mut g, call), want, "{call}");
     }
-    assert_eq!(n(&mut g, "ar_Size (PlayerREF.GetEligiblePerksEx PlayerREF)"), 0.0);
-    assert_eq!(n(&mut g, "ar_Size (NpcRef.GetActorCoverInfo)"), 0.0);
+    // The fixture has no PERK records, so the eligible perk list is empty.
+    assert_eq!(n(&mut g, "ar_Size (PlayerREF.GetEligiblePerksEx 0)"), 0.0);
+    assert_eq!(n(&mut g, "ar_Size (NpcRef.GetActorCoverInfo)"), 5.0);
 }
 
 // ---- #2326, batch 5: JIP ----
@@ -516,6 +517,17 @@ fn batch_five_answers() {
     for call in ["SetWindSpeedMult 1", "ResetClouds", "NpcRef.ToggleNoZPosReset 0", "SuppressQuestMessages", "EnableImprovedRecipeMenu"] {
         assert_eq!(n(&mut g, call), 0.0, "{call}");
     }
+}
+
+#[test]
+fn enable_improved_recipe_menu_defaults_false_and_sets_session_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(!g.improved_recipe_menu(), "vanilla default must be false");
+    assert_eq!(n(&mut g, "EnableImprovedRecipeMenu"), 0.0);
+    assert!(g.improved_recipe_menu(), "EnableImprovedRecipeMenu should flip session flag to true");
+    assert_eq!(n(&mut g, "EnableImprovedRecipeMenu"), 0.0, "idempotent repeat call still returns 0");
+    assert!(g.improved_recipe_menu());
 }
 
 #[test]
@@ -768,6 +780,129 @@ fn get_world_map_pos_mults_writes_exterior_uvs_and_preserves_interior_vars() {
         assert!((u - eu).abs() < 5e-4, "{mk} u={u:.4} expected {eu:.4}");
         assert!((v - ev).abs() < 5e-4, "{mk} v={v:.4} expected {ev:.4}");
     }
+}
+
+#[test]
+fn get_world_map_pos_mults_inherits_parent_bounds_and_applies_child_map_transform() {
+    // Child worldspaces with PNAM bit 2 (Use Map Data) follow WNAM to the map root for
+    // MNAM bounds while applying their own ONAM + NAM0/NAM9 transform, matching
+    // `pipboy::data::read::world_map` (including parenthesized out-vars `(fA) (fB)`).
+    const ROOT: u32 = 0x9A0;
+    const CHILD: u32 = 0x9A1;
+    const GRANDCHILD: u32 = 0x9A2;
+    const UNMAPPED: u32 = 0x9A3;
+    const CYC_A: u32 = 0x9A4;
+    const CYC_B: u32 = 0x9A5;
+    const STAT: u32 = 0x9A6;
+    const CELL_CHILD: u32 = 0x9A7;
+    const CELL_GRAND: u32 = 0x9A8;
+    const CELL_UNMAPPED: u32 = 0x9A9;
+    const CELL_CYC: u32 = 0x9AA;
+    const MK_CHILD: u32 = 0x9AB;
+    const MK_GRAND: u32 = 0x9AC;
+    const MK_UNMAPPED: u32 = 0x9AD;
+    const MK_CYC: u32 = 0x9AE;
+
+    let floats = |sig: &[u8; 4], vals: &[f32]| sub(sig, vals.iter().flat_map(|v| v.to_le_bytes()).collect());
+    let stat = edid(b"STAT", STAT, "MapChildStat", &[]);
+    let root_wrld = edid(b"WRLD", ROOT, "RootTestWorld", &[]);
+    // Child uses parent map data (PNAM bit 2 = 4), scales 0.5 around centre (1000, -1000) + offset (4096, -8192).
+    let child_wrld = edid(
+        b"WRLD",
+        CHILD,
+        "ChildDistrict",
+        &[
+            sub(b"WNAM", ROOT.to_le_bytes().to_vec()),
+            sub(b"PNAM", 4u16.to_le_bytes().to_vec()),
+            floats(b"ONAM", &[0.5, 4096.0, -8192.0]),
+            floats(b"NAM0", &[0.0, -2000.0]),
+            floats(b"NAM9", &[2000.0, 0.0]),
+        ],
+    );
+    // Grandchild inherits through Child -> Root with identity own transform (no ONAM).
+    let grand_wrld = edid(
+        b"WRLD",
+        GRANDCHILD,
+        "GrandDistrict",
+        &[sub(b"WNAM", CHILD.to_le_bytes().to_vec()), sub(b"PNAM", 4u16.to_le_bytes().to_vec())],
+    );
+    // Unmapped child has WNAM pointing to Root, but PNAM bit 2 is NOT set and has no own MNAM.
+    let unmapped_wrld = edid(
+        b"WRLD",
+        UNMAPPED,
+        "UnmappedChild",
+        &[sub(b"WNAM", ROOT.to_le_bytes().to_vec()), sub(b"PNAM", 0u16.to_le_bytes().to_vec())],
+    );
+    // Cyclic WNAM chain with PNAM bit 2 set must return cleanly without hanging or mutating out-vars.
+    let cyc_a = edid(b"WRLD", CYC_A, "CycleA", &[sub(b"WNAM", CYC_B.to_le_bytes().to_vec()), sub(b"PNAM", 4u16.to_le_bytes().to_vec())]);
+    let cyc_b = edid(b"WRLD", CYC_B, "CycleB", &[sub(b"WNAM", CYC_A.to_le_bytes().to_vec()), sub(b"PNAM", 4u16.to_le_bytes().to_vec())]);
+
+    let make_world_cell = |wrld_id: u32, cell_id: u32, cell_edid: &str, mk_id: u32, mk_edid: &str, pos: [f32; 3]| {
+        let cell = edid(b"CELL", cell_id, cell_edid, &[sub(b"DATA", vec![0]), sub(b"XCLC", [0i32.to_le_bytes().to_vec(), 0i32.to_le_bytes().to_vec()].concat())]);
+        let refr = placed(b"REFR", mk_id, mk_edid, STAT, pos);
+        let cell_children = group(cell_id.to_le_bytes(), 6, &group(cell_id.to_le_bytes(), 9, &refr));
+        group(wrld_id.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &[cell, cell_children].concat())))
+    };
+    let wrlds = [
+        root_wrld,
+        child_wrld,
+        make_world_cell(CHILD, CELL_CHILD, "ChildCell", MK_CHILD, "MkChild", [5096.0, 3096.0, 0.0]),
+        grand_wrld,
+        make_world_cell(GRANDCHILD, CELL_GRAND, "GrandCell", MK_GRAND, "MkGrand", [-70992.0, 2560.0, 0.0]),
+        unmapped_wrld,
+        make_world_cell(UNMAPPED, CELL_UNMAPPED, "UnmappedCell", MK_UNMAPPED, "MkUnmapped", [0.0, 0.0, 0.0]),
+        cyc_a,
+        make_world_cell(CYC_A, CELL_CYC, "CycleCell", MK_CYC, "MkCycle", [0.0, 0.0, 0.0]),
+        cyc_b,
+    ]
+    .concat();
+    let raw = [plugin_bytes(), top(b"STAT", &stat), top(b"WRLD", &wrlds)].concat();
+    let plugins = vec![Plugin::parse(&raw, "ChildWorldMap.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    // Synthetic root MNAM bounds: NW (-35, 35), SE (25, -25).
+    q(&mut g, "SetWorldspaceMapBounds RootTestWorld -35 35 25 -25");
+
+    let check_paren = |g: &mut Game, target: &str| -> (f64, f64, f64) {
+        let src = format!(
+            "float fA\nfloat fB\nBegin Function {{ }}\nlet fA := -9\nlet fB := -9\n{target}.GetWorldMapPosMults (fA) (fB)\nSetFunctionValue (sv_Construct \"0|%.4f|%.4f\" fA fB)\nEnd\n"
+        );
+        let XVal::Str(s) = g.run_query(&src, RunCtx::default()).unwrap() else { panic!("expected string") };
+        let parts: Vec<f64> = s.split('|').map(|x| x.parse::<f64>().unwrap()).collect();
+        (parts[0], parts[1], parts[2])
+    };
+
+    // Child at (5096, 3096): mx = 0.5*(5096 - 1000) + 1000 + 4096 = 7144;
+    // my = 0.5*(3096 - (-1000)) + (-1000) - 8192 = -7144.
+    const CELL: f64 = 4096.0;
+    const MAP_SPAN: f64 = 51.0 / 64.0;
+    let expect_uv = |mx: f64, my: f64| {
+        let cx = (mx / CELL - (-35.0)) / 61.0;
+        let cy = (36.0 - my / CELL) / 61.0;
+        (0.5 + MAP_SPAN * (cx - 0.5), 0.5 + MAP_SPAN * (cy - 0.5))
+    };
+    let (eu, ev) = expect_uv(7144.0, -7144.0);
+    let (_, u, v) = check_paren(&mut g, "MkChild");
+    assert!((u - eu).abs() < 5e-4, "child u={u:.4} expected {eu:.4}");
+    assert!((v - ev).abs() < 5e-4, "child v={v:.4} expected {ev:.4}");
+
+    // Multi-generation grandchild with identity transform maps directly onto Root bounds.
+    let (geu, gev) = expect_uv(-70992.0, 2560.0);
+    let (_, gu, gv) = check_paren(&mut g, "MkGrand");
+    assert!((gu - geu).abs() < 5e-4, "grandchild u={gu:.4} expected {geu:.4}");
+    assert!((gv - gev).abs() < 5e-4, "grandchild v={gv:.4} expected {gev:.4}");
+
+    // Unmapped child (PNAM bit 2 off, no own MNAM) and cyclic parent chain leave out-vars unchanged.
+    assert_eq!(check_paren(&mut g, "MkUnmapped"), (0.0, -9.0, -9.0));
+    assert_eq!(check_paren(&mut g, "MkCycle"), (0.0, -9.0, -9.0));
 }
 
 #[test]

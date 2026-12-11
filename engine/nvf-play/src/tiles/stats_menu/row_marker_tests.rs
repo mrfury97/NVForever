@@ -21,7 +21,7 @@ fn check_row(marker: Option<f64>, key: RowKey, value: Option<&str>) {
     ui.load_menu(&src, "owned.xml").unwrap();
     let list = ui.find_tile("Fixture/List").unwrap();
     let mut made = Vec::new();
-    ensure_rows(&mut ui, list, ("Row", "Name"), &mut made, &[(key, "Listed")]).unwrap();
+    ensure_rows(&mut ui, list, ("Row", "Name"), &mut made, &[(0, key, "Listed")]).unwrap();
     let number = find_named(&ui, made[0].tile, "Number").unwrap();
     let mut row = Row { key, name: "Listed".into(), value: value.map(str::to_owned), ..Default::default() };
     write_rows(&mut ui, &made, std::slice::from_ref(&row));

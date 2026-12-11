@@ -3,7 +3,7 @@
 //! Composes and validates through Naga:
 //! - the compute shader (`bend_shadows_compute.wesl`) for both single-sampled and MSAA depth;
 //! - world material shaders with `pbr_functions` patched for both display-value and Physical PBR
-//!   lighting, with and without `NVF_BEND_SHADOWS`, verifying binding 53 is declared iff
+//!   lighting, with and without `NVF_BEND_SHADOWS`, verifying binding 57 is declared iff
 //!   `NVF_BEND_SHADOWS && !FIRST_PERSON_DEPTH`.
 
 mod support;
@@ -54,9 +54,9 @@ fn world_materials_compile_with_bend_shadows_in_display_and_physical_lighting() 
                 let compiled = compiler.compile(shader, &defs);
                 let first_person = defs.contains(&"FIRST_PERSON_DEPTH");
                 assert_eq!(
-                    binds(&compiled, 0, 53),
+                    binds(&compiled, 0, 57),
                     on && !first_person,
-                    "physical={physical} {shader} {defs:?}: binding 53 iff NVF_BEND_SHADOWS && !FIRST_PERSON_DEPTH"
+                    "physical={physical} {shader} {defs:?}: binding 57 iff NVF_BEND_SHADOWS && !FIRST_PERSON_DEPTH"
                 );
                 assert!(
                     compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),

@@ -9,7 +9,7 @@ beyond reading the game data.
 |---|---|---|---|
 | **Original game** | `F:\SteamLibrary\steamapps\common\Fallout New Vegas` | Steam only | `Data\*.esm`, `*.bsa`, loose files: **read-only input** for NVForever |
 | **NVForever program** | `C:\Games\NVForever\` (any folder outside the game) | installer / you | `nvforever.exe`, `fnvtool.exe`, `schemas\` |
-| **NVForever home** | `Documents\My Games\NVForever\` (or `NVFOREVER_HOME`) | NVForever | `NVForever.ini`, `plugins.txt` (its own load order), `saves\`, `logs\` (run logs, crash reports), `mods\` |
+| **NVForever home** | `Documents\My Games\NVForever\` (or `NVFOREVER_HOME`) | NVForever | `NVForever.ini`, `plugins.txt` (its own load order), `saves\`, `logs\` (run logs, crash reports), `mods\`, `themes\` (the launcher's player-made themes) |
 | NVForever cache | `%LOCALAPPDATA%\NVForever\cache\` (`<home>\cache` with `NVFOREVER_HOME`) | NVForever | generated LOD; can be deleted |
 
 The home is beside the original game's own `My Games\FalloutNV` (owner request

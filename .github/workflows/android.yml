@@ -2,6 +2,15 @@ name: android-test-apk
 
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo profile for the native Android library
+        required: false
+        default: android-dev
+        type: choice
+        options:
+          - android-dev
+          - release
   pull_request:
     paths:
       - 'android/**'
@@ -29,7 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine -> target-android
-          shared-key: android-arm64-dev
+          shared-key: ${{ inputs.profile == 'release' && 'android-arm64-release' || 'android-arm64-dev' }}
       - name: Java 17 and pinned Android SDK/NDK
         shell: bash
         run: |
@@ -73,9 +82,16 @@ jobs:
       - name: Skinning WESL, SPIR-V and matrix layout controls
         shell: bash
         run: cargo test --manifest-path tools/android/skinning-check/Cargo.toml --target-dir target-android-cpu --locked --jobs 6
-      - name: Build the signed development APK
+      - name: Build the signed ARM64 test APK
         shell: bash
-        run: python3 tools/android/build.py --jobs 2
+        env:
+          NVF_ANDROID_PROFILE: ${{ inputs.profile || 'android-dev' }}
+        run: |
+          args=(--jobs 2)
+          if [[ "$NVF_ANDROID_PROFILE" == "release" ]]; then
+            args+=(--release)
+          fi
+          python3 tools/android/build.py "${args[@]}"
       - name: Build the unsigned release package and verify Android privacy policy
         shell: bash
         run: |
@@ -108,7 +124,7 @@ jobs:
             grep -E ' T Java_org_nvforever_android_MobileLauncher_request$'
       - uses: actions/upload-artifact@v7
         with:
-          name: NVForever-Android-arm64-test
+          name: ${{ inputs.profile == 'release' && 'NVForever-Android-arm64-release' || 'NVForever-Android-arm64-test' }}
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
             android-apk-verification.json

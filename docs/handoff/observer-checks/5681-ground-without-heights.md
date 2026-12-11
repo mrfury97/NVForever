@@ -29,3 +29,12 @@ GreenhouseWorld01 −1 −2` put the player at (−647, −6011, 1003.4); drops 
 there, as NVForever has it. Still open: whether textured ground is drawn (the
 screenshots were black: the window was not in front). Needs a run with the window in
 front.
+
+## Second try, 2026-12-09 (screenshots failed again)
+
+[observed: capture o37e_ground_shots_5681, save nvfstrip] The heights came out the same:
+GreenhouseWorld01 arrival z 1003.3, FreesideWorld (−5, −3) at the centre and 60 units inside the
+east edge z 1003.8. All eight screenshots (level and looking down, at each spot) failed with
+"StretchBlt failed", although a helper kept the game window in front for the whole run. The
+textured-ground part needs a person at the keyboard or another way of taking the picture
+(a desktop recording).

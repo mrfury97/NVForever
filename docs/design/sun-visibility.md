@@ -300,3 +300,13 @@ aid `NVF_PLAY_DEBUG_CLOUD_SHADOW=<plane height>,<repeat>,<strength>[,<direction>
   are still open.
 - Night: the moon's light takes the same factor at the same strength [engineering choice,
   not looked at].
+
+## 9. One sun contact term a frame
+
+[design: roadmap decision of 2026-12-09, #6214; graphics-enhanced.md §8.4] A frame has at
+most one screen-space term that darkens the sun's direct light near a contact. Today that
+is the occlusion pass's sun contact under Physical lighting (with Ambient occlusion on;
+graphics-enhanced.md §3.25). Where the Bend
+screen-space sun shadows row (#5963) is on, Bend is that term and the occlusion pass's contact is skipped, so
+the two never both darken a pixel. A feature that adds another such term says here which
+one it replaces.

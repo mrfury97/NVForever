@@ -461,6 +461,21 @@ pub fn unlock_challenge(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Str
     none()
 }
 
+/// The challenge's active lock state [hypothesis]. The GECK references describe the
+/// start-disabled flag and the command that enables progression.
+/// https://geckwiki.com/index.php?title=ChallengeLocked
+/// https://geckwiki.com/index.php?title=UnlockChallenge
+pub(super) fn challenge_locked(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let locked = a.opt_form(0).is_some_and(|id| {
+        g.data.challenges.get(&id).is_some_and(|flags| flags & crate::challenges::START_DISABLED != 0)
+            && !g.player.challenges.get(&id).is_some_and(|state| state.unlocked)
+    });
+    yes(locked)
+}
+
+#[cfg(test)]
+mod challenge_locked_tests;
+
 /// 1 once the challenge was completed (a recurring one at least once) [documented:
 /// catalogue summary]. Completion is reported by the challenge system (Layer 6) or a
 /// runner input.
@@ -508,9 +523,9 @@ pub fn set_pc_can_use_power_armor(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<
 }
 
 /// The message the player gets on trying to wear power armour without the training: the
-/// masters' `PowerArmorMessage` ("You lack the specialized training needed to move in
-/// Power Armor.", a message box) [observed: MESG 00058FEF, the one message of the
-/// masters with that text; hypothesis: that the engine shows it on the refusal, as the
+/// masters' `PowerArmorMessage` (a message box saying the player lacks the training to
+/// move in power armour) [observed: MESG 00058FEF, the one message of the masters that
+/// says so; hypothesis: that the engine shows it on the refusal, as the
 /// box flag says it is a box]. It waits for the open menu (the Pip-Boy) to close, as any
 /// message box shown under a menu (`Game::show_box`). Returns the message, `None` when
 /// the load order has none.

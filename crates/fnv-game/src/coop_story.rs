@@ -8,9 +8,17 @@
 //!   (nvf-play `coop_companions`). Dead Money's collar and jumpsuit, the gear
 //!   it takes, Old World Blues' gown: all come from scripts [observed: DM SCPT
 //!   0x0100C59E `player.RemoveAllItems`, OWB adds and equips the Patient Gown].
+//! - **Hand-outs count too** ([`HandOut`]): what the host's quest scripts hand out and
+//!   this guest took (`crate::coop_rewards::Gift`: items, notes, Caravan cards) is
+//!   recorded with the quest and stage that gave it. It goes with the rest of the story
+//!   when the guest leaves, unless this character claimed that stage with the host
+//!   (`Game::coop_story_to_undo`): the guest's own save holds what its own game's story
+//!   reaches, not what it merely saw in the host's quest log [design: only progress made together reaches the own save,
+//!   docs/design/coop-shared-progress.md §2 "other story items are taken back
+//!   when it leaves"].
 //! - **What does not.** What the player picks up, buys, loots or is paid, its XP, and
-//!   the rewards shared when the host finishes a quest (`crate::coop_rewards`): none of
-//!   that comes through a script function on the player [design: normal loot and rewards the guest earns stay]. The console's lines do not count either
+//!   the rewards shared when the host finishes a quest (`crate::coop_rewards`): XP and
+//!   caps are the character's (a quest the guest does not hold still pays it) [design: normal loot and rewards the guest earns stay]. The console's lines do not count either
 //!   (the player's own), except under the test aid that makes them (`console_counts`).
 //! - **Undoing it** ([`CoopStory::undo_on`]): the guest's own save is its game as it was
 //!   when it joined with the character as it is now (`GameSnapshot::with_character_of`).
@@ -27,9 +35,33 @@ use fnv_sim::inventory::Extra;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What a hand-out gave this guest (module notes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandOutKind {
+    /// An item in the inventory.
+    Item,
+    /// A note filed with the player's notes.
+    Note,
+    /// A Caravan card joined to the player's cards.
+    Card,
+}
+
+/// One thing the host's quests handed this guest, with what gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandOut {
+    pub item: FormId,
+    pub count: i32,
+    pub kind: HandOutKind,
+    /// The quest whose script gave it, and the stage then (`crate::coop_rewards::Gift`).
+    pub quest: Option<FormId>,
+    pub stage: Option<i32>,
+}
+
 /// The host's story's net changes to the guest's player (see the module notes).
 #[derive(Debug, Clone, Default)]
 pub struct CoopStory {
+    /// What the host's quests handed out and this guest took, in order.
+    pub hand_outs: Vec<HandOut>,
     /// Items by base form and extra data (not equipped), net count added (taken: < 0).
     pub items: Vec<(FormId, Extra, i32)>,
     /// Perks changed, with the rank the player had before the first change.
@@ -64,7 +96,31 @@ fn add_group(list: &mut Vec<(FormId, Extra, i32)>, item: FormId, extra: Extra, n
 
 impl CoopStory {
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.perks.is_empty() && self.spells.is_empty() && self.unequip.is_empty()
+        self.items.is_empty() && self.perks.is_empty() && self.spells.is_empty() && self.unequip.is_empty() && self.hand_outs.is_empty()
+    }
+
+    /// Record a hand-out this guest took.
+    pub fn record_hand_out(&mut self, h: HandOut) {
+        self.hand_outs.push(h);
+    }
+
+    /// This record with the hand-outs `earned` returns true for left out (they stay in
+    /// the character), and the items among the rest turned into given items, so
+    /// [`CoopStory::undo_on`] takes those back like the story's own. Notes and cards stay
+    /// hand-outs: they are not inventory.
+    pub fn with_hand_outs_settled(&self, earned: impl Fn(&HandOut) -> bool) -> CoopStory {
+        let mut s = self.clone();
+        s.hand_outs.clear();
+        for h in &self.hand_outs {
+            if earned(h) {
+                continue;
+            }
+            match h.kind {
+                HandOutKind::Item => add_group(&mut s.items, h.item, Extra::default(), h.count),
+                HandOutKind::Note | HandOutKind::Card => s.hand_outs.push(*h),
+            }
+        }
+        s
     }
 
     /// Record the change from `before` to `after` (the player's items around a script call).
@@ -158,6 +214,24 @@ impl CoopStory {
                     inv.add_extra(item, -n, extra);
                     done.push(format!("{} x {item} the story took given back", -n));
                 }
+            }
+        }
+        for h in &self.hand_outs {
+            match h.kind {
+                HandOutKind::Note => {
+                    if s.player.notes.remove(&h.item) {
+                        done.push(format!("note {} the story filed taken back", h.item));
+                    }
+                }
+                HandOutKind::Card => {
+                    for _ in 0..h.count.max(1) {
+                        if let Some(i) = s.player.caravan.cards.iter().rposition(|c| *c == h.item) {
+                            s.player.caravan.cards.remove(i);
+                            done.push(format!("Caravan card {} the story gave taken back", h.item));
+                        }
+                    }
+                }
+                HandOutKind::Item => {}
             }
         }
         for (&perk, &before) in &self.perks {

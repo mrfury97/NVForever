@@ -51,6 +51,29 @@ pub struct Mapping {
     hats_mapped: u8,
 }
 
+/// NVForever patch (#6487). Linux drivers that follow the kernel's gamepad document (`xpad`,
+/// `xone`, `xpadneo`) give the analog triggers only as `ABS_Z`/`ABS_RZ`, which the default
+/// mapping leaves as the `LeftZ`/`RightZ` axes, so a pad missing from the controller database
+/// had no triggers. When the pad has no trigger of its own (`BTN_TL2`/`BTN_TR2` or the
+/// `ABS_HAT2*` pressure axes), `ABS_Z` and `ABS_RZ` become `LeftTrigger2`/`RightTrigger2`, as
+/// the database's own Linux lines map them (`lefttrigger:a2`, `righttrigger:a5`). Only for a
+/// pad whose right stick is on `ABS_RX`/`ABS_RY`, as that document lays it out: an older
+/// joystick-style pad puts its right stick on `ABS_Z`/`ABS_RZ`, and a stick at rest read as
+/// a trigger would hold the trigger half pressed. [documented: Linux
+/// `Documentation/input/gamepad.rst`, "Triggers" and "Analog-sticks"]
+fn z_axes_as_triggers(mappings: &mut FnvHashMap<EvCode, AxisOrBtn>) {
+    if !(mappings.contains_key(&nec::AXIS_RSTICKX) && mappings.contains_key(&nec::AXIS_RSTICKY)) {
+        return;
+    }
+    let has = |m: &FnvHashMap<EvCode, AxisOrBtn>, b: Button| m.values().any(|v| *v == AxisOrBtn::Btn(b));
+    if !has(mappings, Button::LeftTrigger2) && mappings.contains_key(&nec::AXIS_LEFTZ) {
+        mappings.insert(nec::AXIS_LEFTZ, AxisOrBtn::Btn(Button::LeftTrigger2));
+    }
+    if !has(mappings, Button::RightTrigger2) && mappings.contains_key(&nec::AXIS_RIGHTZ) {
+        mappings.insert(nec::AXIS_RIGHTZ, AxisOrBtn::Btn(Button::RightTrigger2));
+    }
+}
+
 impl Mapping {
     pub fn new() -> Self {
         Mapping {
@@ -161,6 +184,11 @@ impl Mapping {
             if !gamepad.buttons().contains(btn) {
                 mappings.remove(btn);
             }
+        }
+
+        // NVForever patch (#6487): see `z_axes_as_triggers`.
+        if cfg!(target_os = "linux") {
+            z_axes_as_triggers(&mut mappings);
         }
 
         Mapping {
@@ -824,6 +852,46 @@ mod tests {
                             box},a:b0,b:b2,y:b3,x:b1,start:b7,rightshoulder:b6,dpup:h0.1,dpleft:\
                             h0.8,dpdown:h0.4,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,\
                             lefttrigger:a4,righttrigger:a5,";
+
+    /// NVForever patch (#6487): `ABS_Z`/`ABS_RZ` become the triggers only when the pad has no
+    /// trigger of its own; a pad without them is left alone.
+    #[test]
+    fn z_axes_become_triggers_without_trigger_buttons() {
+        let mut xpad: FnvHashMap<EvCode, AxisOrBtn> = FnvHashMap::default();
+        xpad.insert(nec::AXIS_LSTICKX, AxisOrBtn::Axis(Axis::LeftStickX));
+        xpad.insert(nec::AXIS_RSTICKX, AxisOrBtn::Axis(Axis::RightStickX));
+        xpad.insert(nec::AXIS_RSTICKY, AxisOrBtn::Axis(Axis::RightStickY));
+        xpad.insert(nec::AXIS_LEFTZ, AxisOrBtn::Axis(Axis::LeftZ));
+        xpad.insert(nec::AXIS_RIGHTZ, AxisOrBtn::Axis(Axis::RightZ));
+        super::z_axes_as_triggers(&mut xpad);
+        assert_eq!(xpad.get(&nec::AXIS_LEFTZ), Some(&AxisOrBtn::Btn(Button::LeftTrigger2)));
+        assert_eq!(xpad.get(&nec::AXIS_RIGHTZ), Some(&AxisOrBtn::Btn(Button::RightTrigger2)));
+        assert_eq!(xpad.get(&nec::AXIS_LSTICKX), Some(&AxisOrBtn::Axis(Axis::LeftStickX)));
+
+        // A joystick-style pad: its right stick is on ABS_Z/ABS_RZ, so they stay axes.
+        let mut joystick: FnvHashMap<EvCode, AxisOrBtn> = FnvHashMap::default();
+        joystick.insert(nec::AXIS_LSTICKX, AxisOrBtn::Axis(Axis::LeftStickX));
+        joystick.insert(nec::AXIS_LEFTZ, AxisOrBtn::Axis(Axis::LeftZ));
+        joystick.insert(nec::AXIS_RIGHTZ, AxisOrBtn::Axis(Axis::RightZ));
+        super::z_axes_as_triggers(&mut joystick);
+        assert_eq!(joystick.get(&nec::AXIS_LEFTZ), Some(&AxisOrBtn::Axis(Axis::LeftZ)));
+        assert_eq!(joystick.get(&nec::AXIS_RIGHTZ), Some(&AxisOrBtn::Axis(Axis::RightZ)));
+
+        let mut own: FnvHashMap<EvCode, AxisOrBtn> = FnvHashMap::default();
+        own.insert(nec::AXIS_RSTICKX, AxisOrBtn::Axis(Axis::RightStickX));
+        own.insert(nec::AXIS_RSTICKY, AxisOrBtn::Axis(Axis::RightStickY));
+        own.insert(nec::BTN_LT2, AxisOrBtn::Btn(Button::LeftTrigger2));
+        own.insert(nec::AXIS_RT2, AxisOrBtn::Btn(Button::RightTrigger2));
+        own.insert(nec::AXIS_LEFTZ, AxisOrBtn::Axis(Axis::LeftZ));
+        own.insert(nec::AXIS_RIGHTZ, AxisOrBtn::Axis(Axis::RightZ));
+        super::z_axes_as_triggers(&mut own);
+        assert_eq!(own.get(&nec::AXIS_LEFTZ), Some(&AxisOrBtn::Axis(Axis::LeftZ)));
+        assert_eq!(own.get(&nec::AXIS_RIGHTZ), Some(&AxisOrBtn::Axis(Axis::RightZ)));
+
+        let mut none: FnvHashMap<EvCode, AxisOrBtn> = FnvHashMap::default();
+        super::z_axes_as_triggers(&mut none);
+        assert!(none.is_empty());
+    }
 
     const BUTTONS: [EvCode; 15] = [
         nec::BTN_SOUTH,

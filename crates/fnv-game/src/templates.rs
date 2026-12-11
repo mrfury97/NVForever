@@ -150,6 +150,27 @@ impl GameData {
         Some((id, def))
     }
 
+    /// The creature whose own Is Ghost and Invulnerable flags `reference` (placed with
+    /// `base`) has: an actor template's Base Data does not supply them, but a leveled
+    /// list's pick stands for the actor, so `TPLT` is followed only while it names a
+    /// list and the Base Data flag is set (a spawn base whose list picked the
+    /// placeholder is a ghost, dead-on-spawn.md §4.1; `VHDYesMan` keeps its own
+    /// Invulnerable over `VMQTopsYesMan`) [hypothesis for the list case; observed for the
+    /// actor case: docs/spec-notes/actor-flags.md §3, #6518].
+    pub fn own_flags_source_at_with(&self, base: FormId, reference: FormId, at: LevelAt, lists: &impl Fn(FormId) -> Option<LeveledActorDef>) -> Option<(FormId, &ActorDef)> {
+        let mut picks = Picks::at(reference, at);
+        let mut id = self.actor_base_with(base, &mut picks, lists)?;
+        let mut def = self.actors.get(&id)?;
+        for _ in 0..MAX_DEPTH {
+            let next = def.template.filter(|t| def.template_base && !self.actors.contains_key(t)).and_then(|t| self.actor_base_with(t, &mut picks, lists));
+            match next {
+                Some(t) => (id, def) = (t, &self.actors[&t]),
+                None => break,
+            }
+        }
+        Some((id, def))
+    }
+
     /// The actor record a base form's NVSE getters read a group from, with no reference
     /// and so no leveled pick: follow `TPLT` from `base` through actor records while the
     /// group's flag (`from_template`) is set [observed: tmpl2 in #1057]. A chain that

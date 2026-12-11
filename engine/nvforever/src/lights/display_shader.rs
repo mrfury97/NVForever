@@ -503,7 +503,7 @@ const PHYSICAL_EDITS: [(&str, &str); 8] = [
     (
         "        direct_light += light_contrib * shadow;",
         "        @if(!FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * shadow; // nvf_physical_point
+        direct_light += light_contrib * max(shadow, 0.0); // nvf_physical_point
         @if(FIRST_PERSON_DEPTH)
         var nvf_fp_contrib = light_contrib;
         @if(FIRST_PERSON_DEPTH)
@@ -511,12 +511,12 @@ const PHYSICAL_EDITS: [(&str, &str); 8] = [
             nvf_fp_contrib = nvf_first_person_physical(light_id, light_contrib, lighting::point_light(light_id, &lighting_input, false, true));
         }
         @if(FIRST_PERSON_DEPTH)
-        direct_light += nvf_fp_contrib * shadow; // nvf_physical_point",
+        direct_light += nvf_fp_contrib * max(shadow, 0.0); // nvf_physical_point",
     ),
     (
         "        direct_light += light_contrib * shadow;",
         "        @if(!FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * shadow; // nvf_physical_spot
+        direct_light += light_contrib * max(shadow, 0.0); // nvf_physical_spot
         @if(FIRST_PERSON_DEPTH)
         var nvf_fp_contrib = light_contrib;
         @if(FIRST_PERSON_DEPTH)
@@ -524,7 +524,7 @@ const PHYSICAL_EDITS: [(&str, &str); 8] = [
             nvf_fp_contrib = nvf_first_person_physical(light_id, light_contrib, lighting::spot_light(light_id, &lighting_input, false));
         }
         @if(FIRST_PERSON_DEPTH)
-        direct_light += nvf_fp_contrib * shadow; // nvf_physical_spot",
+        direct_light += nvf_fp_contrib * max(shadow, 0.0); // nvf_physical_spot",
     ),
     (
         "    indirect_light += environment_light.diffuse * diffuse_occlusion;

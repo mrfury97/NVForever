@@ -310,9 +310,40 @@ fn user_controller_db_in(root: &Path) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Whether a start uses the launcher's mods folder: not when Mod Organizer 2 started it
+/// (`mo2_start`: its virtual file system shows MO2's mods in Data), unless the start names
+/// launcher mod folders itself (`--mod-layer`) (#6738, docs/mod-organizer-2.md).
+pub fn launcher_mods_used(mo2_start: bool, mod_layers_given: bool) -> bool {
+    !mo2_start || mod_layers_given
+}
+
+/// The start's line about the launcher's mods folder (#6738).
+pub fn launcher_mods_line(used: bool, mo2_start: bool, mod_layers_given: bool, layers: usize) -> String {
+    if !used {
+        return "setup: launcher mods folder: not used (Mod Organizer 2 start: its mods are in Data)".into();
+    }
+    let how = if mod_layers_given { "the launcher's enabled folders" } else { "every folder, in name order" };
+    let mo2 = if mo2_start { ", over Mod Organizer 2's" } else { "" };
+    format!("setup: launcher mods folder: {layers} folder(s) layered ({how}{mo2})")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6738: a start from Mod Organizer 2 layers none of the launcher's mod folders unless
+    /// it names them; every other start uses them; the log line says which.
+    #[test]
+    fn mo2_start_uses_no_launcher_mods() {
+        assert!(!launcher_mods_used(true, false));
+        assert!(launcher_mods_used(true, true));
+        assert!(launcher_mods_used(false, false));
+        assert!(launcher_mods_used(false, true));
+        assert_eq!(launcher_mods_line(false, true, false, 0), "setup: launcher mods folder: not used (Mod Organizer 2 start: its mods are in Data)");
+        assert_eq!(launcher_mods_line(true, false, false, 3), "setup: launcher mods folder: 3 folder(s) layered (every folder, in name order)");
+        assert_eq!(launcher_mods_line(true, false, true, 2), "setup: launcher mods folder: 2 folder(s) layered (the launcher's enabled folders)");
+        assert_eq!(launcher_mods_line(true, true, true, 1), "setup: launcher mods folder: 1 folder(s) layered (the launcher's enabled folders, over Mod Organizer 2's)");
+    }
 
     #[test]
     fn user_controller_db_in_returns_file_when_present() {

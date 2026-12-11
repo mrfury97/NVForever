@@ -1139,6 +1139,35 @@ fn a_shape_changed_before_every_update_is_told_once() {
 }
 
 #[test]
+fn the_reshape_warning_names_every_kind_of_change_in_the_run() {
+    // [design] A clean update resets the reshape tally; a run driven by one call with a
+    // second call also reshaping tiles reports both kinds sorted by count with their last
+    // affected tile paths.
+    let mut ui = loaded();
+    let menu = ui.menu("TestMenu").unwrap();
+    ui.set_trait(menu, "_before", Value::Num(1.0));
+    ui.update();
+    ui.update();
+    let src = MemSource::default();
+    let mut told = Vec::new();
+    for n in 0..130 {
+        assert!(ui.inject_text(&src, "TestMenu", &format!(r#"<rect name="Row{n}"/>"#)));
+        if n == 119 {
+            ui.set_trait(menu, "_last_change", Value::Num(1.0));
+        }
+        ui.update();
+        told.extend(ui.take_reshape_warning());
+    }
+    let [line] = told.as_slice() else { panic!("{told:?}") };
+    assert!(line.contains("last change: set_trait called at"), "{line}");
+    let kinds = line.split_once("changes in the run: ").unwrap().1;
+    let parts: Vec<&str> = kinds.split(", ").collect();
+    assert_eq!(parts.len(), 2, "{line}");
+    assert!(parts[0].starts_with("inject_text at") && parts[0].contains(" x120 (last on TestMenu/Row119)"), "{line}");
+    assert!(parts[1].starts_with("set_trait at") && parts[1].contains(" x1 (last on TestMenu)"), "{line}");
+}
+
+#[test]
 fn a_nested_loose_uio_include_counts_every_tile_it_adds() {
     // [design: #1061] The loose include includes an archived file, which includes another.
     let src = MemSource::default()
@@ -1441,13 +1470,13 @@ fn unprefixed_game_string_entities_resolve_without_breaking_constants() {
     assert_eq!(ui.get_string("Popup/Buttons/Copied/string").as_deref(), Some("Cancel"));
     assert_eq!(ui.get_string("Popup/Buttons/Override/string").as_deref(), Some("Plugin Back"));
     assert_eq!(ui.get_string("Popup/Buttons/MissingPrefixed/string").as_deref(), Some(""));
-    // Constants and unknown unprefixed entities stay Value::Sym and do not pollute game_strings_read.
+    // Stock symbols keep their type. Unknown strings retain spelling without recording a GMST miss.
     assert_eq!(ui.get("Popup/class"), Some(&Value::Sym("startmenu".into())));
     assert_eq!(ui.get("Popup/Buttons/Ok/justify"), Some(&Value::Sym("center".into())));
     assert_eq!(ui.get("Popup/Buttons/Ok/visible"), Some(&Value::Sym("true".into())));
     assert_eq!(ui.get("Popup/Buttons/Cancel/visible"), Some(&Value::Sym("false".into())));
     assert_eq!(ui.get("Popup/Buttons/Icon/zoom"), Some(&Value::Sym("scale".into())));
-    assert_eq!(ui.get("Popup/Buttons/Unknown/string"), Some(&Value::Sym("snvfunknownplain".into())));
+    assert_eq!(ui.get("Popup/Buttons/Unknown/string"), Some(&Value::Str("&sNvfUnknownPlain;".into())));
     // Built-in label tracking distinguishes built-in labels from load-order overrides and compound text.
     let ok = ui.find_tile("Popup/Buttons/Ok").unwrap();
     let ov = ui.find_tile("Popup/Buttons/Override").unwrap();
@@ -2461,5 +2490,287 @@ fn missing_user_trait_target_requires_a_menu_root() {
             assert_eq!(ui.get_float(&missing), None, "{root}");
             assert_eq!(ui.missing_user_trait_target("Custom/_name", count), Some((menu, "_name")));
         }
+    }
+}
+
+#[test]
+fn same_name_sibling_resolves_preceding_row_without_cycle_drift() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="ListMenu">
+          <rect name="ListBox"/>
+          <template name="RowTpl">
+            <hotrect name="RowTpl">
+              <_height>36</_height>
+              <_total_height>
+                <copy src="me()" trait="_height"/>
+                <add src="sibling(Entry)" trait="_total_height"/>
+              </_total_height>
+              <y>
+                <copy src="sibling(Entry)" trait="y"/>
+                <add src="sibling(Entry)" trait="_height"/>
+                <max>0</max>
+              </y>
+            </hotrect>
+          </template>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "m.xml").unwrap();
+    for _ in 0..4 {
+        ui.add_from_template(&src, "ListMenu/ListBox", "RowTpl", Some("Entry")).unwrap();
+    }
+    // Multiple update passes must converge stably to 0, 36, 72, 108 (never cycle-diverge).
+    for _ in 0..8 {
+        ui.update();
+    }
+    let lb = ui.find_tile("ListMenu/ListBox").unwrap();
+    let kids = ui.tile(lb).children.clone();
+    assert_eq!(kids.len(), 4);
+    let ys: Vec<f64> = kids.iter().map(|&k| ui.tile(k).get("y").unwrap().num()).collect();
+    let totals: Vec<f64> = kids.iter().map(|&k| ui.tile(k).get("_total_height").unwrap().num()).collect();
+    assert_eq!(ys, vec![0.0, 36.0, 72.0, 108.0]);
+    assert_eq!(totals, vec![36.0, 72.0, 108.0, 144.0]);
+    assert_eq!(ui.get_float("ListMenu/ListBox/Entry:0/_total_height"), Some(144.0));
+}
+
+#[test]
+fn same_name_sibling_skips_interleaved_siblings_and_keeps_different_name_lookup() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="ListMenu">
+          <rect name="ListBox">
+            <rect name="Entry">
+              <_idx>1</_idx>
+              <_prev><copy src="sibling(Entry)" trait="_idx"/></_prev>
+              <_other><copy src="sibling(Footer)" trait="_tag"/></_other>
+            </rect>
+            <rect name="Separator">
+              <_idx>99</_idx>
+            </rect>
+            <rect name="Entry">
+              <_idx>2</_idx>
+              <_prev><copy src="sibling(Entry)" trait="_idx"/></_prev>
+              <_other><copy src="sibling(Footer)" trait="_tag"/></_other>
+            </rect>
+            <rect name="Separator">
+              <_idx>100</_idx>
+            </rect>
+            <rect name="Entry">
+              <_idx>3</_idx>
+              <_prev><copy src="sibling(Entry)" trait="_idx"/></_prev>
+              <_other><copy src="sibling(Footer)" trait="_tag"/></_other>
+            </rect>
+            <rect name="Footer">
+              <_tag>42</_tag>
+            </rect>
+          </rect>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "m.xml").unwrap();
+    ui.update();
+    let lb = ui.find_tile("ListMenu/ListBox").unwrap();
+    let entries: Vec<_> = ui.tile(lb).children.iter().copied().filter(|&k| ui.tile(k).name == "Entry").collect();
+    assert_eq!(entries.len(), 3);
+    // First Entry has no preceding Entry (resolves to None -> 0.0); later entries skip Separator.
+    let prevs: Vec<f64> = entries.iter().map(|&k| ui.tile(k).get("_prev").unwrap().num()).collect();
+    assert_eq!(prevs, vec![0.0, 1.0, 2.0]);
+    // Different-name sibling(Footer) still resolves forward to Footer even though it appears later.
+    let others: Vec<f64> = entries.iter().map(|&k| ui.tile(k).get("_other").unwrap().num()).collect();
+    assert_eq!(others, vec![42.0, 42.0, 42.0]);
+}
+
+#[test]
+fn missing_builtin_numeric_trait_target_matches_standard_omitted_traits_only() {
+    let mut ui = Ui::new();
+    let source = MemSource::default().with(
+        "inv.xml",
+        r#"<menu name="InventoryMenu">
+            <rect name="IM_MainRect">
+                <image name="IM_ItemIcon"><width>380</width><height>380</height></image>
+                <rect name="Dup"/><rect name="Dup"/>
+            </rect>
+        </menu>"#,
+    );
+    let _menu = ui.load_menu(&source, "inv.xml").unwrap();
+    let icon = ui.find_tile("InventoryMenu/IM_MainRect/IM_ItemIcon").unwrap();
+    for count in [crate::Count::FromFirst, crate::Count::FromLast] {
+        assert_eq!(
+            ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/depth", count),
+            Some((icon, "depth")),
+        );
+        assert_eq!(
+            ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/ALPHA", count),
+            Some((icon, "ALPHA")),
+        );
+        assert_eq!(
+            ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/user7", count),
+            Some((icon, "user7")),
+        );
+        assert_eq!(
+            ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/user23", count),
+            Some((icon, "user23")),
+        );
+        // Existing, unsourced/out-of-range, unknown, non-ASCII UTF-8, visible, ambiguous, or pseudo-root paths are rejected.
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/width", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/bogus", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/wraplines", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/dragstartx", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/user24", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/fooé", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/IM_ItemIcon/visible", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("InventoryMenu/IM_MainRect/Dup/alpha", count), None);
+        assert_eq!(ui.missing_builtin_numeric_trait_target("globals()/alpha", count), None);
+    }
+}
+
+#[test]
+fn omitted_builtin_alpha_brightness_and_visible_read_live_defaults_and_track_writes() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="TestMenu">
+          <text name="text_host">
+            <font>2</font>
+            <image name="child_a">
+              <alpha><copy src="parent" trait="alpha"/></alpha>
+              <brightness><copy src="parent" trait="brightness"/></brightness>
+              <visible><copy src="parent" trait="visible"/></visible>
+            </image>
+            <image name="child_b">
+              <alpha><copy src="parent" trait="ALPHA"/></alpha>
+              <brightness><copy src="parent" trait="BRIGHTNESS"/></brightness>
+              <visible><copy src="parent" trait="VISIBLE"/></visible>
+            </image>
+          </text>
+          <image name="image_host">
+            <x>0</x><y>0</y><width>2</width><height>60</height>
+            <image name="img_child">
+              <alpha><copy src="parent" trait="alpha"/></alpha>
+              <brightness><copy src="parent" trait="brightness"/></brightness>
+              <visible><copy src="parent" trait="visible"/></visible>
+            </image>
+          </image>
+          <rect name="rect_host"><x>0</x></rect>
+          <rect name="probe">
+            <user0><copy src="sibling(text_host)" trait="red"/></user0>
+            <user1><copy src="sibling(text_host)" trait="_missing"/></user1>
+            <user2><copy src="sibling(nonexistent)" trait="alpha"/></user2>
+            <user3><copy src="screen" trait="alpha"/></user3>
+            <user4><copy src="strings" trait="alpha"/></user4>
+            <user5><copy src="globals" trait="alpha"/></user5>
+            <user6><copy src="globals" trait="visible"/></user6>
+            <user7><copy src="globals" trait="brightness"/></user7>
+            <user8><copy src="sibling(text_host)" trait="alpha"/></user8>
+            <user9><copy src="sibling(text_host)" trait="brightness"/></user9>
+            <user10><copy src="sibling(text_host)" trait="visible"/></user10>
+            <user11><copy src="sibling(rect_host)" trait="alpha"/></user11>
+            <user12><copy src="sibling(rect_host)" trait="brightness"/></user12>
+            <user13><copy src="sibling(rect_host)" trait="visible"/></user13>
+            <user14><copy src="parent" trait="alpha"/></user14>
+            <user15><copy src="parent" trait="brightness"/></user15>
+            <user16><copy src="parent" trait="visible"/></user16>
+          </rect>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "m.xml").unwrap();
+    ui.update();
+
+    // Omitted built-in traits on <text> read 255/255/1 (case-insensitive).
+    for child in ["child_a", "child_b"] {
+        assert_eq!(ui.get_float(&format!("TestMenu/text_host/{child}/alpha")), Some(255.0));
+        assert_eq!(ui.get_float(&format!("TestMenu/text_host/{child}/brightness")), Some(255.0));
+        assert_eq!(ui.get_float(&format!("TestMenu/text_host/{child}/visible")), Some(1.0));
+    }
+
+    // <image> stays at the previous 0.0 behavior for omitted alpha/brightness/visible until probed.
+    assert_eq!(ui.get_float("TestMenu/image_host/img_child/alpha"), Some(0.0));
+    assert_eq!(ui.get_float("TestMenu/image_host/img_child/brightness"), Some(0.0));
+    assert_eq!(ui.get_float("TestMenu/image_host/img_child/visible"), Some(0.0));
+
+    // Per-tile-kind defaults:
+    // <text>: alpha=255, brightness=255, visible=1
+    assert_eq!(ui.get_float("TestMenu/probe/user8"), Some(255.0));
+    assert_eq!(ui.get_float("TestMenu/probe/user9"), Some(255.0));
+    assert_eq!(ui.get_float("TestMenu/probe/user10"), Some(1.0));
+    // <rect>: alpha=0 (missing), brightness=0 (missing), visible=1
+    assert_eq!(ui.get_float("TestMenu/probe/user11"), Some(0.0));
+    assert_eq!(ui.get_float("TestMenu/probe/user12"), Some(0.0));
+    assert_eq!(ui.get_float("TestMenu/probe/user13"), Some(1.0));
+    // <menu>: brightness=0 (missing); omitted alpha and visible stay at 0 (absent) until probed
+    assert_eq!(ui.get_float("TestMenu/probe/user14"), Some(0.0));
+    assert_eq!(ui.get_float("TestMenu/probe/user15"), Some(0.0));
+    assert_eq!(ui.get_float("TestMenu/probe/user16"), Some(0.0));
+
+    // Mutating parent traits after initial evaluation must invalidate StructDep::MissingTrait.
+    let parent = ui.find_tile("TestMenu/text_host").unwrap();
+    ui.set_trait(parent, "alpha", Value::Num(128.0));
+    ui.set_trait(parent, "brightness", Value::Num(64.0));
+    ui.set_trait(parent, "visible", Value::Num(0.0));
+    ui.update();
+    for child in ["child_a", "child_b"] {
+        assert_eq!(ui.get_float(&format!("TestMenu/text_host/{child}/alpha")), Some(128.0));
+        assert_eq!(ui.get_float(&format!("TestMenu/text_host/{child}/brightness")), Some(64.0));
+        assert_eq!(ui.get_float(&format!("TestMenu/text_host/{child}/visible")), Some(0.0));
+    }
+    ui.set_trait(parent, "alpha", Value::Num(0.0));
+    ui.update();
+    for child in ["child_a", "child_b"] {
+        assert_eq!(ui.get_float(&format!("TestMenu/text_host/{child}/alpha")), Some(0.0));
+    }
+    let img_parent = ui.find_tile("TestMenu/image_host").unwrap();
+    ui.set_trait(img_parent, "alpha", Value::Num(192.0));
+    ui.update();
+    assert_eq!(ui.get_float("TestMenu/image_host/img_child/alpha"), Some(192.0));
+
+    // RGB, custom missing traits, unresolved sources, and special root tiles remain 0.0.
+    for u in 0..=7 {
+        assert_eq!(ui.get_float(&format!("TestMenu/probe/user{u}")), Some(0.0), "probe/user{u}");
+    }
+}
+
+#[test]
+fn missing_builtin_string_trait_target_matches_standard_omitted_string_traits_only() {
+    let src = MemSource::default().with(
+        "sample.xml",
+        r#"<menu name="SampleMenu">
+          <rect name="ContentRect">
+            <text name="LabelText"><font>2</font></text>
+            <image name="BadgeIcon"><filename>already.dds</filename></image>
+            <image name="EmptyIcon"><width>16</width></image>
+          </rect>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "sample.xml").unwrap();
+    ui.update();
+    let label = ui.find_tile("SampleMenu/ContentRect/LabelText").unwrap();
+    let empty_icon = ui.find_tile("SampleMenu/ContentRect/EmptyIcon").unwrap();
+    for count in [crate::Count::FromFirst, crate::Count::FromLast] {
+        assert_eq!(
+            ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/string", count),
+            Some((label, "string"))
+        );
+        assert_eq!(
+            ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/STRING", count),
+            Some((label, "STRING"))
+        );
+        assert_eq!(
+            ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/EmptyIcon/filename", count),
+            Some((empty_icon, "filename"))
+        );
+        // Existing traits, omitted texatlas/clicksound/mouseoversound, wrong tile kinds,
+        // non-string built-ins, bogus names, and pseudo-roots are rejected.
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/BadgeIcon/filename", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/BadgeIcon/texatlas", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/BadgeIcon/clicksound", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/clicksound", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/mouseoversound", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/BadgeIcon/string", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/filename", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/alpha", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/bogus", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("globals()/string", count), None);
     }
 }

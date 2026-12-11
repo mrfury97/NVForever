@@ -321,6 +321,14 @@ fn describe(g: &Game, kind: Kind) -> String {
         out += &format!("; last stage set: {} {stage}", g.data.name(quest));
     }
     if kind == Kind::ControlsHeld {
+        // Who turned them off, as `controls_locked` reports it (#6807: a hold in Camp
+        // McCarran named no source).
+        if let Some(c) = g.player.controls_disabled_by.as_ref().filter(|_| g.player.controls_disabled[0]) {
+            out += &format!("; held by {}", c.unit);
+            if let Some(r) = c.reference {
+                out += &format!(" on {}", g.data.name(r));
+            }
+        }
         let waiting = waiting_actors(g);
         if !waiting.is_empty() {
             out += &format!("; script packages: {}", waiting.join(", "));

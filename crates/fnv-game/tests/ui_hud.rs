@@ -1014,3 +1014,40 @@ fn mod_texts_without_a_width_are_measured_by_the_engine() {
     ui.set_trait(clock, ui_hud::MEASURED_MARK, Value::Num(1.0));
     assert!(ui_hud::unmeasured_texts(&ui).contains(&clock));
 }
+
+#[test]
+fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes() {
+    let mut ui = fixture();
+    screen(&mut ui, 1280.0, 800.0);
+    ui_hud::write(&mut ui, all_shown(), &texts());
+    ui.update();
+    assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(608.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(733.5));
+    // One-shot script relocation (e.g. moving HUDMainMenu/Info offscreen to replace the prompt).
+    assert!(ui.set_float("HUDMainMenu/Info/x", -5000.0));
+    assert!(ui.set_float("HUDMainMenu/ReticleCenter/x", -5000.0));
+    for _ in 0..3 {
+        ui_hud::write(&mut ui, all_shown(), &texts());
+        ui.update();
+    }
+    assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
+    // A screen-size change recomputes the layout and updates the coordinates.
+    screen(&mut ui, 1920.0, 1080.0);
+    ui_hud::write(&mut ui, all_shown(), &texts());
+    ui.update();
+    assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(693.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(818.5));
+
+    // A startup script moving HUDMainMenu/Info offscreen right after ui_hud::build
+    // (before the very first ui_hud::write runs) keeps its override across steady frames.
+    let mut built = copy_tree(&[]);
+    assert_eq!(built.get_float("HUDMainMenu/Info/x"), Some(0.0));
+    assert!(built.set_float("HUDMainMenu/Info/x", -5000.0));
+    screen(&mut built, 1280.0, 720.0);
+    for _ in 0..3 {
+        ui_hud::write(&mut built, all_shown(), &texts());
+        built.update();
+    }
+    assert_eq!(built.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
+}

@@ -339,6 +339,18 @@ impl<C> IdleSlot<C> {
         self.playing().is_some_and(|c| self.prev.is_some() || c.play.weight() >= 1.0)
     }
 
+    /// A package's idle stops now (fading out from where it is) when `package` asked for
+    /// it: RemoveScriptPackage took that package off (#6148: TTW's birth scene removes
+    /// the wheel-out package and moves the player to the playroom; finishing the 20 s
+    /// clip held the view past the "One Year Later" film) [hypothesis: the original ends
+    /// the idle with the package; design: a package that gives way to another still
+    /// finishes its pass, [`IdleSlot::check_owner`]].
+    fn stop_package(&mut self, package: FormId) {
+        if let Some(c) = self.cur.as_mut().filter(|c| c.source.of_package() && c.owner == Some(package)) {
+            c.play.stop();
+        }
+    }
+
     /// A package's or marker's idle that loops for ever leaves its loop once `owner`
     /// (the actor's package now, or the marker it stands at) is not what asked for it.
     fn check_owner(&mut self, owner_now: impl Fn(IdleSource) -> Option<FormId>) {
@@ -480,6 +492,22 @@ fn first_person_gameplay_idle(path: &str) -> (bool, bool) {
         Some("b42inspect") => (true, true),
         Some("b42inject" | "b42bash") => (true, false),
         _ => (false, false),
+    }
+}
+
+impl Playing<Arc<Clip>> {
+    /// Classify the resolved clip on the first-person rig. The cloned record can
+    /// keep its original scene section after a script replaces its animation [design].
+    fn set_first_person_camera_policy(&mut self, section: u8, movement_locked: bool) {
+        (self.gameplay_overlay, self.inspect) = if self.source == IdleSource::Script {
+            first_person_gameplay_idle(self.file.as_deref().unwrap_or_default())
+        } else {
+            (false, false)
+        };
+        self.holds = self.clip.tracks.iter().any(|(name, _)| name == CAMERA_NODE)
+            && !self.gameplay_overlay
+            && self.source != IdleSource::Activate
+            && camera_idle_holds(section, movement_locked);
     }
 }
 
@@ -1039,6 +1067,7 @@ pub fn drive(
     mut actors: Query<Drawn>,
     held: Query<&HeldWeapon>,
     mut holds: ResMut<IdleHolds>,
+    kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1108,6 +1137,10 @@ pub fn drive(
     let talk_parts = game.talk_parts();
     // Scripts' StopIdle and ForceStopIdle (`fnv_game::nvse_plugins`).
     let stops = std::mem::take(&mut game.gaps.idle_stops);
+    let package_stops = std::mem::take(&mut game.package_idle_stops);
+    for &(actor, package) in &package_stops {
+        info!("idle: {} lost its script package {}: the idle it asked for stops", game.data.name(actor), game.data.name(package));
+    }
     let pov_stops = std::mem::take(&mut game.gaps.idle_stop_pov);
     // The actors whose fidgets with the weapon away end now (`away_fidget_ends`): the
     // one playing, and one still waiting for its clip.
@@ -1136,6 +1169,9 @@ pub fn drive(
     for (_, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
         idle.0.check_owner(|s| owner_now(game, v.0, s));
+        for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == v.0) {
+            idle.0.stop_package(package);
+        }
         if stops.contains(&FormId(v.0)) || pov_stops.iter().any(|(a, _)| a.0 == v.0) {
             if let Some(c) = idle.0.cur.as_mut() {
                 c.play.stop();
@@ -1236,6 +1272,10 @@ pub fn drive(
     let player_seated = on_furniture(game, player_ref) && control.as_deref().is_some_and(|c| c.third_person_view()) && package_of(game, player_ref).is_none();
     if let Some(c) = pi.third.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && !player_seated) {
         c.play.stop();
+    }
+    for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == player_ref) {
+        pi.first.stop_package(package);
+        pi.third.stop_package(package);
     }
     if stops.contains(&FormId(player_ref)) {
         for slot in [&mut pi.first.cur, &mut pi.third.cur].into_iter().flatten() {
@@ -1746,23 +1786,14 @@ pub fn drive(
                 // look and movement free [design]. A script-started overlay (B42 Inject,
                 // B42 Loot) holds nothing either: a position hold needs movement locked
                 // in this same frame [design, #5506].
-                let (gameplay, inspect) = if first && source == IdleSource::Script {
-                    first_person_gameplay_idle(file.as_deref().unwrap_or_default())
-                } else {
-                    (false, false)
-                };
                 let movement_locked = game.controls_locked()[nvf_play::control::group::MOVEMENT];
-                let holds = first && drives_camera && !gameplay && source != IdleSource::Activate
-                    && camera_idle_holds(game.idle_def(idle).map_or(0, |d| d.section), movement_locked);
-                if holds && pi.held.is_none() {
-                    pi.held = player.as_deref().map(|p| Held { feet: p.placed.unwrap_or(p.feet), free: p.feet, heading: p.heading, pitch: p.pitch });
-                }
                 let started = if first { &mut pi.first } else { &mut pi.third }.start_file(idle.0, source, owner, clip, play, file);
                 if first {
                     if let Some(current) = pi.first.cur.as_mut() {
-                        current.holds = holds;
-                        current.inspect = inspect;
-                        current.gameplay_overlay = gameplay;
+                        current.set_first_person_camera_policy(game.idle_def(idle).map_or(0, |d| d.section), movement_locked);
+                        if current.holds && pi.held.is_none() {
+                            pi.held = player.as_deref().map(|p| Held { feet: p.placed.unwrap_or(p.feet), free: p.feet, heading: p.heading, pitch: p.pitch });
+                        }
                     }
                 }
                 match source {
@@ -1848,9 +1879,14 @@ pub fn drive(
     let mut now: HashMap<u32, u32> = HashMap::new();
     let mut holding: HashSet<u32> = HashSet::new();
     let mut carried_off: HashSet<u32> = HashSet::new();
+    let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     for (e, v, _, idle, _, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
-        idle.0.advance(dt);
+        let actor_dt = match target_scale {
+            Some((target, scale)) if v.0 == target => dt * scale,
+            _ => dt,
+        };
+        idle.0.advance(actor_dt);
         // Held while it shows, its fade-out too (one gone is no longer `cur`).
         if let Some(p) = idle.0.cur.as_ref().filter(|p| p.holds) {
             holding.insert(v.0);
@@ -1884,6 +1920,7 @@ pub fn drive(
         game.set_idle_playing(FormId(*actor), None);
     }
     st.told = now;
+    game.set_waiting_script_idles(waiting_script_idles(&st.waiting));
     for a in holding.difference(&holds.held) {
         info!("idle hold: {} ({a:08X}) stands while its idle shows", game.data.name(FormId(*a)));
     }
@@ -1932,6 +1969,14 @@ fn seated_dialogue_idle_ends(source: IdleSource, idle_seated: bool, now_seated: 
 /// or after a furniture transition [design, #3407].
 fn drop_stale_gesture_waits(waiting: &mut Vec<(IdleRequest, std::time::Instant)>, stale: &HashSet<u32>) {
     waiting.retain(|(r, _)| !(r.source == IdleSource::Gesture && stale.contains(&r.actor.0)));
+}
+
+/// Collect script-requested idles still waiting on async worker-thread `.kf` reads for
+/// `Game::set_waiting_script_idles`, scoped to `IsIdlePlayingEx` without modifying
+/// `Game::set_idle_playing` (`IsIdlePlaying` / `IsLastIdlePlayed` / `IsPlayerIdlePlaying`)
+/// [design].
+fn waiting_script_idles(waiting: &[(IdleRequest, std::time::Instant)]) -> impl Iterator<Item = (FormId, FormId)> + '_ {
+    waiting.iter().filter(|(r, _)| r.source == IdleSource::Script).map(|(r, _)| (r.actor, r.idle))
 }
 
 /// Whether a fidget with the weapon away ends: its actor moves, its weapon is no longer
@@ -2440,6 +2485,26 @@ mod tests {
         assert!(s.playing().unwrap().play.endless());
     }
 
+    /// #6148: RemoveScriptPackage ends the idle its package asked for at once, partway
+    /// through a long clip, and leaves the idles of other packages and scripts alone.
+    #[test]
+    fn a_removed_script_package_stops_its_idle_at_once() {
+        let (p, q) = (FormId(1), FormId(2));
+        let mut s: IdleSlot<u8> = IdleSlot::default();
+        s.start(1, IdleSource::PackageBegin, Some(p), 1, play(20.0, 0.0, None));
+        s.advance(5.0);
+        s.stop_package(q);
+        assert!(s.playing().is_some(), "another package's removal leaves it");
+        s.stop_package(p);
+        assert!(s.playing().is_none(), "ended, not playing the rest of its 20 s");
+        s.advance(0.25);
+        assert!(s.is_empty());
+        let mut s: IdleSlot<u8> = IdleSlot::default();
+        s.start(1, IdleSource::Script, None, 1, play(20.0, 0.0, None));
+        s.stop_package(p);
+        assert!(s.playing().is_some(), "a script's idle is nobody's package's");
+    }
+
     #[test]
     fn replacing_an_idle_file_restarts_but_repeating_that_file_does_not() {
         let mut slot: IdleSlot<u8> = IdleSlot::default();
@@ -2621,6 +2686,34 @@ mod tests {
         assert_eq!(first_person_gameplay_idle("characters\\_male\\idleanims\\B42Inject\\Item.kf"), (true, false));
         assert_eq!(first_person_gameplay_idle("characters/_male/idleanims/B42Bash/Bash.kf"), (true, false));
         assert_eq!(first_person_gameplay_idle("characters/_male/idleanims/Scene/B42Inspect.kf"), (false, false));
+    }
+
+    #[test]
+    fn inject_replacement_keeps_the_camera_free_in_a_cloned_scene_idle() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+
+        let mut clip = inspect_test_clip();
+        Arc::make_mut(&mut clip).tracks.push((CAMERA_NODE.into(), Arc::new(TransformTrack {
+            translation: Channel::Static(Some([0.0, 0.0, 70.0])),
+            rotation: Channel::Static(None),
+            euler: None,
+            scale: Channel::Static(None),
+            per_cycle: None,
+        })));
+        let section = 7; // The cloned IDLE inherits a scene section.
+        let mut idles = PlayerIdles::default();
+        for (path, overlay) in [
+            ("Characters/_Male/IdleAnims/SceneIdle.kf", false),
+            ("Meshes/Characters/_Male/IdleAnims/B42Inject/0/1/ItemA/Use.kf", true),
+            ("Characters/_Male/IdleAnims/B42Inject/0/1/ItemB/Drink.kf", true),
+        ] {
+            idles.first.start_file(1, IdleSource::Script, None, clip.clone(), play(2.0, 0.1, Some(1)), Some(path.into()));
+            idles.first.cur.as_mut().unwrap().set_first_person_camera_policy(section, true);
+            idles.first.advance(0.5);
+            let idle = idles.first.playing().unwrap();
+            assert_eq!(idle.gameplay_overlay, overlay, "{path}");
+            assert_eq!(idles.holds_camera(), !overlay, "{path}");
+        }
     }
 
     fn inspect_test_clip() -> Arc<Clip> {
@@ -2904,5 +2997,25 @@ mod tests {
         drop_stale_gesture_waits(&mut waiting, &HashSet::from([actor]));
         let left: Vec<(u32, IdleSource)> = waiting.iter().map(|(r, _)| (r.actor.0, r.source)).collect();
         assert_eq!(left, [(actor, IdleSource::Script), (actor + 1, IdleSource::Gesture)]);
+    }
+
+    #[test]
+    fn waiting_script_idles_publish_only_script_waits_and_clear_when_empty() {
+        let t = std::time::Instant::now();
+        let req = |a: u32, idle: u32, source: IdleSource| (IdleRequest { actor: FormId(a), idle: FormId(idle), source, pov: None }, t);
+        let waiting = vec![
+            req(FormId::PLAYER_REF.0, 0xFF00_0001, IdleSource::Script),
+            req(0x2002, 0x0000_0100, IdleSource::Fidget),
+            req(0x2003, 0x0000_0200, IdleSource::Gesture),
+        ];
+
+        let published: HashMap<FormId, FormId> = waiting_script_idles(&waiting).collect();
+        assert_eq!(published.get(&FormId::PLAYER_REF), Some(&FormId(0xFF00_0001)));
+        assert_eq!(published.get(&FormId(0x2002)), None, "non-script waiting fidgets stay absent");
+        assert_eq!(published.get(&FormId(0x2003)), None, "non-script waiting gestures stay absent");
+
+        // Clearing the wait list produces an empty snapshot for Game::set_waiting_script_idles.
+        let cleared: Vec<(FormId, FormId)> = waiting_script_idles(&[]).collect();
+        assert!(cleared.is_empty());
     }
 }

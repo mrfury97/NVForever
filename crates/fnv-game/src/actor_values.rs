@@ -49,6 +49,7 @@ pub const LUCK: u16 = 11;
 pub const ACTION_POINTS: u16 = 12;
 pub const CARRY_WEIGHT: u16 = 13;
 pub const CRITICAL_CHANCE: u16 = 14;
+pub const HEAL_RATE: u16 = 15;
 pub const DAMAGE_RESISTANCE: u16 = 18;
 pub const HEALTH: u16 = 16;
 pub const MELEE_DAMAGE: u16 = 17;
@@ -313,18 +314,13 @@ impl<'a> Game<'a> {
         }
     }
 
-    /// The resolved `(base_id, ActorDef)` supplying `r`'s base data (template flag "Base Data").
-    pub(crate) fn base_data_source(&self, r: FormId) -> Option<(FormId, &'a ActorDef)> {
-        self.source_following(r, |d| d.template_base)
-    }
-
-    /// The definition supplying `r`'s base data: its name and the configuration flags
-    /// (Essential, Respawn, No Low Level Processing, Invulnerable) (template flag "Base
+    /// The resolved `(base_id, ActorDef)` supplying `r`'s base data: its name and the
+    /// configuration flags (Essential, Respawn, No Low Level Processing) (template flag "Base
     /// Data") [documented: GECK wiki Category:NPC, Template Data, "Base Data does not
     /// include the Quest Item, No Knockdowns, No VATS Melee, Is CharGen Face Preset, or
     /// Can Be All Races flags"].
-    pub(crate) fn base_data_def(&self, r: FormId) -> Option<&'a ActorDef> {
-        self.def_following(r, |d| d.template_base)
+    pub(crate) fn base_data_source(&self, r: FormId) -> Option<(FormId, &'a ActorDef)> {
+        self.source_following(r, |d| d.template_base)
     }
 
     /// Whether the player may not go into VATS against `r` with a melee weapon: ACBS "No
@@ -393,10 +389,29 @@ impl<'a> Game<'a> {
                 .is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::NO_COMBAT_IN_WATER, |d| d.no_combat_in_water))
     }
 
+    /// Whether `r` is a creature flagged "Flies" (an Animation tab flag [documented: GECK
+    /// wiki Animation Tab]), from the definition giving it its movement flags
+    /// (`movement_source`, as [`Game::keeps_out_of_water`]): a leveled list's pick, a
+    /// template's with "Use Model/Animation" [hypothesis: the tab goes with the model]
+    /// (#7069).
+    pub fn flies(&self, r: FormId) -> bool {
+        r != FormId::PLAYER_REF && self.movement_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::FLIES, |d| d.flies))
+    }
+
+    /// Whether `r` is a creature flagged "Immobile", "prevents movement" [documented: GECK
+    /// wiki Animation Tab], from the definition supplying its base data, a leveled list's
+    /// pick included, as [`Game::is_fixture`] reads it [hypothesis: the flag goes with
+    /// "Use Base Data"; `can_knock_down` reads the actor's own record and GetIsImmobile
+    /// the spawned base, and those are left as they are] (#7069).
+    pub fn is_immobile(&self, r: FormId) -> bool {
+        r != FormId::PLAYER_REF
+            && self.base_data_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::IMMOBILE, |d| d.immobile))
+    }
+
     /// The current value of an actor value as the formulas read it: within its range, 0
     /// when it cannot be read.
-    fn formula_input(&mut self, r: FormId, code: u16) -> f64 {
-        capped(code, actor::actor_value(self, r, code).unwrap_or(0.0))
+    fn formula_input(&self, r: FormId, code: u16) -> f64 {
+        capped(code, actor::inspect_actor_value(self, r, code).unwrap_or(0.0))
     }
 
     /// The skill formula for a value of the skill's attribute and of Luck: the skill's
@@ -413,7 +428,7 @@ impl<'a> Game<'a> {
     }
 
     /// A skill from the actor's attribute and Luck.
-    pub(crate) fn derived_skill(&mut self, r: FormId, skill: u16) -> f64 {
+    pub(crate) fn derived_skill(&self, r: FormId, skill: u16) -> f64 {
         let attribute = self.formula_input(r, GOVERNING[(skill - BARTER) as usize]);
         let luck = self.formula_input(r, LUCK);
         self.skill_formula(skill, attribute, luck)
@@ -424,7 +439,7 @@ impl<'a> Game<'a> {
         if self.player.tag_skills.contains(&skill) { setting(self, "fAVDTagSkillBonus", 15.0) } else { 0.0 }
     }
 
-    fn base_skill(&mut self, r: FormId, skill: u16) -> f64 {
+    fn base_skill(&self, r: FormId, skill: u16) -> f64 {
         let i = (skill - BARTER) as usize;
         if r == FormId::PLAYER_REF {
             let tag = self.tag_bonus(skill);
@@ -450,6 +465,13 @@ impl<'a> Game<'a> {
     /// before SetActorValue, the modifiers and damage (see the module notes). `Err` for
     /// an attribute of something that has none.
     pub fn base_actor_value(&mut self, r: FormId, code: u16) -> Result<f64, String> {
+        if code == INVENTORY_WEIGHT && self.stats_def(r).is_some() {
+            return Ok(self.world.carried_weight(r).unwrap_or(0.0));
+        }
+        self.inspect_base_actor_value(r, code)
+    }
+
+    pub(crate) fn inspect_base_actor_value(&self, r: FormId, code: u16) -> Result<f64, String> {
         if SPECIALS.contains(&code) {
             let i = (code - STRENGTH) as usize;
             return match self.stats_def(r).and_then(|d| d.attributes) {
@@ -478,6 +500,23 @@ impl<'a> Game<'a> {
             CARRY_WEIGHT => setting(self, "fAVDCarryWeightsBase", 150.0) + setting(self, "fAVDCarryWeightMult", 10.0) * self.formula_input(r, STRENGTH),
             // [documented: GECK wiki Critical Hit Chance Formula.]
             CRITICAL_CHANCE => setting(self, "fAVDCritLuckBase", 0.0) + setting(self, "fAVDCritLuckMult", 1.0) * self.formula_input(r, LUCK),
+            // [observed: FalloutNV.esm holds `fAVDHealRateEndurance6Bonus` to `…10Bonus`
+            // (5, 5, 5, 10, 10); documented: `fAVDHealRateBase`, GECK wiki
+            // Complete_List_of_GameSettings; hypothesis: tier form `fAVDHealRateBase` +
+            // tier bonus (0 for END 1–5, 6–10+ via `…6Bonus`–`…10Bonus`),
+            // docs/spec-notes/actor-values.md §4.]
+            HEAL_RATE => {
+                let end = self.formula_input(r, ENDURANCE).trunc() as i32;
+                let bonus = match end {
+                    6 => setting(self, "fAVDHealRateEndurance6Bonus", 5.0),
+                    7 => setting(self, "fAVDHealRateEndurance7Bonus", 5.0),
+                    8 => setting(self, "fAVDHealRateEndurance8Bonus", 5.0),
+                    9 => setting(self, "fAVDHealRateEndurance9Bonus", 10.0),
+                    10.. => setting(self, "fAVDHealRateEndurance10Bonus", 10.0),
+                    _ => 0.0,
+                };
+                setting(self, "fAVDHealRateBase", 0.0) + bonus
+            }
             // [documented: GECK wiki Weapon Damage Formula.]
             MELEE_DAMAGE => {
                 setting(self, "fAVDMeleeDamageStrengthMult", 0.5) * (setting(self, "fAVDMeleeDamageStrengthOffset", 0.0) + self.formula_input(r, STRENGTH))
@@ -512,7 +551,7 @@ impl<'a> Game<'a> {
             }
             // What the actor carries [documented: GECK wiki GetCalculatedMaxCarryWeight,
             // "CarryWeight and InventoryWeight are both Actor Values"].
-            INVENTORY_WEIGHT => self.world.carried_weight(r).unwrap_or(0.0),
+            INVENTORY_WEIGHT => self.world.inspect_carried_weight(r).unwrap_or(0.0),
             // An ability's Damage Resistance is in the base value as well as in its
             // effect, so it counts twice: a nightkin (NightkinToughness, +15) read 30
             // with a base of 15, and its hits lost 30 % [observed 2026-11-21, #3219:

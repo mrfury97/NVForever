@@ -44,6 +44,33 @@ keeps three text files in the home:
   winner at the bottom of the list.
 - `mod-locks.txt`: the locked mods, one name a line. MO2's list has no lock
   mark, so locks are kept beside it [design].
+- `mod-tags.txt`: each mod's own tags, one line a mod: `Name<TAB>tag1,tag2`,
+  names compared without case; a mod with no tags has no line. Unlike the
+  three above it is not a list and it is the same in every profile: the page's
+  Tags column and its Tags window read it; that window writes it, and so does a
+  rename, which carries the mod's tags to its new name [design] (code:
+  `fnv_install::mod_tags`, `App::write_mod_tags`).
+- `tools.txt`: the Tools tab's outside programs, one a line:
+  `name<TAB>path<TAB>arguments<TAB>folder`. A path inside the game folder is
+  stored relative to it, forward slashes and all; arguments are split where
+  whitespace is outside double quotes [design] (code: `crate::tools`,
+  `App::run_tool`).
+- `tools-ack.txt`: the programs whose first Run showed the notice that they may
+  change files in the game's `Data` folder and then started, one stored path (as
+  in `tools.txt`) a line, sorted. A program not listed, or one whose path
+  changed, is asked about again [design] (code: `tools::read_acks`,
+  `App::tool_ask_window`).
+
+The home also keeps the Downloads tab's archives in `downloads/`: a copy of each archive
+(or single file, such as a plugin, installed by itself) whose install succeeded, so it can
+be installed again. The copy is made off the window's
+thread after the install. Nothing is downloaded there. The mod
+each archive made is read from the install record in `mod-meta/<mod>/source.txt`
+[design] (code: `App::keep_download`, `App::library_tab`). A copy is written as
+`<archive>.nvf<pid>.part` (the launcher's process id) and renamed once whole; the tab never
+lists a `.part`. On start the launcher removes the `.part` files of copies cut short: those
+whose launcher is gone, and plain `<archive>.part` ones from earlier launchers, never a running
+launcher's [design, #5395] (code: `part_path`, `sweep_parts`).
 
 A `mod-order.txt` in the launcher's earlier form is still read: lowest priority
 first, `*` on, a bare name off, `=` locked, `% name` a separator, `;` a comment.
@@ -96,10 +123,84 @@ game it passes each enabled folder as `--mod-layer`, lowest priority first
 
 A start that was not given `--mod-layer` still layers every mod folder, in
 name order. Folder on/off is not applied on that path
-(code: `plugins::mod_folder_layers`).
+(code: `plugins::mod_folder_layers`). A start from Mod Organizer 2 (its virtual
+file system loaded) is the exception: it layers no launcher mod folder, as
+`--mo2` does, unless `--mod-layer` names some [design, #6738] (code:
+`setup::launcher_mods_used`). Every start other than `--mo2` and the stock
+benchmark logs which: `setup: launcher mods folder: N folder(s) layered (…)` or
+`… not used (Mod Organizer 2 start: …)`.
 
 `--mo2` is not this path. It still only reads another program's instance.
 The launcher does not write that instance.
+
+## Masters the game would refuse
+
+The game starts without an enabled plugin whose master is not in the load order
+or loads after it, and without every plugin that needs a plugin it left out
+[documented: `fnv_esm::loadorder::drop_unloadable`, called by the game's
+`world::open_plugins`]. The plugin list marks those plugins before the start, so
+the player sees it before playing:
+
+- A plugin's masters are the `MAST` names of its header record, in order
+  [documented: docs/spec-notes/esm.md, "TES4"; `plugins::read_masters`]. Only
+  the 24-byte record header and that record are read.
+- A master is **missing** when the game would open no file of that name: none in
+  a mod folder that is on, none loose at the top of the mods folder, none in
+  Data. The check asks the game's own lookup for this, from the page's rows
+  [documented: `plugins::layered_plugin_files`, which the game uses on a start
+  through the launcher]. A master whose only copy is in a folder that is off is
+  missing.
+  A master is **off** when its file is there but it is not ticked. A master
+  **loads after** the plugin when it is ticked but lower in the list. A master
+  the game leaves out for its own masters makes its dependents go too.
+- A header record that is compressed (flag `0x00040000`) or cannot be read is
+  shown as "masters not checked". It is never shown as fine, and it is not
+  counted as left out [design].
+- The check runs again only when the load order, a plugin's on/off or the mod
+  folders change; the mod folders are walked again only when the folders' order
+  or on/off or the folder scan change, and each header is read once per scan. A
+  frame compares a fingerprint of those [design].
+- The count by the Load order heading is of plugins left out for their masters.
+  A ticked plugin whose own file is in no folder that is on is already greyed on
+  its row ("Not in a ticked mod, and not in Data") and is not in that count
+  [design].
+- Play, Continue and the other starts ask "Play anyway" or "Cancel" while a
+  plugin would be left out [design]. Nothing is written by the check.
+
+## The plugin list's Origin column
+
+[design] The Origin column names where the game reads each plugin on a start
+through the launcher. It uses the game's own lookup over the page's mod
+folders that are on, lowest priority first, then `Data`
+[documented: `plugins::layered_plugin_files`, and
+`launcher-mod-visibility.md` "What the game process reads"]:
+
+- the name of the highest-priority mod folder that is on and has the plugin,
+  anywhere in that folder (a plugin beside a mod's `Data` folder counts);
+- `mods folder` for a plugin left loose at the top of the mods folder, outside
+  every mod folder;
+- `Data` for a plugin that only the game's `Data` folder has.
+
+A plugin found only in mod folders that are off shows the highest such folder,
+greyed, with "(off)": the game does not read that copy. A plugin with no file
+in any of these shows a dash [design].
+
+The column follows the page as it is, before **Apply**: turning a folder on or
+off, or moving it, changes the column at once. What each folder holds comes
+from the page's last scan of the mods folder (opening the page, **Refresh**,
+an install, a rename), so turning a folder on or off reads no file. The scan
+lists a folder as the game's lookup does (`plugins::plugins_in_tree`), and a
+test checks the column against `plugins::layered_plugin_files` [design].
+
+Clicking the column's heading sorts the list by origin, A to Z, then Z to A,
+then back to the load order. The sort changes only what is shown: the load
+order and `plugins.txt` stay as they are. A sorted list cannot be dragged
+[design].
+
+**Open Origin in Explorer** on a plugin's menu opens the folder the column
+names with the system's file browser: the mod folder, the mods folder, or the
+game's `Data` folder. Opening a folder writes nothing. Clicking a plugin marks
+the mod its origin names in the mod list [design].
 
 ## A named profile
 

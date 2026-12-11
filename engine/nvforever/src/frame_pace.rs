@@ -535,7 +535,7 @@ fn wait_for_cap(world: &mut World) {
 /// The limiter in `Last`, where the frame is not handed to a render thread (no pipelined
 /// rendering): with one it waits after the hand-off instead ([`after_hand_off`]).
 pub(crate) fn cap_rate(world: &mut World) {
-    if !world.contains_resource::<WaitsAfterHandOff>() {
+    if !world.contains_resource::<WaitsAfterHandOff>() && crate::pilot_frame::first_substep(world) {
         wait_for_cap(world);
     }
 }

@@ -26,6 +26,11 @@ pub const CONSOLE_OPCODE_BASE: u16 = 0xF000;
 /// The encodings file compiled into the crate.
 pub const ENCODINGS_JSON: &str = include_str!("../data/encodings.json");
 
+/// Every command's opcode by name and alias, as GetCommandOpcode and the original's
+/// `nvse.log` gave them [observed: schemas/script/command_opcodes.json]: how compiled
+/// extender bytes name the functions they call (docs/spec-notes/ext-bytecode.md).
+pub const OPCODES_JSON: &str = include_str!("../../../schemas/script/command_opcodes.json");
+
 #[derive(Debug, thiserror::Error)]
 pub enum TableError {
     #[error("{0}: {1}")]
@@ -97,6 +102,8 @@ pub struct Function {
     pub scripts_using: u64,
     pub condition_uses: u64,
     pub console_only: bool,
+    /// The native bytecode layout has not been verified. Source and CTDA metadata remain available.
+    pub native_decode_deferred: bool,
     pub encodings: Vec<ParamEnc>,
     pub trailer: Vec<TrailerEnc>,
     pub encoding_source: EncodingSource,
@@ -141,7 +148,35 @@ pub struct FunctionTable {
     /// console's), by lower-case name and alias: their parameters, for the compiler's
     /// extender grammar (docs/spec-notes/script-compiler.md).
     pub unnumbered: HashMap<String, Unnumbered>,
+    /// Opcode → catalogue name of the functions in `unnumbered` that the original
+    /// numbers ([`OPCODES_JSON`]); opcodes `functions` holds are left out.
+    pub ext_names: HashMap<u16, String>,
+    classic_ext_params: HashMap<u16, Vec<ParamEnc>>,
     by_name: HashMap<String, u16>,
+}
+
+/// [`FunctionTable::ext_names`] from [`OPCODES_JSON`]: names in sorted order, so of two
+/// catalogue functions the table gives one opcode the first name wins.
+fn ext_names(t: &FunctionTable) -> HashMap<u16, String> {
+    let doc: Value = serde_json::from_str(OPCODES_JSON).unwrap_or_default();
+    let mut names: Vec<(&String, u16)> = doc
+        .get("opcodes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k, u16::try_from(v.as_u64()?).ok()?)))
+        .collect();
+    names.sort();
+    let mut out = HashMap::new();
+    for (name, op) in names {
+        if t.functions.contains_key(&op) {
+            continue;
+        }
+        if let Some(u) = t.unnumbered.get(&name.to_ascii_lowercase()) {
+            out.entry(op).or_insert_with(|| u.name.clone());
+        }
+    }
+    out
 }
 
 fn parse_hex16(s: &str) -> Option<u16> {
@@ -278,6 +313,9 @@ impl FunctionTable {
                     optional: p.get("optional").and_then(Value::as_bool).unwrap_or(false),
                 })
                 .collect();
+            // The registration identifies the command. A native argument layout
+            // needs capture evidence. Compile source by name meanwhile (#5737).
+            ops.retain(|&op| op != 0x40DE);
             if ops.is_empty() {
                 let u = Unnumbered {
                     name: name.clone(),
@@ -330,6 +368,7 @@ impl FunctionTable {
                     scripts_using: n("scripts_using"),
                     condition_uses: n("condition_uses"),
                     console_only: func.get("console_only").and_then(Value::as_bool).unwrap_or(false),
+                    native_decode_deferred: func.get("native_decode_deferred").and_then(Value::as_bool).unwrap_or(false),
                     encodings,
                     trailer,
                     encoding_source: source,
@@ -381,7 +420,30 @@ impl FunctionTable {
                 }
             }
         }
+        t.ext_names = ext_names(&t);
+        for (&opcode, name) in &t.ext_names {
+            let function = &t.unnumbered[&name.to_ascii_lowercase()];
+            // SpawnTempParticle's native payload is explicitly deferred (#5737).
+            // No classic layout is established here for untagged axis or actor-value
+            // arguments, nor for kinds the catalogue cannot place (`unknown`,
+            // `other`, `array`, `variable`): a guessed layout must not dispatch.
+            if opcode == 0x40DE || function.params.iter().any(|param| {
+                matches!(param.kind.as_str(), "axis" | "actor_value" | "unknown" | "other" | "array" | "variable")
+            }) {
+                continue;
+            }
+            let encodings = function.params.iter().map(|param| {
+                if param.kind == "string" { ParamEnc::String } else { ParamEnc::Value }
+            });
+            t.classic_ext_params.insert(opcode, encodings.collect());
+        }
         Ok(t)
+    }
+
+    /// The catalogue name of an extender function by the opcode the original gives it
+    /// (compiled extender bytes call functions by opcode).
+    pub fn ext_name(&self, opcode: u16) -> Option<&str> {
+        self.ext_names.get(&opcode).map(String::as_str)
     }
 
     pub fn get(&self, opcode: u16) -> Option<&Function> {
@@ -396,7 +458,22 @@ impl FunctionTable {
     /// Encoding of parameter `position` (0-based) of `opcode`; unknown opcodes and
     /// positions beyond the list are tagged values.
     pub fn param_enc(&self, opcode: u16, position: usize) -> ParamEnc {
-        self.get(opcode).and_then(|f| f.encodings.get(position).cloned()).unwrap_or(ParamEnc::Value)
+        let Some(function) = self.get(opcode) else { return ParamEnc::Value };
+        if function.native_decode_deferred && function.params.get(position).is_some_and(|param| param.kind == "string") {
+            return ParamEnc::String;
+        }
+        function.encodings.get(position).cloned().unwrap_or(ParamEnc::Value)
+    }
+
+    /// Catalogue name of an extender with a classic parameter layout we can decode.
+    pub(crate) fn classic_extender(&self, opcode: u16) -> Option<&str> {
+        self.classic_ext_params.get(&opcode)?;
+        self.ext_name(opcode)
+    }
+
+    pub(crate) fn classic_param_enc(&self, opcode: u16, position: usize) -> ParamEnc {
+        self.classic_ext_params.get(&opcode).and_then(|params| params.get(position)).cloned()
+            .unwrap_or_else(|| self.param_enc(opcode, position))
     }
 
     pub fn trailer(&self, opcode: u16) -> &[TrailerEnc] {

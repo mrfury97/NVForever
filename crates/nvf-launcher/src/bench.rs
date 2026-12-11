@@ -288,6 +288,7 @@ pub fn out_dir(benchmarks: &Path, id: &str, suite: Suite) -> PathBuf {
 /// processes share, is read by a thread that passes on the `benchmark…` lines and reads
 /// past the rest, so the pipe never fills.
 pub fn spawn(exe: &Path, args: &[String], mod_layers: &[PathBuf]) -> std::io::Result<(Child, Receiver<String>)> {
+    crate::launch::check_command_line(exe, args, mod_layers, cfg!(windows))?;
     let mut c = Command::new(exe);
     c.args(args);
     for layer in mod_layers {

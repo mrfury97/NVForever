@@ -358,7 +358,14 @@ impl Game<'_> {
         }
         let _ = self.world.outfit(actor);
         self.maybe_apply_npc_weapon_mods(actor);
-        self.world.equip_at(actor, weapon, Pick::at(Some(condition))).or_else(|_| self.world.equip(actor, weapon)).is_ok()
+        let pick = Pick::at(Some(condition));
+        let notified = self.itr_before_weapon_equip(actor, weapon, pick, false);
+        self.world.equip_at(actor, weapon, pick).or_else(|_| {
+            if !notified {
+                self.itr_before_weapon_equip(actor, weapon, Pick::ANY, false);
+            }
+            self.world.equip(actor, weapon)
+        }).is_ok()
     }
 
     /// The distances at which `weapon` fires for `actor` (module notes, "Distance"):
@@ -437,6 +444,7 @@ impl Game<'_> {
         if let Some(w) = self.best_working_carried(actor, held, distance, None) {
             return Some(RangeSwap::Took(w));
         }
+        self.itr_before_weapon_unequip(actor, held);
         if !self.world.unequip(actor, held).unwrap_or(false) {
             return None;
         }

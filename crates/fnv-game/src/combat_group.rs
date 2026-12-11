@@ -34,7 +34,8 @@
 //! - **NPC against NPC** hits ([`Game::attacked_by_actor`]): a hit by an actor the victim
 //!   would leave alone starts a grudge as the player's hits do (`crate::provocation`),
 //!   except a stray hit between allies or friends, or between two actors both fighting
-//!   someone else (the owner's exception, applied to everyone);
+//!   someone else (the owner's exception, applied to everyone); a stray hit by the
+//!   player's teammate counts as the player's friendly fire (`crate::provocation`, #6310);
 //! - **posts** ([`Post`]): where the engine's combat AI wants a fighter to stand (cover,
 //!   a peek out of it, a flank, a step aside to clear a friend from its line of fire);
 //!   `fnv_ai::alert` walks it there.
@@ -149,6 +150,10 @@ pub struct Flight {
     pub spot: Option<([f32; 3], FleeBy)>,
     /// When it reached its flee spot.
     pub arrived: Option<f64>,
+    /// Whether a function started it (`ForceFlee`) rather than the combat AI's own morale
+    /// check; only such a flight ends with `RemoveScriptPackage` [documented:
+    /// schemas/script/notes.json, RemoveScriptPackage: "it cancels one a function started"].
+    pub forced: bool,
 }
 
 /// What happened, for the engine's log and the fight summary.
@@ -361,6 +366,20 @@ impl Game<'_> {
         a == b || matches!(self.reaction_to(a, b), ALLY | FRIEND)
     }
 
+    /// Whether `shooter` holds fire with `other` in its line of fire (the engine's combat
+    /// AI): the player, a comrade, or, for the player's teammate, anyone who would not
+    /// attack the player (#6310; `crate::provocation` module notes, "The player's
+    /// teammates' stray hits"); never its own foe.
+    pub fn holds_fire_for(&mut self, shooter: FormId, other: FormId) -> bool {
+        if shooter == other || self.would_attack(shooter, other) {
+            return false;
+        }
+        if other == FormId::PLAYER_REF || self.comrades(shooter, other) {
+            return true;
+        }
+        self.is_teammate(shooter) && !self.is_frenzied(shooter) && !self.would_attack(other, FormId::PLAYER_REF)
+    }
+
     /// `actor`'s combat group (module notes), itself first, then the others by FormID:
     /// every actor in a combat state that is its comrade and has a foe in common with it.
     pub fn combat_group(&self, actor: FormId) -> Vec<FormId> {
@@ -449,7 +468,7 @@ impl Game<'_> {
     /// fled already: it looks for a new spot).
     pub fn start_flight(&mut self, actor: FormId, from: FormId, at: [f32; 3]) {
         let now = self.time;
-        self.awareness.tactics.flights.insert(actor, Flight { from, from_at: at, since: now, spot: None, arrived: None });
+        self.awareness.tactics.flights.insert(actor, Flight { from, from_at: at, since: now, spot: None, arrived: None, forced: false });
         self.awareness.tactics.posts.remove(&actor);
         // "Flee: played when an actor begins to flee. Timing: always plays" [documented:
         // GECK wiki Combat Tab].
@@ -697,10 +716,24 @@ impl Game<'_> {
             self.provocations.notes.push(Note::Ignored { actor, by, why: "both were fighting someone else" });
             return false;
         }
+        // A stray hit by the player's teammate counts as the player's friendly fire
+        // (`crate::provocation` module notes, #6310).
+        let (relation, hits) = match self.teammate_stray_allowance(actor, by) {
+            Some((relation, allowed)) => {
+                if self.extra.get(&actor).is_some_and(|e| e.ignore_friendly_hits) {
+                    self.provocations.notes.push(Note::Ignored { actor, by, why: "it ignores friendly hits" });
+                    return false;
+                }
+                match self.count_friendly_hit(actor, by, relation, allowed, true) {
+                    Some(hits) => (relation, hits),
+                    None => return false,
+                }
+            }
+            None => (self.reaction_to(actor, by), 1),
+        };
         let now = self.time;
-        let relation = self.reaction_to(actor, by);
         self.provocations.grudges.insert((actor, by), Grudge { why: Why::Assault, since: now });
-        self.provocations.notes.push(Note::Assaulted { actor, by, relation, hits: 1 });
+        self.provocations.notes.push(Note::Assaulted { actor, by, relation, hits });
         self.detection_bark(actor, Some(by), "Assault");
         true
     }
@@ -852,7 +885,7 @@ mod tests {
         t.boosts.insert(a, 1);
         t.searched.insert((a, b), 1);
         t.posts.insert(a, Post { at: [0.0; 3], kind: PostKind::Cover, run: true });
-        t.flights.insert(a, Flight { from: b, from_at: [0.0; 3], since: 0.0, spot: None, arrived: None });
+        t.flights.insert(a, Flight { from: b, from_at: [0.0; 3], since: 0.0, spot: None, arrived: None, forced: false });
         t.calm(a);
         assert!(t.strengths.is_empty() && t.boosts.is_empty() && t.searched.is_empty() && t.posts.is_empty() && t.flights.is_empty());
     }

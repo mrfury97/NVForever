@@ -552,9 +552,9 @@ People like you.", &["Ok"]);
     fn high_menu_scale_clamps_tall_confirmation_message_box_inside_safe_viewport() {
         use crate::touch_safe_area::SafeInsets;
         let v = view(
-            Some("Character Rebuild"),
-            "You are about to leave Goodsprings. Would you like to rebuild your character's name, appearance, S.P.E.C.I.A.L., tag skills, and traits before entering the Mojave Wasteland?",
-            &["Rebuild Character", "Continue with Current Character", "Cancel"],
+            Some("Pack Check"),
+            "The road out of Dustwell is long and the gate shuts behind you at dusk. Do you want to go through your pack, swap out your gear, count your water and rest your feet before setting off into the open desert?",
+            &["Go Through Pack", "Set Off With What You Have", "Stay Here"],
         );
         let l = layout(&v, &font(31.0), &font(34.0));
         let safe = SafeInsets { left: 40.0, top: 12.0, right: 40.0, bottom: 28.0 };

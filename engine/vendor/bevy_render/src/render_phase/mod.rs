@@ -1331,9 +1331,8 @@ where
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
 
-        for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
-            let unbatchable_entities =
-                &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
+        // NVForever (#5873): Iterate unbatchable_meshes directly without cloning keys.
+        for ((batch_set_key, bin_key), unbatchable_entities) in &self.unbatchable_meshes {
             for (entity_index, entity) in unbatchable_entities.entities.iter().enumerate() {
                 let unbatchable_dynamic_offset = match &unbatchable_entities.buffer_indices {
                     UnbatchableBinnedEntityIndexSet::NoEntities => {

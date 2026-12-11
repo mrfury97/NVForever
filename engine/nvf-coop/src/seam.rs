@@ -22,6 +22,20 @@ pub trait Transport: Send {
     /// Non-blocking: Ok(None) when nothing is waiting.
     fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>>;
     fn local_addr(&self) -> std::io::Result<SocketAddr>;
+    /// Take a second, network transport beside this one ([`Together`]); handed back when
+    /// this transport cannot hold two.
+    fn attach_network(&mut self, net: Box<dyn Transport>) -> Result<(), Box<dyn Transport>> {
+        Err(net)
+    }
+    /// Let go of the network transport ([`Transport::attach_network`]); false when there was none.
+    fn detach_network(&mut self) -> bool {
+        false
+    }
+    /// Whether `addr` is a peer that arrived over the network transport.
+    fn via_network(&self, addr: SocketAddr) -> bool {
+        let _ = addr;
+        false
+    }
 }
 
 /// Who may join: a guest's Hello carries a proof ([`Admission::hello`]) the host checks
@@ -59,6 +73,140 @@ pub trait Admission: Send {
     fn ban(&mut self, at: SocketAddr) -> bool {
         let _ = at;
         false
+    }
+    /// Take the admission of a network transport beside this one ([`TogetherAdmission`]).
+    fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
+        Err(net)
+    }
+    /// Let go of the network admission; false when there was none.
+    fn detach_network(&mut self) -> bool {
+        false
+    }
+}
+
+/// Split screen's lobby: a transport on this PC's loopback (player 2) that can take a
+/// network transport beside it, and give it up again, with the lobby open all the while.
+/// A peer is sent to by the transport it was heard on; an address not heard yet goes to the
+/// network one when there is one [design].
+pub struct Together {
+    local: Box<dyn Transport>,
+    net: Option<Box<dyn Transport>>,
+    /// Addresses heard on the local transport.
+    local_seen: std::collections::HashSet<SocketAddr>,
+    /// Which transport is polled first next, so neither starves the other.
+    net_first: bool,
+}
+
+impl Together {
+    pub fn new(local: Box<dyn Transport>) -> Self {
+        Self { local, net: None, local_seen: Default::default(), net_first: false }
+    }
+}
+
+impl Transport for Together {
+    fn send_to(&self, bytes: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+        match &self.net {
+            Some(net) if !self.local_seen.contains(&to) => net.send_to(bytes, to),
+            _ => self.local.send_to(bytes, to),
+        }
+    }
+
+    fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+        self.net_first = !self.net_first;
+        for net_turn in [self.net_first, !self.net_first] {
+            if net_turn {
+                if let Some(net) = self.net.as_mut() {
+                    if let Some(got) = net.recv_from(buf)? {
+                        return Ok(Some(got));
+                    }
+                }
+            } else if let Some(got) = self.local.recv_from(buf)? {
+                self.local_seen.insert(got.1);
+                return Ok(Some(got));
+            }
+        }
+        Ok(None)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.local.local_addr()
+    }
+
+    fn attach_network(&mut self, net: Box<dyn Transport>) -> Result<(), Box<dyn Transport>> {
+        if self.net.is_some() {
+            return Err(net);
+        }
+        self.net = Some(net);
+        Ok(())
+    }
+
+    fn detach_network(&mut self) -> bool {
+        self.net.take().is_some()
+    }
+
+    fn via_network(&self, addr: SocketAddr) -> bool {
+        self.net.is_some() && !self.local_seen.contains(&addr)
+    }
+}
+
+/// [`Together`]'s admission: the loopback lobby's secret for player 2, and the network
+/// transport's by key for everyone else. A Hello from off this PC is never let in on the
+/// secret.
+pub struct TogetherAdmission {
+    local: Box<dyn Admission>,
+    net: Option<Box<dyn Admission>>,
+}
+
+impl TogetherAdmission {
+    pub fn new(local: Box<dyn Admission>) -> Self {
+        Self { local, net: None }
+    }
+}
+
+impl Admission for TogetherAdmission {
+    fn hello(&self) -> u64 {
+        self.local.hello()
+    }
+
+    fn admits(&self, proof: u64) -> bool {
+        self.local.admits(proof)
+    }
+
+    fn answer(&self, token: u64, id: Option<u8>) -> u64 {
+        self.local.answer(token, id)
+    }
+
+    fn answered(&self, token: u64, id: Option<u8>, proof: u64) -> bool {
+        self.local.answered(token, id, proof)
+    }
+
+    fn admits_from(&self, proof: u64, token: u64, from: SocketAddr) -> Admit {
+        if let Some(net) = &self.net {
+            match net.admits_from(proof, token, from) {
+                Admit::No => {}
+                other => return other,
+            }
+            if !from.ip().is_loopback() {
+                return Admit::No;
+            }
+        }
+        self.local.admits_from(proof, token, from)
+    }
+
+    fn ban(&mut self, at: SocketAddr) -> bool {
+        self.net.as_mut().is_some_and(|n| n.ban(at)) || self.local.ban(at)
+    }
+
+    fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
+        if self.net.is_some() {
+            return Err(net);
+        }
+        self.net = Some(net);
+        Ok(())
+    }
+
+    fn detach_network(&mut self) -> bool {
+        self.net.take().is_some()
     }
 }
 

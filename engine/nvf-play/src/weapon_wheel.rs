@@ -660,7 +660,7 @@ fn sound_of(slot: Option<Slot>, outcome: &Used) -> Option<UiEvent> {
 /// Use slot `n` (a tap, or the wheel let go on it); returns what happened. `put_away`:
 /// a waiting swap whose weapon in hand has just gone away (`SwapWait`).
 #[allow(clippy::too_many_arguments)]
-fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerControl, used: &mut MessageWriter<ItemUsed>, sounds: &mut MessageWriter<UiSound>, wait: &mut SwapWait, script: Option<&mut crate::script::ScriptState>, put_away: bool, animation_away: bool, toggle_in_hand: bool, quiet: bool) -> String {
+fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerControl, used: &mut MessageWriter<ItemUsed>, sounds: &mut MessageWriter<UiSound>, wait: &mut SwapWait, mut script: Option<&mut crate::script::ScriptState>, put_away: bool, animation_away: bool, toggle_in_hand: bool, quiet: bool) -> String {
     // `quiet`: the player's No Hotkey Sounds tweak [design: docs/design/tweaks.md].
     if n == AMMO_SWAP {
         control.ammo_swap = true;
@@ -673,7 +673,7 @@ fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerCont
         if let Some(s) = slot {
             let item = FormId(s.item);
             if hotkeys::carried(&mut sim.world, s).0 > 0 {
-                if let Some(rt) = script.and_then(|st| st.rt.as_mut()).filter(|rt| rt.game.has_pre_activate_inventory_handlers()) {
+                if let Some(rt) = script.as_deref_mut().and_then(|st| st.rt.as_mut()).filter(|rt| rt.game.has_pre_activate_inventory_handlers()) {
                     let worn = sim.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|i| i.is_equipped(item));
                     let allowed = crate::script::with_world(rt, sim, |rt| rt.game.pre_activate_inventory_item(FormId::PLAYER_REF, item, (n + 1) as i32, !worn));
                     if !allowed {
@@ -695,7 +695,7 @@ fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerCont
         info!("hotkeys: slot {}: putting the weapon in hand away for {name}", n + 1);
         return format!("putting the weapon in hand away for {name}");
     }
-    let outcome = hotkeys::use_slot(&mut sim.world, slot);
+    let outcome = hotkeys::use_live_slot(sim, script, slot);
     if let Some(event) = sound_of(slot, &outcome).filter(|_| !quiet) {
         sounds.write(UiSound { menu: UiMenu::Inventory, event });
     }

@@ -13,6 +13,12 @@ Test aid `NVF_PLAY_TEST_SDR_SURFACE=1`: the window's surface counts as offering 
 `hdr-sdr-fallback`).
 
 - Windows HDR on for the screen (Settings, Display, Use HDR).
+- On Linux, a Wayland window on a compositor with HDR on. An X11 window (an X11 desktop,
+  or XWayland, which a game started under Steam may get) offers only 8-bit sRGB formats
+  [observed: a player's log, #6667]; the corner text then names the X11 window, not Windows
+  HDR, and the start log says `window: the game window is …` [design, #6667]. Whether a
+  Wayland window's surface offers `Rgba16Float` on a Linux HDR screen, and what starting
+  from Steam needs for one, is not checked yet [hypothesis; #6667, #6256].
 - A Vulkan surface that offers `Rgba16Float` with the extended linear sRGB colour space
   [observed 2026-11-21: an NVIDIA laptop offers it only in its discrete GPU mode; in hybrid
   mode the surface offers 8-bit sRGB only]. Without it the game logs

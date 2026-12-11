@@ -111,6 +111,11 @@ pub fn write_has_controller(ui: &mut fnv_ui::Ui, connected: bool) {
 }
 
 impl MenuFiles<'_, '_> {
+    /// Whether the main menu is currently open.
+    pub(crate) fn main_menu_open(&self) -> bool {
+        self.main_menu.as_ref().is_some_and(|m| m.open)
+    }
+
     /// Install before startup/load scripts, and retry if GameData arrived later.
     /// Game::restore creates fresh UiExtra, so every new game gets its own cache [design].
     pub(crate) fn install_measure(&self, game: &mut fnv_game::Game<'_>) {
@@ -141,12 +146,18 @@ impl MenuFiles<'_, '_> {
         }
     }
 
-    pub(crate) fn load(&self, game: &mut fnv_game::Game<'_>, world: &fnv_sim::World<'_>) {
+    pub(crate) fn load(&self, game: &mut fnv_game::Game<'_>, world: &fnv_sim::World<'_>, code_mods: Option<&crate::codemods::Launch>) {
         self.sync_window_and_cursor(game);
         let Some(data) = self.data.as_ref() else { return };
         let files = UiFiles::new(data.vfs.clone(), world);
         let paths = files.menu_paths();
-        let report = ui_loading::load(game, Box::new(files), paths);
+        let xml = code_mods.map_or_else(Vec::new, crate::codemods::Launch::xml);
+        let source: Box<dyn fnv_ui::Source + Send + Sync> = if xml.is_empty() {
+            Box::new(files)
+        } else {
+            Box::new(crate::codemods::MenuSource::new(files, xml))
+        };
+        let report = ui_loading::load(game, source, paths);
         self.write(game);
         game.ui_tree.update();
         for (file, messages) in &report.warnings {
@@ -188,6 +199,7 @@ impl MenuFiles<'_, '_> {
         }
         let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu.as_ref().is_some_and(|m| m.open));
         write_has_controller(&mut game.ui_tree, !self.pads.is_empty());
+        modern_minimap::mark_window(&mut game.ui_tree);
         for line in report.changes {
             info!("ui: {line}");
         }
@@ -590,6 +602,8 @@ struct MenuTiles<'w, 's> {
     words: Option<Res<'w, crate::wait::model::Words>>,
     /// The ITEMS page's decision, for its prompt (`inventory_menu`).
     inventory: Option<Res<'w, inventory_menu::InventoryTiles>>,
+    /// The recipe menu's "How many?" prompt (`crafting`).
+    recipe: Option<Res<'w, crate::crafting::RecipeMenu>>,
     written: Local<'s, MenusWritten>,
 }
 
@@ -599,12 +613,22 @@ impl MenuTiles<'_, '_> {
         self.active.as_ref().and_then(|a| a.0.as_ref()).and_then(|m| m.quantity)
     }
 
+    /// The "How many?" prompt of the recipe menu, when open.
+    fn recipe_quantity(&self) -> Option<menus::Amount> {
+        self.recipe
+            .as_ref()
+            .and_then(|r| r.0.as_ref())
+            .and_then(|o| o.quantity)
+            .map(|(amount, most)| menus::Amount { amount, most })
+    }
+
     /// Write the switched-on menus' traits (`menus::write_message`, `menus::write_quantity`)
     /// when what they show changed, and their text tiles' sizes every frame they are drawn
     /// (each measured again only when its string changed), before scripts [design:
     /// ui-tile-tree.md §4.1]. Off, or without the menu files, nothing.
     fn write(&mut self, game: &mut fnv_game::Game<'_>, switch: vanilla::TileMenus, fonts: &mut draw::FontKit, calendar: Option<fnv_sim::clock::Calendar>) {
-        if !(switch.message || switch.quantity || switch.sleep_wait || switch.container || switch.barter || switch.inventory || switch.start) || game.ui_files.is_none() {
+        let recipe_qty = self.recipe_quantity();
+        if !(switch.message || switch.quantity || switch.sleep_wait || switch.container || switch.barter || switch.inventory || switch.start || recipe_qty.is_some()) || game.ui_files.is_none() {
             return;
         }
         // T11: the start menu's text sizes while a mod's tiles are in it, as the code
@@ -696,7 +720,16 @@ impl MenuTiles<'_, '_> {
                     written.quantity = Some((menu, amount));
                 }
             }
-            None => written.quantity = None,
+            None => match ui.menu(menus::QUANTITY_MENU).zip(recipe_qty) {
+                Some((menu, amount)) => {
+                    if written.quantity != Some((menu, amount)) {
+                        menus::write_quantity(ui, amount);
+                        ui.update();
+                        written.quantity = Some((menu, amount));
+                    }
+                }
+                None => written.quantity = None,
+            },
         }
     }
 
@@ -747,10 +780,11 @@ fn write(
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
     let before = counts_on().then(|| rt.game.ui_tree.trait_write_counts());
-    // T15a: the prompt over the container, barter and inventory menus builds `QuantityMenu`
-    // while it shows (`Game::ui_prompt`), whether or not it is drawn from it, as the open
-    // menus build (T3b).
-    rt.game.ui_prompt = menu_tiles.quantity().map(|_| fnv_game::game::menus::QUANTITY);
+    // T15a: the prompt over the container, barter, inventory and recipe menus builds
+    // `QuantityMenu` while it shows (`Game::ui_prompt`), whether or not it is drawn from
+    // it, as the open menus build (T3b).
+    rt.game.ui_prompt = (menu_tiles.quantity().is_some() || menu_tiles.recipe_quantity().is_some())
+        .then_some(fnv_game::game::menus::QUANTITY);
     {
         let _span = info_span!("tiles::write::sync").entered();
         files.write(&mut rt.game);
@@ -994,6 +1028,7 @@ fn write_container(
     let menu = if container_menu::tiled(true, game, true) { game.ui_tree.menu(container_menu::CONTAINER_MENU) } else { None };
     st.menu = menu;
     let Some(menu) = menu else { return };
+    let mode_changed = st.set_virtualization(fonts.virtualize_lists());
     // What the model shows is read when it changed: an aid's figures run its conditions.
     let due = active.is_changed() || st.needs_snapshot(menu);
     // The load order's setting over NVForever's label.
@@ -1011,11 +1046,16 @@ fn write_container(
     let ui = &mut rt.game.ui_tree;
     let mut told = false;
     if let Some(s) = new {
+        let resized = st.shown().is_none_or(|old| old.lists.iter().zip(&s.lists).any(|(before, after)| before.rows != after.rows));
         if st.is_new(menu, &s) {
+            if mode_changed || resized {
+                item_menu::measure_list_rows(ui, &s, &mut st, &mut fonts);
+            }
             container_menu::write(ui, &s, &mut st);
             told = true;
         }
     }
+    item_menu::refresh_shown_windows(ui, &mut st, &mut fonts);
     let texts = menus::texts(ui, menu);
     // Each round's fonts as the tree stands then: a computed font follows what was just written.
     let mut write_sizes = |ui: &mut fnv_ui::Ui, sizes: &mut menus::SizesWritten| {
@@ -1023,6 +1063,8 @@ fn write_container(
         menus::write_text_sizes_of(ui, &texts, sizes, &size)
     };
     st.settle_shown(ui, &mut write_sizes);
+    st.sync_focus(m, container_menu::CARD, &mut rt.game);
+    let ui = &mut rt.game.ui_tree;
     if let (true, Some(s)) = (told, st.shown()) {
         // New rows are marked before this frame's input (the clip) too.
         container_menu::mark_tiles(ui);

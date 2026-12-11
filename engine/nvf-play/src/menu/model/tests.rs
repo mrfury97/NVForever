@@ -92,9 +92,20 @@ const CHIP_LOOSE_REF: u32 = 0x302; // CHIP lying loose, persistent, owned by CAN
 const BOOK_LOOSE_REF: u32 = 0x303; // PLAIN_BOOK lying loose, not persistent, owned by CAN
 const BOOK_LOOSE_REF2: u32 = 0x304; // another PLAIN_BOOK, owned by CAN
 const CAN_LOOSE_REF: u32 = 0x305; // CAN lying loose, owned by no one
+const OWNED_BOX_REF: u32 = 0x306; // a second Cash Box, owned by CAN, authored in CELL (#6167)
+const FACTION_BOX_REF: u32 = 0x307; // a third, owned by SELL_FACTION
+const HOLD_CELL: u32 = 0x201; // a holding cell (as Gun Runners' Arsenal's vendor chests cell)
+const MOVED_BOX_REF: u32 = 0x308; // a fourth, owned by CAN, authored in HOLD_CELL
+const SELL_FACTION: u32 = 0x190; // stands in for a faction with Allow Sell (never loaded)
 
 fn owned_refr(fid: u32, base: u32, owner: u32) -> Vec<u8> {
     let data: Vec<u8> = [0f32; 6].iter().flat_map(|f| f.to_le_bytes()).collect();
+    record(b"REFR", 0, fid, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"XOWN", owner.to_le_bytes().to_vec()), sub(b"DATA", data)])
+}
+
+/// [`owned_refr`] placed at x = `x` (away from the other references at the origin).
+fn owned_refr_at(fid: u32, base: u32, owner: u32, x: f32) -> Vec<u8> {
+    let data: Vec<u8> = [x, 0.0, 0.0, 0.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
     record(b"REFR", 0, fid, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"XOWN", owner.to_le_bytes().to_vec()), sub(b"DATA", data)])
 }
 
@@ -140,6 +151,8 @@ fn plugin_bytes() -> Vec<u8> {
     let gmst = cat(&[
         &record(b"GMST", 0, 0x160, &[sub(b"EDID", z("fAVDCarryWeightsBase")), sub(b"DATA", 150f32.to_le_bytes().to_vec())]),
         &record(b"GMST", 0, 0x162, &[sub(b"EDID", z("fAVDCarryWeightMult")), sub(b"DATA", 10f32.to_le_bytes().to_vec())]),
+        // A test line of our own: the menu takes the load order's text (#7067).
+        &record(b"GMST", 0, 0x163, &[sub(b"EDID", z("sTeammateOverencumbered")), sub(b"DATA", z("test: full"))]),
     ]);
     let key = |fid: u32, edid: &str, full: &str, value: i32| {
         let [e, f] = named(edid, full);
@@ -160,9 +173,12 @@ fn plugin_bytes() -> Vec<u8> {
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let label = CELL.to_le_bytes();
     let persistent = group(label, 8, &owned_refr(CHIP_LOOSE_REF, CHIP, CAN));
-    let temporary = group(label, 9, &cat(&[&refr(BOX_REF, BOX), &refr(CAN_REF, CAN), &owned_refr(BOOK_LOOSE_REF, PLAIN_BOOK, CAN), &owned_refr(BOOK_LOOSE_REF2, PLAIN_BOOK, CAN), &refr(CAN_LOOSE_REF, CAN)]));
+    let temporary = group(label, 9, &cat(&[&refr(BOX_REF, BOX), &refr(CAN_REF, CAN), &owned_refr(BOOK_LOOSE_REF, PLAIN_BOOK, CAN), &owned_refr(BOOK_LOOSE_REF2, PLAIN_BOOK, CAN), &refr(CAN_LOOSE_REF, CAN), &owned_refr_at(OWNED_BOX_REF, BOX, CAN, 1000.0), &owned_refr_at(FACTION_BOX_REF, BOX, SELL_FACTION, 1000.0)]));
     let children = group(label, 6, &cat(&[&persistent, &temporary]));
-    let cells = top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cat(&[&cell, &children]))));
+    let hold = record(b"CELL", 0, HOLD_CELL, &[sub(b"EDID", z("TestHoldCell"))]);
+    let hold_label = HOLD_CELL.to_le_bytes();
+    let hold_children = group(hold_label, 6, &group(hold_label, 8, &owned_refr(MOVED_BOX_REF, BOX, CAN)));
+    let cells = top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cat(&[&cell, &children, &hold, &hold_children]))));
     cat(&[
         &tes4,
         &top(b"GMST", &gmst),
@@ -471,6 +487,26 @@ fn mouse_select_then_click_again_moves_one() {
     assert_eq!(m.apply(&mut w, Command::Select(Side::Container, 99)), Applied::default());
 }
 
+/// #6940: a move made by clicking the selected row counts as one made with the keys, so
+/// the companion reviews his equipment when the menu closes (`close_menu`); a click that
+/// only selects a row does not.
+#[test]
+fn a_click_that_moves_an_item_counts_as_a_move() {
+    use crate::menu::command_moves_items;
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    assert!(!command_moves_items(&m, Command::Select(Side::Player, 3)));
+    m.apply(&mut w, Command::Select(Side::Player, 3));
+    assert!(command_moves_items(&m, Command::Select(Side::Player, 3)));
+    assert!(!command_moves_items(&m, Command::Select(Side::Player, 2)));
+    assert!(!command_moves_items(&m, Command::Select(Side::Container, 3)));
+    assert!(command_moves_items(&m, Command::One));
+    assert!(!command_moves_items(&m, Command::Down));
+    let a = m.apply(&mut w, Command::Select(Side::Player, 3));
+    assert!(a.changed);
+}
+
 #[test]
 fn selection_scrolls_into_view() {
     let f = fixture();
@@ -505,6 +541,12 @@ fn nearest_container_in_an_interior() {
     let near = nearest_container(&w, &f.refs, Some(FormId(CELL)), FormId(0), [3.0, 4.0, 0.0]);
     assert_eq!(near, Some((FormId(BOX_REF), 5.0)));
     w.set_enabled(FormId(BOX_REF), false).unwrap();
+    // The cell's other boxes (#6167's owned containers) are far off, but nearest_container
+    // has no reach: they go too, leaving the cell without one.
+    assert_eq!(nearest_container(&w, &f.refs, Some(FormId(CELL)), FormId(0), [0.0; 3]).map(|n| n.0), Some(FormId(OWNED_BOX_REF)));
+    for r in [OWNED_BOX_REF, FACTION_BOX_REF] {
+        w.set_enabled(FormId(r), false).unwrap();
+    }
     assert_eq!(nearest_container(&w, &f.refs, Some(FormId(CELL)), FormId(0), [0.0; 3]), None);
     assert_eq!(nearest_container(&w, &f.refs, None, FormId(0x400), [0.0; 3]), None);
 }
@@ -679,6 +721,75 @@ fn barter_offers_the_merchants_owned_loose_items() {
     let m = merchant(&mut w);
     let rows = names(m.list(Side::Container));
     assert!(!rows.iter().any(|(n, _)| *n == "Platinum Chip" || *n == "Paradise Lost"), "{rows:?}");
+}
+
+/// A merchant also sells the goods of the containers in its cell that a faction of it
+/// with Allow Sell owns, or that it owns and a script moved there from the cell they were
+/// authored in (#6167: Gun Runners' Arsenal's vendor chests); bought from its stock
+/// first, then from them; what it buys goes into its stock.
+#[test]
+fn barter_sells_from_allow_sell_and_moved_containers() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(PLAYER, FormId(CAPS), 100).unwrap();
+    let (can, stock) = (FormId(CAN_REF), FormId(BOX_REF));
+    assert!(owned_stock(&w, can, stock, &[]).is_empty());
+    assert_eq!(owned_stock(&w, can, stock, &[FormId(SELL_FACTION)]), vec![FormId(FACTION_BOX_REF)]);
+    // The stock itself is never counted twice; a merchant owning nothing sells from nothing more.
+    assert_eq!(owned_stock(&w, can, FormId(FACTION_BOX_REF), &[FormId(SELL_FACTION)]), Vec::<FormId>::new());
+    assert!(owned_stock(&w, stock, stock, &[]).is_empty());
+    // Its own chest, moved by a script from the holding cell beside it, counts.
+    w.get(FormId(MOVED_BOX_REF)).unwrap().cell = Some(FormId(CELL));
+    assert_eq!(owned_stock(&w, can, stock, &[]), vec![FormId(MOVED_BOX_REF)]);
+    let mut m = MenuModel::open_barter(&mut w, can, stock, FormId(CAPS), 100.0, 0).unwrap();
+    assert!(names(m.list(Side::Container)).contains(&("tin can", 2)));
+    let also = owned_stock(&w, can, stock, &[]);
+    m.set_also_from(&mut w, also).unwrap();
+    let rows = names(m.list(Side::Container));
+    assert!(rows.contains(&("tin can", 4)) && rows.contains(&("Varmint Rifle", 2)), "the two boxes' rows as one: {rows:?}");
+    assert!(!rows.iter().any(|(n, _)| *n == "Bottle Cap"), "caps are not for sale: {rows:?}");
+    // Buy three cans (the stock's two, then one from the moved box) and sell the pistol.
+    select(&mut m, Side::Container, "tin can");
+    for _ in 0..3 {
+        m.apply(&mut w, Command::One);
+    }
+    select(&mut m, Side::Player, "Pistol");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Accept);
+    assert!(m.status.as_deref().is_some_and(|s| s.starts_with("Traded")), "{:?}", m.status);
+    assert_eq!((count(&mut w, 0x14, CAN), count(&mut w, BOX_REF, CAN), count(&mut w, MOVED_BOX_REF, CAN)), (3, 0, 1));
+    assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, MOVED_BOX_REF, PISTOL)), (1, 0));
+    assert_eq!(count(&mut w, OWNED_BOX_REF, CAN), 2, "its unmoved box: untouched");
+    assert_eq!(count(&mut w, FACTION_BOX_REF, CAN), 2, "no Allow Sell faction given: untouched");
+    assert!(names(m.list(Side::Container)).contains(&("tin can", 1)));
+}
+
+/// A container the merchant owns personally, still in the cell it was authored in (Blake's
+/// stand boxes), is not sold from: taking from it stays a theft (#6193, maintainer
+/// decision 2026-12-06).
+#[test]
+fn barter_does_not_sell_from_an_unmoved_personally_owned_container() {
+    let f = fixture();
+    let w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (can, stock) = (FormId(CAN_REF), FormId(BOX_REF));
+    assert_eq!(w.placed.get(FormId(OWNED_BOX_REF)).and_then(|p| p.owner), Some(FormId(CAN)));
+    assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(OWNED_BOX_REF)));
+    assert!(!owned_stock(&w, can, stock, &[FormId(SELL_FACTION)]).contains(&FormId(OWNED_BOX_REF)));
+    // The holding cell's chest, never moved, is not in the merchant's cell at all.
+    assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(MOVED_BOX_REF)));
+}
+
+/// A moved chest still counts after a save and load: its cell now is in the saved
+/// reference state, its authored cell in the plugin (#6193).
+#[test]
+fn moved_owned_container_counts_after_a_save_and_load() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.get(FormId(MOVED_BOX_REF)).unwrap().cell = Some(FormId(CELL));
+    let saved = serde_json::to_string(&w.snapshot()).unwrap();
+    let snap: fnv_sim::Snapshot = serde_json::from_str(&saved).unwrap();
+    let back = World::restore(&f.forms, &f.refs, &snap).unwrap();
+    assert_eq!(owned_stock(&back, FormId(CAN_REF), FormId(BOX_REF), &[]), vec![FormId(MOVED_BOX_REF)]);
 }
 
 #[test]
@@ -1437,6 +1548,66 @@ fn a_companion_takes_no_more_than_it_can_carry() {
     assert_eq!(carry_cap(10, 0.0, 0.0), 10);
 }
 
+/// A teammate is given no more than its Carry Weight holds (#7067): One is refused whole,
+/// the whole stack gives what fits, a weightless item always fits. The box stands in for
+/// a teammate carrying 260 with a Carry Weight of 260.75.
+#[test]
+fn a_teammate_is_given_no_more_than_its_carry_weight() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.teammate_capacity = Some(260.75);
+    let full = Some("Cash Box test: full");
+    // The pistol (3) does not fit: nothing moves.
+    select(&mut m, Side::Player, "Pistol");
+    let a = m.apply(&mut w, Command::One);
+    assert!(!a.changed);
+    assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, 0x14, PISTOL)), (0, 1));
+    assert_eq!(m.status.as_deref(), full);
+    // Weightless: the whole stack of caps.
+    select(&mut m, Side::Player, "Bottle Cap");
+    m.apply(&mut w, Command::Stack);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 205);
+    assert_eq!(m.status.as_deref(), Some("Stored Bottle Cap x5"));
+    // Of two aid (0.5 each) one fits: the stack gives it and says the line.
+    select(&mut m, Side::Player, "Aid");
+    let a = m.apply(&mut w, Command::Stack);
+    assert!(a.changed);
+    assert_eq!((count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)), (1, 1));
+    assert_eq!(m.status.as_deref(), full);
+    // Full now (260.5 of 260.75): one more aid is refused.
+    select(&mut m, Side::Player, "Aid");
+    m.apply(&mut w, Command::One);
+    assert_eq!(count(&mut w, 0x14, AID), 1);
+    assert_eq!(m.status.as_deref(), full);
+    // Not a teammate: no limit.
+    m.teammate_capacity = None;
+    select(&mut m, Side::Player, "Aid");
+    m.apply(&mut w, Command::One);
+    assert_eq!(count(&mut w, BOX_REF, AID), 2);
+}
+
+/// Store All with a teammate moves what fits row by row and says the line once (#7067).
+#[test]
+fn store_all_gives_a_teammate_what_fits() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.teammate_capacity = Some(260.75);
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed);
+    // One aid of two, the weightless ammo and caps; the pistol stays.
+    assert_eq!((count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)), (1, 1));
+    assert_eq!((count(&mut w, BOX_REF, BULLETS), count(&mut w, BOX_REF, CAPS)), (10, 205));
+    assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, 0x14, PISTOL)), (0, 1));
+    assert_eq!(m.status.as_deref(), Some("Cash Box test: full"));
+    // With room for everything, everything goes.
+    m.teammate_capacity = Some(1000.0);
+    m.apply(&mut w, Command::StoreAll);
+    assert_eq!((count(&mut w, 0x14, AID), count(&mut w, 0x14, PISTOL)), (0, 0));
+    assert_eq!(m.status.as_deref(), Some("Stored everything (2 items)"));
+}
+
 
 #[test]
 fn switching_cancels_quantity_meter_drag_and_preserves_the_mouse_release() {
@@ -1683,6 +1854,20 @@ fn refresh_items_list_rebuilds_open_inventory_container_barter_preserves_selecti
 }
 
 #[test]
+fn a_merchant_trading_its_own_inventory_does_not_offer_what_it_has_equipped() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    // No merchant container: the stock is the merchant itself (#6941).
+    w.inventory_mut(FormId(BOX_REF)).unwrap().add(FormId(PISTOL), 1);
+    w.inventory_mut(FormId(BOX_REF)).unwrap().add(FormId(VEST), 1);
+    w.equip(FormId(BOX_REF), FormId(PISTOL)).unwrap();
+    let m = MenuModel::open_barter(&mut w, FormId(BOX_REF), FormId(BOX_REF), FormId(CAPS), 50.0, 0).unwrap();
+    let has = |item: u32| m.list(Side::Container).rows.iter().any(|r| r.item == FormId(item));
+    assert!(!has(PISTOL), "the weapon in its hands is not for sale");
+    assert!(has(VEST) && has(RIFLE), "what it only carries is");
+}
+
+#[test]
 fn hide_item_barter_ex_filters_vendor_player_and_both_sides() {
     let f = fixture();
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
@@ -1786,7 +1971,7 @@ fn ammo_the_weapon_cannot_fire_is_dim() {
     let row = |item: u32, kind: ItemKind| Row {
         item: FormId(item), at: None, name: format!("Item {item}"), count: 1, weight: None, value: None,
         kind: Some(kind), equipped: false, quest: false, condition: None, icon: None, price: None,
-        bartered: false, loaded: false, dim: true, mods: 0, mods_value: 0, folder: None, reference: None, live: false, ysi: None,
+        bartered: false, loaded: false, dim: true, mods: 0, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None,
     };
     let mut rows = vec![row(1, ItemKind::Ammo), row(2, ItemKind::Ammo), row(3, ItemKind::Ammo), row(4, ItemKind::Weapon)];
     let dims = |rows: &[Row]| rows.iter().map(|r| r.dim).collect::<Vec<_>>();

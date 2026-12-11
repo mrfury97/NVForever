@@ -264,6 +264,39 @@ fn moves_and_rotations() {
     q(&mut g, "BoxRef.MoveToReticle 1000 0 0 10");
     assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, 50.0, 110.0]);
     assert_eq!(n(&mut g, "BoxRef.MoveToReticle 10"), 0.0, "beyond the range");
+    // Explicit maxRange 0 places the reference at the reticle origin (camera) plus offsets,
+    // even when a hit lies further out or when the reticle points at open sky.
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle 0"), 1.0);
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, 0.0, 100.0]);
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle 0 3 -4 5"), 1.0);
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [3.0, -4.0, 105.0]);
+    // Omitted maxRange uses 10,000 forward raycast.
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle"), 1.0);
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, 50.0, 100.0]);
+    // Negative finite range casts backward (-dir) up to |range| units.
+    let caster = |from: [f32; 3], to: [f32; 3], kind: fnv_game::ray::CastKind| {
+        assert_eq!(from, [0.0, 0.0, 100.0]);
+        assert_eq!(kind, fnv_game::ray::CastKind::World);
+        if (to[1] - (-100.0)).abs() < 1e-3 {
+            Some(fnv_game::ray::Hit { distance: 68.777, point: [0.0, -68.777, 100.0], form: None, material: None })
+        } else {
+            None
+        }
+    };
+    fnv_game::ray::with_caster(&caster, || {
+        assert_eq!(n(&mut g, "BoxRef.MoveToReticle -100"), 1.0);
+        assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, -68.777, 100.0]);
+        assert_eq!(n(&mut g, "BoxRef.MoveToReticle -100 1 2 3"), 1.0);
+        assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [1.0, -66.777, 103.0]);
+        assert_eq!(n(&mut g, "BoxRef.MoveToReticle -10"), 0.0, "backward cast miss returns 0");
+    });
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle ((Pow 10 400) - (Pow 10 400))"), 0.0, "NaN rejected");
+    g.senses.reticle = Some(fnv_game::functions::senses::Reticle { start: [12.0, 34.0, 56.0], dir: [0.0, 1.0, 0.0], hit: Some(10_001.0), limb: None });
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle"), 0.0, "omitted range caps at 10,000");
+    g.senses.reticle = Some(fnv_game::functions::senses::Reticle { start: [12.0, 34.0, 56.0], dir: [0.0, 1.0, 0.0], hit: None, limb: None });
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle"), 0.0, "omitted range still requires a hit");
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle 0"), 1.0, "explicit 0 works without a reticle hit");
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [12.0, 34.0, 56.0]);
 }
 
 fn s_of(g: &mut Game, body: &str) -> String {

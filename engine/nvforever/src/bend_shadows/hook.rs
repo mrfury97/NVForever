@@ -33,12 +33,12 @@ const DIRECTIONAL_TEXT: &str = "        // NVForever Bend screen-space shadows (
 /// shadow. Guard it with `!NVF_BEND_SHADOWS` so Bend SSS replaces it instead of double-darkening.
 const PHYSICAL_SUN_CONTACT_OLD: &str = "            // NVForever sun contact shadow (nvforever ssao_lighting.rs, Physical lighting).
             @if(NVF_AMBIENT_OCCLUSION)
-            if (i == 0u && nvf_display) { shadow *= nvf_sun_contact; }
+            if (((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT) != 0u && nvf_display) { shadow *= nvf_sun_contact; }
 ";
 const PHYSICAL_SUN_CONTACT_NEW: &str = "            // NVForever sun contact shadow (nvforever ssao_lighting.rs, Physical lighting):
             // bypassed when full-resolution Bend screen-space shadows are active.
             @if(NVF_AMBIENT_OCCLUSION && !NVF_BEND_SHADOWS)
-            if (i == 0u && nvf_display) { shadow *= nvf_sun_contact; }
+            if (((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT) != 0u && nvf_display) { shadow *= nvf_sun_contact; }
 ";
 
 /// End of `main_pass_post_lighting_processing`, before alpha premultiply.

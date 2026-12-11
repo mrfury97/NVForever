@@ -243,8 +243,9 @@ impl Plugin for MenuPlugin {
                     sync_cards,
                     sync_refresh_items_list,
                     publish_menu_picks,
+                    sync_jip_barter_overrides,
+                    (sync_script_item_filter_steps, quantity_keys, menu_keys, menu_mouse, quantity_mouse, apply_input).chain().run_if(menu_open),
                     publish_jip_menus,
-                    (quantity_keys, menu_keys, menu_mouse, quantity_mouse, apply_input).chain().run_if(menu_open),
                     draw,
                 )
                     .chain()
@@ -422,7 +423,7 @@ pub(crate) fn open_menus(
     mut active: ResMut<ActiveMenu>,
     mut sim: ResMut<SimState>,
     script: Option<ResMut<crate::script::ScriptState>>,
-    locks: Option<Res<crate::control::ControlLocks>>,
+    (locks, crossing): (Option<Res<crate::control::ControlLocks>>, Option<Res<crate::seamless::fade::Held>>),
     stats: Option<ResMut<crate::control::LockStats>>,
     wait: Option<Res<crate::wait::WaitMenu>>,
     mut fresh: ResMut<FreshMenu>,
@@ -436,8 +437,10 @@ pub(crate) fn open_menus(
     let barter = barters.read().last().copied();
     let mut inv = inventory.read().count() > 0;
     if inv && locks.is_some_and(|l| l.pipboy) {
-        info!("menu: the inventory stays shut, a script has disabled the player's controls (Pip-Boy)");
-        if let Some(mut s) = stats {
+        // The crossing's own hold (`seamless::fade::HELD`) is not a script's lock (#5771).
+        let by = crate::seamless::fade::lock_holder(crossing.as_deref(), crate::control::group::PIPBOY);
+        info!("menu: the inventory stays shut, {} (Pip-Boy)", by.why());
+        if let (Some(mut s), crate::seamless::fade::LockHolder::Script) = (stats, by) {
             s.held[crate::control::group::PIPBOY] += 1;
         }
         inv = false;
@@ -484,9 +487,18 @@ pub(crate) fn open_menus(
             info!("menu: barter with {merchant}: stock in {stock}, Barter skill {skill}");
             let sells = vendor_sells(script.as_deref_mut(), &mut sim, merchant);
             let barter_hidden = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.barter_hidden_for(merchant)).unwrap_or_default();
+            // Containers in its cell its Allow Sell factions own, or it owns and a script moved
+            // there (#6167); not its own still where they were placed.
+            let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
+            let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
             MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
+                }
+                if !also_from.is_empty() {
+                    let list: Vec<String> = also_from.iter().map(|c| c.to_string()).collect();
+                    info!("barter: {merchant} also sells from {} container(s): {}", also_from.len(), list.join(", "));
+                    m.set_also_from(&mut sim.world, also_from)?;
                 }
                 if let Some(s) = sells {
                     m.set_sells(&mut sim.world, s)?;
@@ -631,6 +643,28 @@ fn release_cursor(mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>) {
     }
 }
 
+/// Whether `cmd`, about to be applied to `m`, moves items between the lists (or uses or
+/// drops them), so a companion whose inventory changed reviews his equipment when the
+/// menu closes (#6092). A click on the row already selected acts on it as `One` does
+/// (`MenuModel::apply`): a move made with the mouse counts as one made with the keys
+/// (#6940, a player's Raul did not put his armour back on after it was stored by click).
+fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
+    match cmd {
+        Command::One
+        | Command::OneSingle
+        | Command::Stack
+        | Command::TakeAll
+        | Command::StoreAll
+        | Command::Drop
+        | Command::DropSingle
+        | Command::DropStack
+        | Command::Accept
+        | Command::AmountOk => true,
+        Command::Select(side, idx) => m.quantity.is_none() && m.focus == side && m.selected[side as usize] == idx,
+        _ => false,
+    }
+}
+
 fn close_menu(
     mut commands: Commands,
     mut active: ResMut<ActiveMenu>,
@@ -658,12 +692,16 @@ fn menu_keys(
     mut fresh: ResMut<FreshMenu>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
+    book: Option<Res<crate::book_menu::BookView>>,
     mut out: MessageWriter<MenuInput>,
 ) {
     let keys = keys.snapshot();
     use KeyCode::*;
     // The press that opened the menu is not one of its keys (see [`FreshMenu`]).
-    if std::mem::take(&mut fresh.0) || tutorial.is_some_and(|view| view.owns_input) {
+    if std::mem::take(&mut fresh.0)
+        || tutorial.is_some_and(|view| view.owns_input)
+        || book.is_some_and(|view| view.owns_input)
+    {
         return;
     }
     let Some(m) = active.0.as_ref().filter(|m| m.mode != Mode::Inventory && m.quantity.is_none()) else { return };
@@ -734,7 +772,9 @@ impl WheelHold {
 }
 
 fn tutorial_on_top(script: Option<&crate::script::ScriptState>) -> bool {
-    script.and_then(|st| st.rt.as_ref()).is_some_and(|rt| rt.game.top_menu() == Some(fnv_game::game::menus::TUTORIAL))
+    script.and_then(|st| st.rt.as_ref()).is_some_and(|rt| {
+        matches!(rt.game.top_menu(), Some(fnv_game::game::menus::TUTORIAL | fnv_game::game::menus::BOOK))
+    })
 }
 
 /// Keep [`WheelHold`]: a wheel step holds (moves in the same frame do not count), the
@@ -760,6 +800,7 @@ fn wheel_hold(
 
 /// [`menu_mouse`]'s view of the item menus drawn from their files.
 type MouseTiles<'w> = (Option<Res<'w, crate::tiles::container_menu::ContainerTiles>>, Option<Res<'w, crate::tiles::barter_menu::BarterTiles>>, Option<Res<'w, crate::tiles::container_menu::TileWheelTitle>>);
+type MouseCover<'w> = (Option<Res<'w, crate::tutorial_menu::TutorialView>>, Option<Res<'w, crate::book_menu::BookView>>, Option<Res<'w, crate::script::ScriptState>>);
 
 /// The pointer selects the row it comes onto (the list's highlight follows it
 /// [documented: list_box.xml, the template's rows take the pointer]), unless the wheel
@@ -780,9 +821,12 @@ fn menu_mouse(
     (tile_menu, barter_tiles, tile_title): MouseTiles,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    (tutorial, script): (Option<Res<crate::tutorial_menu::TutorialView>>, Option<Res<crate::script::ScriptState>>),
+    (tutorial, book, script): MouseCover,
 ) {
-    if tutorial.is_some_and(|view| view.owns_input) || tutorial_on_top(script.as_deref()) {
+    if tutorial.is_some_and(|view| view.owns_input)
+        || book.is_some_and(|view| view.owns_input)
+        || tutorial_on_top(script.as_deref())
+    {
         wheel.clear();
         moved.clear();
         return;
@@ -1134,6 +1178,80 @@ pub(crate) fn sync_refresh_items_list(
     }
 }
 
+/// Resolve the active item-menu picks (target container/merchant and selected item/placed
+/// reference), honoring each row's true source container (`also_from`, staged `bartered` offers)
+/// and loose/dropped placed references (`Row::reference`) [design, #6788].
+pub(crate) fn active_menu_picks(m: &MenuModel) -> (u16, fnv_game::game::MenuPicks) {
+    use fnv_game::game::{MenuPick, MenuPicks};
+    let player = FormId::PLAYER_REF;
+    let other = match m.mode {
+        Mode::Container(c) | Mode::Barter(c) => Some(c),
+        Mode::Inventory => None,
+    };
+    // The merchant's default column is what its merchant container holds (`Trade::stock`), not
+    // the merchant actor: the item reference names that container; the target stays the merchant.
+    let column = m.trade.as_ref().map(|t| t.stock).or(other);
+    let default_owner = |side: Side| if side == Side::Player { Some(player) } else { column };
+    let selected = m.selected_row(m.focus).and_then(|r| {
+        if let Some(placed) = r.reference {
+            return Some(MenuPick::Form(placed));
+        }
+        let owner = r.source.or_else(|| default_owner(if r.bartered { m.focus.other() } else { m.focus }))?;
+        Some(MenuPick::Item { owner, item: r.item })
+    });
+    (crate::script::menu_code(m.mode), MenuPicks { target: other.map(MenuPick::Form), selected })
+}
+
+/// Immediately publish `m`'s picks into `game` before firing synchronous `mouseoverchange`
+/// callbacks so `GetSelectedItemRef` never lags a frame behind focus changes [design, #6788].
+pub(crate) fn publish_active_menu_picks(m: &MenuModel, game: &mut fnv_game::Game<'_>) {
+    if !m.coop {
+        let (code, picks) = active_menu_picks(m);
+        game.set_menu_picks(code, picks);
+    }
+}
+
+fn pipboy_sub_menu_picks(
+    repairing: Option<&crate::pipboy::repair::PipRepair>,
+    modding: Option<&crate::pipboy::item_mod::PipItemMod>,
+) -> [(u16, fnv_game::game::MenuPicks); 2] {
+    use fnv_game::game::{menus, MenuPick, MenuPicks};
+    let player = FormId::PLAYER_REF;
+    let item = |id| Some(MenuPick::Item { owner: player, item: id });
+    let repair = repairing
+        .and_then(|r| r.0.as_ref())
+        .map(|s| {
+            let chosen = s.selected.checked_sub(1).and_then(|i| s.offer.parts.get(i)).map_or(s.offer.item, |p| p.item);
+            MenuPicks { target: item(s.offer.item), selected: item(chosen) }
+        })
+        .unwrap_or_default();
+    let item_mod = modding
+        .and_then(|r| r.0.as_ref())
+        .map(|s| {
+            let chosen = s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i)).map_or(s.offer.item, |c| c.item);
+            MenuPicks { target: item(s.offer.item), selected: item(chosen) }
+        })
+        .unwrap_or_default();
+    [(menus::REPAIR, repair), (menus::ITEM_MOD, item_mod)]
+}
+
+/// [design] Publish Pip-Boy sub-menu (`RepairMenu` 1035 / `ItemModMenu` 1061) target and selected
+/// item references into `Game`. Called before `Game::set_pipboy_menu` with `clear_closed = false`
+/// so `OnMenuOpen` sees the newly opened target/selected refs while `OnMenuClose` still sees the
+/// closing menu's refs, and again afterwards with `clear_closed = true` to clear closed menus.
+pub(crate) fn publish_pipboy_sub_menu_picks(
+    game: &mut fnv_game::Game<'_>,
+    repairing: Option<&crate::pipboy::repair::PipRepair>,
+    modding: Option<&crate::pipboy::item_mod::PipItemMod>,
+    clear_closed: bool,
+) {
+    for (code, picks) in pipboy_sub_menu_picks(repairing, modding) {
+        if clear_closed || picks.target.is_some() || picks.selected.is_some() {
+            game.set_menu_picks(code, picks);
+        }
+    }
+}
+
 /// Tell the scripts' game what the open item menus are about and have highlighted, for
 /// GetMenuTargetRef and GetSelectedItemRef (`fnv_game::game::MenuPicks`, #983): the
 /// container or merchant and the focused column's row (container 1008, inventory 1002,
@@ -1145,11 +1263,9 @@ fn publish_menu_picks(
     repairing: Option<Res<crate::pipboy::repair::PipRepair>>,
     script: Option<ResMut<crate::script::ScriptState>>,
 ) {
-    use fnv_game::game::{MenuPick, MenuPicks};
+    use fnv_game::game::MenuPicks;
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
-    let player = FormId::PLAYER_REF;
-    let item = |owner, item| Some(MenuPick::Item { owner, item });
-    let mut picks: Vec<(u16, MenuPicks)> = [crate::script::MENU_CONTAINER, crate::script::MENU_INVENTORY, crate::script::MENU_BARTER, fnv_game::game::menus::REPAIR, fnv_game::game::menus::ITEM_MOD]
+    let mut picks: Vec<(u16, MenuPicks)> = [crate::script::MENU_CONTAINER, crate::script::MENU_INVENTORY, crate::script::MENU_BARTER]
         .into_iter()
         .map(|c| (c, MenuPicks::default()))
         .collect();
@@ -1159,28 +1275,75 @@ fn publish_menu_picks(
         }
     };
     if let Some(m) = active.0.as_ref().filter(|m| !m.coop) {
-        let other = match m.mode {
-            Mode::Container(c) | Mode::Barter(c) => Some(c),
-            Mode::Inventory => None,
-        };
-        // The merchant's column is what its merchant container holds (`Trade::stock`), not
-        // the merchant: the item reference names that container; the target stays the
-        // merchant.
-        let column = m.trade.as_ref().map(|t| t.stock).or(other);
-        let owner = if m.focus == Side::Player { Some(player) } else { column };
-        let selected = m.selected_row(m.focus).zip(owner).and_then(|(r, o)| item(o, r.item));
-        put(crate::script::menu_code(m.mode), MenuPicks { target: other.map(MenuPick::Form), selected });
-    }
-    if let Some(s) = modding.as_ref().and_then(|r| r.0.as_ref()) {
-        let chosen = s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i)).map_or(s.offer.item, |c| c.item);
-        put(fnv_game::game::menus::ITEM_MOD, MenuPicks { target: item(player, s.offer.item), selected: item(player, chosen) });
-    }
-    if let Some(s) = repairing.as_ref().and_then(|r| r.0.as_ref()) {
-        let chosen = s.selected.checked_sub(1).and_then(|i| s.offer.parts.get(i)).map_or(s.offer.item, |p| p.item);
-        put(fnv_game::game::menus::REPAIR, MenuPicks { target: item(player, s.offer.item), selected: item(player, chosen) });
+        let (code, p) = active_menu_picks(m);
+        put(code, p);
     }
     for (code, p) in picks {
         rt.game.set_menu_picks(code, p);
+    }
+    publish_pipboy_sub_menu_picks(&mut rt.game, repairing.as_deref(), modding.as_deref(), true);
+}
+
+/// Pull script-set barter price multipliers and hidden-item lists into the open barter
+/// menu before [`apply_input`] runs, so an Accept on the same frame honors them.
+fn apply_jip_barter_overrides(
+    active: &mut ResMut<ActiveMenu>,
+    rt: &mut crate::script::Runtime,
+    sim: &mut SimState,
+) {
+    let Some(t) = active.0.as_ref().and_then(|m| m.trade.as_ref()) else { return };
+    let set = rt.game.barter_price_mults();
+    let hidden = rt.game.barter_hidden_for(t.merchant);
+    let mult_changed = t.mult_set != set;
+    let hidden_changed = t.hidden != hidden;
+    if mult_changed || hidden_changed {
+        let Some(m) = active.0.as_mut() else { return };
+        if let Some(t) = m.trade.as_mut() {
+            t.mult_set = set;
+            t.hidden = hidden;
+        }
+        if mult_changed {
+            info!("barter: a script set the price multipliers to {set:?}");
+        }
+        if let Err(e) = crate::script::with_world(rt, sim, |rt| m.refresh(&mut rt.game.world)) {
+            warn!("barter: the trade cannot be listed again: {e}");
+        } else {
+            sync_ysi_model(m, &mut rt.game);
+        }
+    }
+}
+
+fn sync_jip_barter_overrides(
+    mut active: ResMut<ActiveMenu>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+    mut sim: ResMut<SimState>,
+) {
+    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    apply_jip_barter_overrides(&mut active, rt, &mut sim);
+}
+
+/// Forward category-filter steps already applied synchronously to JIP filter state by
+/// script clicks (`ClickMenuButton` / `ClickMenuTile` on `ContainerMenu` / `BarterMenu`
+/// headings or filter arrows) into [`MenuInput`] on the same frame without double-stepping
+/// when the queued tile clicks drain [design].
+fn sync_script_item_filter_steps(
+    active: Res<ActiveMenu>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+    mut out: MessageWriter<MenuInput>,
+) {
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    let steps = rt.game.take_pending_item_filter_steps();
+    if steps.is_empty() {
+        return;
+    }
+    let Some(m) = active.0.as_ref().filter(|m| m.mode != Mode::Inventory && m.quantity.is_none()) else { return };
+    let code = crate::script::menu_code(m.mode);
+    for step in steps {
+        if step.menu != code || step.delta == 0 {
+            continue;
+        }
+        let side = if step.side == 0 { Side::Player } else { Side::Container };
+        out.write(MenuInput(Command::Category(side, step.delta)));
     }
 }
 
@@ -1217,25 +1380,7 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     let Some(t) = m.trade.as_ref() else { return };
     let units = |side: Side| t.offered[side as usize].keys().map(|u| u.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
     rt.game.set_barter_view(Some(BarterView { merchant_caps: t.purse[Side::Container as usize], stock: t.stock, bought: units(Side::Container), sold: units(Side::Player), mult: t.mults() }));
-    let set = rt.game.barter_price_mults();
-    let hidden = rt.game.barter_hidden_for(t.merchant);
-    let mult_changed = t.mult_set != set;
-    let hidden_changed = t.hidden != hidden;
-    if mult_changed || hidden_changed {
-        let Some(m) = active.0.as_mut() else { return };
-        if let Some(t) = m.trade.as_mut() {
-            t.mult_set = set;
-            t.hidden = hidden;
-        }
-        if mult_changed {
-            info!("barter: a script set the price multipliers to {set:?}");
-        }
-        if let Err(e) = crate::script::with_world(rt, &mut sim, |rt| m.refresh(&mut rt.game.world)) {
-            warn!("barter: the trade cannot be listed again: {e}");
-        } else {
-            sync_ysi_model(m, &mut rt.game);
-        }
-    }
+    apply_jip_barter_overrides(&mut active, rt, &mut sim);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1311,11 +1456,20 @@ fn apply_input(
             let Some(m) = active.0.as_mut() else { return };
             // The player's tweak: the quantity to store with a companion stops at what it can
             // carry [design: docs/design/tweaks.md].
-            if let (Command::One, Mode::Container(c)) = (cmd, m.mode) {
-                let cap = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.tweaks.quantity_companion_cap && rt.game.is_teammate(c)).map(|rt| {
+            // What the command moves is judged before it applies: a click on the row already
+            // selected acts on it as `One` does (#6940).
+            let moves_items = command_moves_items(m, cmd);
+            // A teammate's Carry Weight, before every command that moves items: what the
+            // player gives it stops there, tweak or not (#7067).
+            if let (true, Mode::Container(c)) = (moves_items, m.mode) {
+                let cap = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.is_teammate(c)).map(|rt| {
                     crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value(&mut rt.game, c, fnv_game::actor_values::CARRY_WEIGHT).unwrap_or(0.0)) as f32
                 });
-                m.companion_carry = cap;
+                m.teammate_capacity = cap;
+                if matches!(cmd, Command::One | Command::Select(..)) {
+                    let tweak = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quantity_companion_cap);
+                    m.companion_carry = cap.filter(|_| tweak);
+                }
             }
             // ShowOff:OnPreActivateInventoryItem / OnPreActivateInventoryItemAlt before
             // inventory item equip/unequip/use (Enter/Space or click on the selected row).
@@ -1369,6 +1523,21 @@ fn apply_input(
             let asking = m.quantity.is_some();
             let quantity_before=m.quantity;
             let folder_before = m.folder;
+            crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
+                if inv_activating {
+                    let player = FormId::PLAYER_REF;
+                    if let Some(row) = m.selected_row(m.focus).filter(|r| r.kind == Some(fnv_sim::forms::ItemKind::Weapon)) {
+                        if row.equipped {
+                            game.itr_before_weapon_unequip(player, row.item);
+                        } else {
+                            game.itr_before_weapon_equip(player, row.item, row.pick(), false);
+                        }
+                    }
+                }
+                if let Some((item, count, pick)) = m.itr_inventory_drop(&game.world, cmd) {
+                    game.itr_before_weapon_stack_drop(FormId::PLAYER_REF, item, count, pick);
+                }
+            });
             let a = m.apply(&mut sim.world, cmd);
             let refreshed_rows = a.changed
                 || m.folder != folder_before
@@ -1414,7 +1583,6 @@ fn apply_input(
             if let Some(event) = crate::ui_sounds::menu_event(cmd, &before, m, &a) {
                 sounds.write(crate::ui_sounds::UiSound { menu: crate::ui_sounds::UiMenu::of(m.mode), event });
             }
-            let moves_items = matches!(cmd, Command::One | Command::OneSingle | Command::Stack | Command::TakeAll | Command::StoreAll | Command::Drop | Command::DropSingle | Command::DropStack | Command::Accept | Command::AmountOk);
             m.moved_items |= moves_items && a.changed;
             if moves_items || a.changed {
                 if let Some(s) = m.status.as_deref().filter(|s| !s.is_empty()) {
@@ -1474,7 +1642,7 @@ fn apply_input(
             // so its collision and drawing go (`model::Row::reference`).
             for id in &a.picked {
                 info!("menu: picked up reference {id} lying beside the container");
-                changed.write(RefChanged::new(id.0));
+                changed.write(RefChanged::picked_up(id.0, FormId::PLAYER_REF.0));
             }
             // A merchant's owned loose item bought in the trade: leaves the world the same
             // way, but paid for (`crate::crime` does not judge it, #5913).
@@ -1907,6 +2075,21 @@ mod preactivation_tests;
 
 #[cfg(test)]
 mod preactivation_mutation_tests;
+
+#[cfg(test)]
+pub(crate) fn install_test_tile_filter_pipeline(app: &mut App) {
+    app.add_systems(
+        Update,
+        (
+            crate::tiles::input::feed,
+            sync_script_item_filter_steps,
+            menu_keys,
+            apply_input,
+            publish_jip_menus,
+        )
+            .chain(),
+    );
+}
 
 #[cfg(test)]
 pub(crate) mod classic_dialogue_tests;

@@ -240,3 +240,115 @@ impl Game<'_> {
         self.data.repair_lists.get(&orig).copied()
     }
 }
+
+#[cfg(test)]
+mod session_mirror_tests {
+    use crate::common::*;
+    use crate::game::{Game, GameConfig, RunCtx};
+    use crate::GameData;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::vm::XVal;
+    use fnv_script::FunctionTable;
+    use fnv_sim::forms::ArmorClass;
+    use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+    use serde_json::Value as Json;
+
+    #[test]
+    fn session_load_keeps_acbs_flags_and_armor_mirrors_in_sync() {
+        const TEST_NPC: u32 = 0x200;
+        const TEST_ARMOR: u32 = 0x300;
+        let player = record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))]);
+        // ACBS is 24 bytes: flags u32 at offset 0 (initially 0).
+        let npc = record(b"NPC_", 0, TEST_NPC, &[sub(b"EDID", z("MirrorNpc")), sub(b"ACBS", vec![0u8; 24])]);
+        // BMDT: biped_flags u32 (0x4 = UpperBody) + general_flags u8 (0 = Light, playable, not power armor) + 3 pad.
+        let mut bmdt = Vec::new();
+        bmdt.extend_from_slice(&0x4u32.to_le_bytes());
+        bmdt.extend_from_slice(&[0u8, 0, 0, 0]);
+        // DATA: value i32, max_health i32, weight f32.
+        let mut data_sub = Vec::new();
+        data_sub.extend_from_slice(&100i32.to_le_bytes());
+        data_sub.extend_from_slice(&200i32.to_le_bytes());
+        data_sub.extend_from_slice(&10.0f32.to_le_bytes());
+        // DNAM: dr i16, flags u16, dt f32, pad 4 bytes.
+        let mut dnam = Vec::new();
+        dnam.extend_from_slice(&0i16.to_le_bytes());
+        dnam.extend_from_slice(&0u16.to_le_bytes());
+        dnam.extend_from_slice(&5.0f32.to_le_bytes());
+        dnam.extend_from_slice(&[0u8; 4]);
+        let armor = record(
+            b"ARMO",
+            0,
+            TEST_ARMOR,
+            &[sub(b"EDID", z("MirrorArmor")), sub(b"BMDT", bmdt), sub(b"DATA", data_sub), sub(b"DNAM", dnam)],
+        );
+        let bytes = [tes4(), top(b"NPC_", &[player, npc].concat()), top(b"ARMO", &armor)].concat();
+        let plugins = [Plugin::parse(&bytes, "MirrorSession.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let funcs = root.join("script/functions.json");
+        let json: Json = serde_json::from_str(&std::fs::read_to_string(&funcs).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let table = FunctionTable::load(&funcs).unwrap();
+        let data = GameData::build(&lo, &schema, table, &json, &refs);
+
+        let mut startup = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        startup
+            .run_query(
+                "Begin Function {}\n\
+                 SetActorBaseFlagsLow 2 MirrorNpc\n\
+                 SetArmorClass MirrorArmor 3\n\
+                 SetIsPowerArmor 1 MirrorArmor\n\
+                 SetIsPlayable 0 MirrorArmor\n\
+                 SetArmorDT 28 MirrorArmor\n\
+                 SetEquipmentSlotsMask 12 MirrorArmor\n\
+                 End\n",
+                RunCtx::default(),
+            )
+            .unwrap();
+
+        let session = startup.take_session();
+        let mut restored = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        restored.put_session(session);
+
+        // 1. ACBS/flags: script getter and Game::acbs_flag typed mirror must agree.
+        let low = restored
+            .run_query("Begin Function {}\nSetFunctionValue (GetActorBaseFlagsLow MirrorNpc)\nEnd\n", RunCtx::default())
+            .unwrap();
+        assert_eq!(low, XVal::Num(2.0));
+        let npc_id = FormId(TEST_NPC);
+        let npc_def = data.actors.get(&npc_id).expect("MirrorNpc actor def");
+        assert!(restored.acbs_flag(npc_id, npc_def, 1, |d| d.essential), "acbs_flag typed mirror must match SetActorBaseFlagsLow across load");
+
+        // 2. ARMO mirrors: script getters, other.power_armor, playable_overrides, and World::item_overrides must agree.
+        let armor_id = FormId(TEST_ARMOR);
+        assert_eq!(
+            restored.run_query("Begin Function {}\nSetFunctionValue (IsPowerArmor MirrorArmor)\nEnd\n", RunCtx::default()).unwrap(),
+            XVal::Num(1.0)
+        );
+        assert_eq!(
+            restored.run_query("Begin Function {}\nSetFunctionValue (IsPlayable MirrorArmor)\nEnd\n", RunCtx::default()).unwrap(),
+            XVal::Num(0.0)
+        );
+        assert_eq!(
+            restored.run_query("Begin Function {}\nSetFunctionValue (GetArmorClass MirrorArmor)\nEnd\n", RunCtx::default()).unwrap(),
+            XVal::Num(3.0)
+        );
+        assert_eq!(
+            restored.run_query("Begin Function {}\nSetFunctionValue (GetArmorDT MirrorArmor)\nEnd\n", RunCtx::default()).unwrap(),
+            XVal::Num(28.0)
+        );
+        assert_eq!(
+            restored.run_query("Begin Function {}\nSetFunctionValue (GetEquipmentSlotsMask MirrorArmor)\nEnd\n", RunCtx::default()).unwrap(),
+            XVal::Num(12.0)
+        );
+        assert_eq!(restored.other.power_armor.get(&armor_id), Some(&true));
+        assert_eq!(restored.playable_overrides.get(&armor_id), Some(&false));
+        assert!(restored.world.effective_power_armor(armor_id));
+        assert!(restored.world.effective_non_playable(armor_id));
+        assert_eq!(restored.world.effective_armor_class(armor_id), Some(ArmorClass::Heavy));
+        assert_eq!(restored.world.effective_armor_dt(armor_id), Some(28.0));
+        assert_eq!(restored.world.effective_slots(armor_id), Some(12));
+    }
+}

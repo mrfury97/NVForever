@@ -128,10 +128,17 @@ memory-mb = 32
 
 ## 5. Discovery, load order, enabling
 
-- `NVForever.ini`, section `[CodeMods]`: `Enabled=1` (master switch, default 1), then one
-  `<id>=0|1` per mod. A newly found mod is **off** until the player turns it on. That
-  matches how new plugins are handled (install-layout.md §Plugins). The first time it is
-  turned on, the settings page shows its permissions.
+- `NVForever.ini`, section `[CodeMods]`, still supplies the master switch `Enabled=1`
+  (default 1). An installed package is off until the player enables it and accepts the
+  permissions prompt. [design, M3b] The Settings tab writes `[CodeMods]` and
+  `[CodeModPermissions]` in `<home>\codemods.ini`. The first stores `<id>=0|1`, the
+  second the accepted permission list. An installed package needs both an enabled
+  entry and approval of its current permissions in `codemods.ini`. A missing or
+  unreadable file leaves installed packages off. The explicit developer
+  `--codemod` override still applies.
+- [design, M3b] On/off choices apply when the next game session starts through Load or
+  New Game. Editing an enabled mod's config in an existing session updates the running
+  guest immediately.
 - The load order is a topological sort over `requires` and `after`. Among dependency-ready
   mods, saved positions in `codemods.txt` take precedence. Unranked mods follow in
   ID order. Edits to `codemods.txt` therefore reorder eligible mods while respecting
@@ -186,6 +193,10 @@ memory-mb = 32
 | Save data | 1 MB per mod | §10.3 |
 | Native resources | 64 instances, memories and tables per store, 100,000 elements per table | WASI has 1,024 resource handles per store and an 8,192-byte random request cap. |
 | File reads | 65,536 bytes per manifest, 33,554,432 bytes per component, 134,217,728 bytes per cache entry including its MAC | Reject oversized loose components before reading their contents. Walk VFS members without following links from the opened physical package, then verify the regular-file handle before reading. |
+| Gameplay host-call transfer | 2,097,152 host-call fuel per canonical transfer | Bounds guest argument lifting before host validation and accommodates a full storage write. |
+| Gameplay bulk results | First 1,024 inventory stacks or storage keys | Form ID order for inventory and lexical order for keys. Single-item and key lookups remain available. |
+| Script function registration | 64 functions per mod, 16 parameters per function, 64 bytes per function or parameter name | The host checks these limits during init. |
+| Code-mod save section | 256 mod records, 1,024 bytes per version, 4,096 keys per mod, 4,096 bytes per key, 1,000,000 combined key and value bytes per mod | The host bounds deserialization and validates unloaded records before restoring any state. |
 | Visual host-call transfer | 16,384 host-call fuel per canonical lift | Wasmtime charges each encoded string byte before validation or copying. The limit applies during visual init and ticks. |
 | Visual output | 16 writes and 8,192 payload bytes per visual init or tick | API log messages and WASI stdout and stderr share the quota. Writes beyond it are dropped. |
 
@@ -368,6 +379,14 @@ Writing to base forms (weapon damage and the like) waits for the extender form f
 
 ### 8.4 `refs`, `actors`, `inventory`, `quests`, `globals`
 
+Read-only reference queries inspect live state or authored placement. An inventory that
+has yet to be generated reads as empty. Actor value queries inspect current state
+without synchronizing effects or rolling inventory.
+
+`script.call` can invoke gameplay handlers and registered code-mod functions.
+The host denies save, load, exit, session control and console administration commands,
+including aliases. Numeric arguments must fit the receiving handler's representation.
+
 ```wit
 interface refs {
   use types.{ref-id, form-id, vec3, error};
@@ -519,7 +538,12 @@ interface hooks {
 ```
 
 **Chain rule:** each registered mod gets the previous mod's output, in load order. The
-last one's result is used. A mod that traps is skipped (§6.3). Each hook's firing point
+last one's result is used. A mod that traps is skipped (§6.3).
+[design, M3b] Live VATS sends the final percent after perks and visibility, for previews,
+queued marks and shots. Projectile marks use target ID zero. Live landing damage sends
+the health points after the existing landing rules and actor and power-armor multipliers.
+The original calculation supplies the exact value when the chain leaves it unchanged.
+Each hook's firing point
 and inputs are written into the spec note of the system it belongs to (combat.md and so
 on) before it is added. The list only grows through issues.
 
@@ -529,13 +553,15 @@ on) before it is added. The list only grows through issues.
 interface storage {
   get: func(key: string) -> option<list<u8>>;
   set: func(key: string, data: list<u8>) -> result<_, error>;   // §6.2 size limit
-  remove: func(key: string);
+  remove: func(key: string) -> result<_, error>;
   keys: func() -> list<string>;
 }
 ```
 
 The data lives in the mod's in-memory map. It is written into the save (§10.3) and
 restored before `game-loaded` fires.
+Components built against M2a's result-less `remove` import still link. The legacy
+import traps if access is denied. The current signature returns the error to the guest.
 
 ### 8.9 `config` (`config`)
 
@@ -571,8 +597,13 @@ subscription needed). A mod cannot wait for it inside the call: that would block
 frame.
 
 The paths are the tile tree's (ui-tile-tree.md, extender-compat §5.6, owner chose option
-A). A mod's `ui/` folder is injected like extender menu XML. A code mod therefore gets
-the same UI reach as a JIP-style script mod.
+A). A mod's `ui/` folder is injected through the same menu loader as extender menu
+XML. [design, M3b] A fragment's filename names its target menu root, for example
+`ui/HUDMainMenu.xml`. The file contains children and traits to add beneath that root.
+Only enabled packages with `ui` permission contribute fragments. The loader reads them
+in package load order and reapplies them when a menu is rebuilt. An include inside a
+fragment names another XML file in the same package's `ui/` folder. Each included
+file must have passed the same no-follow read as its parent fragment.
 
 ### 8.11 Visual tier: `visual-bones`, `nif-data`, `world-query`
 
@@ -690,7 +721,8 @@ script function's do.
   capped at 8. A mod that is already on the call stack cannot be entered again: the call
   returns `error.denied`. That keeps one component instance from being re-entered, which the
   Component Model forbids anyway [documented: its reentrance rule; a re-entry traps].
-- Hooks cannot call `game.write` functions (`error.wrong-stage`): they compute a value.
+- Hooks compute a value. Game writes, script calls, storage mutations and UI mutations
+  return `error.wrong-stage`. The native and WASI random imports trap with wrong-stage.
 
 ### 9.3 Performance notes
 
@@ -745,6 +777,18 @@ also serves the visual tier.
 - Console: `codemods` (list with state and time used), `codemod reload <id>` (dev only:
   drop the instance and load it again; storage survives, in-memory state does not).
 - The settings page gets a Code mods tab: on/off per mod, permissions, `config.toml` keys.
+
+[design, M2] A component can export the optional `on-game-loaded` and `on-tick`
+callbacks from the `code-mod-with-lifecycle` world. The first sees the restored
+save after every eligible mod has initialized. The second runs in load order
+after the script VM's frame. M3's `code-mod-gameplay` world provides typed
+events and hooks, config access, and the UI bridge.
+
+[design, M2] The dev folder augments the installed set and takes precedence for
+its own ID. Only that dev package may be reloaded. A rejected component keeps the
+previous instance live if preparation failed. If its new instance fails to
+initialize, the mod becomes faulted with its saved storage and RNG available for
+another reload. The console lists time from the last completed script frame.
 
 ## 11. Versioning
 

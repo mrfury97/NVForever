@@ -180,6 +180,7 @@ fn tell(
     intent: Option<Res<MoveIntent>>,
     player_idles: Option<Res<PlayerIdles>>,
     body: Option<Res<crate::player_body::PlayerBody>>,
+    pipboy: Option<Res<nvf_play::pipboy::PipBoy>>,
     mut stats: ResMut<AnimStats>,
     mut told: Local<HashSet<u32>>,
     mut throw_began: Local<Option<(f32, bool)>>,
@@ -272,6 +273,12 @@ fn tell(
     // IsPlayerActionActive 4 instead of 2 for a mine (a land mine or mine drop weapon).
     let mine = throwing && combat.as_deref().is_some_and(|c| c.player_weapon_is_mine());
     let first_person = control.as_deref().is_none_or(|c| !c.third_person_view());
+    let device = pipboy.as_deref().filter(|pip| first_person && pip.on_arm() && pip.warming.is_none());
+    let pipboy_sequence = body.as_deref().filter(|body| body.first_person_drawn())
+        .zip(device)
+        .and_then(|(body, pip)| body.pipboy_clip_time().map(|(path, time)| {
+            (strip_meshes(path), time, pip.phase == nvf_play::pipboy::Phase::Up)
+        }));
     let player_clip = body.as_deref().and_then(|b| b.active_clip(first_person)).map(|(path, clip)| {
         let rel = strip_meshes(path);
         let k = rel.to_ascii_lowercase();
@@ -291,6 +298,7 @@ fn tell(
         }
     }
     let apply = |g: &mut fnv_game::game::Game<'_>| {
+        g.publish_pipboy_sequence(pipboy_sequence.as_ref().map(|(path, time, held)| (path.as_str(), *time, *held)));
         for (path, info) in new_info {
             g.set_sequence_info(&path, info);
         }

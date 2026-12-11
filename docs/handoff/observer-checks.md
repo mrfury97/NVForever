@@ -2513,7 +2513,9 @@ already talking takes over at once, same topic or another; nothing is queued or 
      500 units, in sight) and note whether it attacks and the others follow. Nobody
      attacking until the ranger is near agrees with ours; everyone attacking at once
      says the flag beats the disguise (then the disguise works only through the
-     reputation reset, reputation.md §4).
+     reputation reset, reputation.md §4). **Answered at the Mojave Outpost** (#6699,
+     2026-12-08): neither; the order of the actor's factions decides (disguises.md §3,
+     "The Mojave Outpost captures").
 
 ## Added 2026-11-14 (a murder's faction enemies, #2456)
 
@@ -4254,9 +4256,9 @@ capture setup, so every part of a check that needs an interior is still open.
 ## Added 2026-11-23 (the meal on the table eating idles, #3610)
 
 290. **Where is the plate of a table eating idle?** (P3; #3610, idles.md §10 "Objects
-     hung from the accumulation root".) Ours [hypothesis]: `aogenericmeal.nif` hangs from
-     `Bip01` in its bind pose, so the plate sits about 70 units in front of the seated
-     actor and 71 above the floor. In Primm's NCR tent (cell PrimmTentsHayes), when Lt.
+     hung from the accumulation root".) Ours [hypothesis, #6944]: `aogenericmeal.nif`
+     hangs from `Bip01 NonAccum` as the eating clip poses it, so the plate lies flat about
+     41 units in front of the seated actor and 92 above the floor. In Primm's NCR tent (cell PrimmTentsHayes), when Lt.
      Hayes (PrimmHayesREF) sits at the table and plays `SitTableChairEatB` (or
      `PrimmHayesREF.PlayIdle SitTableChairEatB` once he is seated), say whether a plate
      of food appears on the table in front of him, and roughly where it sits relative to
@@ -4347,3 +4349,58 @@ capture setup, so every part of a check that needs an interior is still open.
      the water and sky in view. Verify the tint is confined to the scope overlay:
      the water reflection itself receives zero `SuperRedFilter:0` tint and no
      mirror-only clouds leak into the scope pass. Capture aimed and unaimed frames.
+
+## Added 2026-12-09 (owned-cell trespass, Ringo's gas station, #6692)
+
+297. **Does an owner warn and then attack a player who stands in his owned, not public
+     interior, entered through an unlocked door, and does a running quest with him change
+     that?** (P2; #6692, crime-karma.md §3.3, check 10.) The base game never owns
+     GSGasStation (0x00109038): its CELL has no XOWN in any official master, no
+     base-game script calls SetCellOwnership on it [observed: FalloutNV.esm and the nine
+     add-on masters, 2026-12-09], and the 28 original saves in the owner's Saves folder
+     that hold the cell changed carry no owner for it [observed: fnv-save `Fos::cells`,
+     change flag 3 absent]. The player report's `GSGasStation (owned by
+     GoodspringsRingoFaction)` therefore came from that player's load order
+     [hypothesis]. Ours, once a cell is owned and not public: the owner's people who see
+     the player warn (GuardTrespass) twice 5 s apart, then attack, quest or not
+     [hypothesis, check 10]. In the original, on a fresh game, `coc GSGasStation`, run
+     `SetCellOwnership GSGasStation GoodspringsRingoFaction`, then stand 30 s about 300
+     units from Ringo with weapons holstered, reading `player.IsTrespassing` and
+     `RingoRef.GetTrespassWarningLevel` every 5 s: (a) before talking to him (VMS16 not
+     started), (b) after his greeting (VMS16 at stage 10), (c) after leaving and coming
+     back in through the door. Record any GuardTrespass line, weapon draw and attack.
+     The smoke scenario `ringo-gas-station-owned` is the same set-up in NVForever.
+
+## Added 2026-12-09 (Tab at a line's own choices, #7006)
+
+298. **What does Tab do at a line's own choices when every Goodbye offered runs a
+     script?** (P2; #7006, `docs/spec-notes/dialogue.md` §5 GOODBYE,
+     `docs/design/dialogue-play.md` §2.) On a new game, at VCG01 stage 115 Doc Mitchell
+     gives the Pip-Boy and the jumpsuit (INFO 0x001057E4, then 0x001057E5 or 0x001057E6)
+     and offers VCG01DocMitchellTopic083, 084 and 085; all three lead to his farewell
+     0x001057E7, whose begin script makes his front door usable again
+     (`GSDocMitchellHouseIntDoorREF.SetDestroyed 0`). Press Tab (and, separately, the
+     Pip-Boy key) at those choices and say whether the menu stays, a choice is taken
+     (which), or the conversation ends; if it ends, whether the front door can then be
+     used. Also Tab at one of the psych test's answers (Doc's chair, VCG01 stage 80).
+     Ours [design]: Tab is refused at a line's own choices unless a Goodbye that only
+     leaves is offered; the player chooses, so the farewell's scripts run.
+
+## Added 2026-12-10 (the Pip-Boy item card's DT at low condition, #7256)
+
+299. **Does the Pip-Boy item card show a worn item's figure at its condition, or the
+     record's?** (P2; #7256, pipboy.md §4 ITEMS, combat-rules.md "What a worn item is
+     worth".) Ours: the armour card's DT is the ARMO DNAM DT whatever the condition, while
+     the heading's DT adds each worn piece at its condition (full from half condition up,
+     `1 − (0.5 − condition)` of it below), so a player at low condition saw "DT 10" on
+     Leather Armor, Reinforced (0x001264FE, DNAM DT 10) and "DT 9.6" in the heading with a
+     Ranger Helmet (DT 4) worn too [observed: player report R-ZQC9HM8F]. The weapon card is
+     the same: DAM is the WEAP base damage, DPS is at the condition
+     (`pipboy/items.rs::weapon_dps`). In the original, on any save: (a) give the player
+     Leather Armor, Reinforced (DATA health 250) and equip it, set its health with
+     `player.SetEquippedCurrentHealth 250 2` (NVSE; slot 2, the upper body), then 125, 62
+     and 1, and at each read the ITEMS card's DT and the heading's DT; (b) the armour at
+     62 carried, not worn: the card's DT; (c) a 9mm Pistol in hand at full, 75 %, 50 % and
+     10 % health (`SetEquippedCurrentHealth <points> 5`): the card's DAM and DPS. Ours
+     moves the card to the heading's figure if (a) shows the card falling below half
+     condition [hypothesis: the issue's "done when"].

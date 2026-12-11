@@ -834,6 +834,55 @@ fn a_restrained_actor_stays_in_place_until_released() {
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
 }
 
+/// A conversation with `actor`, open and between lines.
+fn open_conversation(s: &mut Sim, actor: u32) {
+    s.game.dialogue = Some(fnv_game::dialogue::Conversation { actor: FormId(actor), through: None, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
+}
+
+/// Co-op: the world runs on behind a conversation, but its speaker stays where it is until the
+/// conversation closes, then goes on with its package (the reported bug: Sunny walked off in
+/// the middle of her own line).
+#[test]
+fn a_co_op_speaker_stays_in_place_until_the_conversation_closes() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let start = s.feet(R_TRAVEL);
+    s.game.coop_game = true;
+    open_conversation(&mut s, R_TRAVEL);
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), start) < 1.0, "the speaker walked off in the middle of its conversation");
+    s.game.dialogue = None;
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "and it goes on once the conversation closed");
+}
+
+/// Co-op: nobody pushes the speaker of a conversation: neither another actor's crowding
+/// (`Ai::keep_apart`) nor the player's push (`Ai::push`).
+#[test]
+fn a_co_op_speaker_is_not_pushed_apart_or_aside() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
+    s.run(30.0);
+    let actor = FormId(R_RADIUS);
+    s.game.coop_game = true;
+    assert!(s.ai.stands(&s.game, actor));
+    // Another actor on top of it.
+    let at = s.feet(R_RADIUS);
+    let other = FormId(R_TO_CHAIR);
+    s.ai.agents.get_mut(&other).unwrap().using = None;
+    s.ai.agents.get_mut(&other).unwrap().walker.space = s.ai.agents[&actor].walker.space;
+    // In a conversation the speaker stays, the other is moved all the way.
+    s.ai.agents.get_mut(&actor).unwrap().walker.feet = at;
+    s.ai.agents.get_mut(&other).unwrap().walker.feet = [at[0] + 1.0, at[1], at[2]];
+    open_conversation(&mut s, R_RADIUS);
+    for _ in 0..20 {
+        s.ai.keep_apart(&s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+    }
+    assert_eq!(s.feet(R_RADIUS), at, "the speaker was pushed apart");
+    assert!(!s.ai.stands(&s.game, actor));
+    assert_eq!(s.ai.push(&mut s.game, &s.nav, actor, [6.0, 8.0]), 0.0, "the player's push does not move it");
+}
+
 /// A caller whose character movement carries an actor straight on along its heading
 /// (as the engine's character controller does on open ground).
 struct StraightOn;
@@ -1006,7 +1055,7 @@ fn the_obstacle_poll_is_skipped_only_while_nothing_changed() {
         }
         skip
     };
-    let changed = |s: &mut Sim| s.ai.apply_obstacles(&s.game, &mut s.nav).map(|(c, _)| c);
+    let changed = |s: &mut Sim| s.ai.apply_obstacles(&mut s.game, &mut s.nav).map(|(c, _)| c);
     assert!(!in_line(&s), "never polled");
     // M3 stands enabled in the game: the first poll brings it in and cuts.
     assert_eq!(changed(&mut s), Some(vec![M3]));
@@ -3386,7 +3435,7 @@ fn a_fleeing_actor_runs_away_and_stays_at_its_spot() {
     s.game.awareness.tactics.settings = Some(GroupSettings { flee_normal: 400.0, ..GroupSettings::default() });
     fighting(&mut s, R_SB_NOTHING, threat);
     let now = s.game.time;
-    s.game.awareness.tactics.flights.insert(FormId(R_SB_NOTHING), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None });
+    s.game.awareness.tactics.flights.insert(FormId(R_SB_NOTHING), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, forced: false });
     let before = dist(s.feet(R_SB_NOTHING), threat);
     s.run(4.0);
     let ev = s.events(R_SB_NOTHING);
@@ -3411,7 +3460,7 @@ fn a_fleeing_actor_takes_a_door_near_it() {
     let threat = [0.0, 0.0, 0.0];
     fighting(&mut s, R_TRAVEL, threat);
     let now = s.game.time;
-    s.game.awareness.tactics.flights.insert(FormId(R_TRAVEL), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None });
+    s.game.awareness.tactics.flights.insert(FormId(R_TRAVEL), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, forced: false });
     s.run(1.0);
     let ev = s.events(R_TRAVEL);
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Flee { how: FleeBy::Door { door }, .. } if door.0 == DOOR_A)), "{ev:?}");
@@ -4604,6 +4653,100 @@ fn use_weapon_sends_the_actor_to_its_place_and_back_to_its_package_after() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::WeaponUseOver)), "{ev:?}");
 }
 
+/// #7057: an actor put somewhere by a script (MoveTo, `Ai::relocate`) while a
+/// UseWeapon is still walking it to its stand sets off for the stand again from where it
+/// was put and gets there, rather than standing where it was put, held by the use.
+#[test]
+fn use_weapon_walks_to_its_stand_again_after_a_relocate_on_the_way() {
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER]);
+    s.run(1.0);
+    let actor = FormId(R_LONER);
+    let opcode = s.game.data.table.by_name("UseWeapon").unwrap();
+    let ctx = fnv_game::functions::Ctx { unit: "test".into(), opcode, on: Some(actor), self_ref: Some(actor), action_ref: None, quest: None, inst: None, in_condition: false };
+    let r = |x: u32| ArgValue::Value(Value::Ref(x));
+    let n = |x: f64| ArgValue::Value(Value::Num(x));
+    s.game.call_function(&ctx, &[r(STAT), r(MARK_A), r(R_HERE), n(4.0), n(1.0), n(0.0), n(1.0)]);
+    s.run(1.0);
+    // On its way to MarkA, not there yet.
+    assert_eq!(s.ai.agents[&actor].activity, Activity::Travelling);
+    assert!(!s.game.weapon_use(actor).unwrap().in_place);
+    // MoveTo elsewhere in the cell, 300 units from MarkA.
+    s.game.set_actor_place(actor, Some(FormId(CELL_A)), [50.0, 350.0, 0.0], 0.0).unwrap();
+    s.ai.relocate(&mut s.game, actor);
+    s.run(10.0);
+    let ev = s.events(R_LONER);
+    let planned = ev.iter().filter(|e| matches!(e, AiEvent::WeaponUse { target, .. } if target.0 == R_HERE)).count();
+    assert_eq!(planned, 2, "the walk to the stand is planned again from where it was put: {ev:?}");
+    assert!(dist(s.feet(R_LONER), [350.0, 350.0, 0.0]) < 40.0, "{:?}", s.feet(R_LONER));
+    assert!(s.game.weapon_use(actor).unwrap().in_place, "in place at its stand, not stalled");
+    // Put elsewhere once in place, it is out of place until it has walked back.
+    s.game.set_actor_place(actor, Some(FormId(CELL_A)), [50.0, 350.0, 0.0], 0.0).unwrap();
+    s.ai.relocate(&mut s.game, actor);
+    s.run(1.0);
+    if let Some(w) = s.game.weapon_use(actor) {
+        assert!(!w.in_place, "walking back to its stand, it holds its shots");
+    }
+}
+
+/// #7057, the package-change path: an AI reset that keeps a script's UseWeapon
+/// (AddScriptPackage taking a finished package up again, an errand's reevaluation; not
+/// ResetAI, which ends the use) while it walks to its stand
+/// clears the walk; the walk to the stand is planned again and the actor gets there,
+/// rather than standing where the reset found it, held by the use.
+#[test]
+fn use_weapon_walks_to_its_stand_again_after_an_ai_reset_on_the_way() {
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER]);
+    s.run(1.0);
+    let actor = FormId(R_LONER);
+    let opcode = s.game.data.table.by_name("UseWeapon").unwrap();
+    let ctx = fnv_game::functions::Ctx { unit: "test".into(), opcode, on: Some(actor), self_ref: Some(actor), action_ref: None, quest: None, inst: None, in_condition: false };
+    let r = |x: u32| ArgValue::Value(Value::Ref(x));
+    let n = |x: f64| ArgValue::Value(Value::Num(x));
+    s.game.call_function(&ctx, &[r(STAT), r(MARK_A), r(R_HERE), n(4.0), n(1.0), n(0.0), n(1.0)]);
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&actor].activity, Activity::Travelling);
+    assert!(!s.game.weapon_use(actor).unwrap().in_place);
+    // The reset with no package to take up: the walk is cleared, the use stays.
+    s.game.extra.entry(actor).or_default().ai_reset = true;
+    s.run(10.0);
+    let ev = s.events(R_LONER);
+    let planned = ev.iter().filter(|e| matches!(e, AiEvent::WeaponUse { target, .. } if target.0 == R_HERE)).count();
+    assert_eq!(planned, 2, "the walk to the stand is planned again after the reset: {ev:?}");
+    assert!(dist(s.feet(R_LONER), [350.0, 350.0, 0.0]) < 40.0, "{:?}", s.feet(R_LONER));
+    assert!(s.game.weapon_use(actor).unwrap().in_place, "in place at its stand, not stalled");
+}
+
+/// #7057, the package-change path: a new package chosen while a script's UseWeapon walks
+/// the actor to its stand does not take the stand's place. The actor walks to the stand,
+/// not to the package's place, and only there is the use in place.
+#[test]
+fn use_weapon_keeps_its_stand_when_the_package_changes_on_the_way() {
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER]);
+    s.run(1.0);
+    let actor = FormId(R_LONER);
+    let opcode = s.game.data.table.by_name("UseWeapon").unwrap();
+    let ctx = fnv_game::functions::Ctx { unit: "test".into(), opcode, on: Some(actor), self_ref: Some(actor), action_ref: None, quest: None, inst: None, in_condition: false };
+    let r = |x: u32| ArgValue::Value(Value::Ref(x));
+    let n = |x: f64| ArgValue::Value(Value::Num(x));
+    s.game.call_function(&ctx, &[r(STAT), r(MARK_A), r(R_HERE), n(4.0), n(1.0), n(0.0), n(1.0)]);
+    s.run(0.5);
+    assert_eq!(s.ai.agents[&actor].activity, Activity::Travelling);
+    // A package to the teacher's marker, (300, 200), off the way's end at MarkA.
+    s.game.extra.entry(actor).or_default().script_package = Some(FormId(P_TO_HEADING));
+    assert_eq!(s.game.evaluate_package(actor), Some(FormId(P_TO_HEADING)));
+    s.run(10.0);
+    let ev = s.events(R_LONER);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Package { package: Some(p) } if p.0 == P_TO_HEADING)), "{ev:?}");
+    assert!(dist(s.feet(R_LONER), [350.0, 350.0, 0.0]) < 40.0, "at its stand, not the package's place: {:?}", s.feet(R_LONER));
+    assert!(s.game.weapon_use(actor).unwrap().in_place);
+}
+
 /// A melee use of UseWeapon (docs/design/use-weapon.md §3.1): standing on its own
 /// reference, the actor closes in on its target within the reach the engine set, stops
 /// there, and gives the closing in up when the use is over.
@@ -4667,6 +4810,27 @@ fn a_navmesh_disabled_under_a_walk_sends_the_actor_to_plan_again() {
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
     assert!(s.game.extra[&actor].package_goal_met);
     assert_eq!(s.game.extra[&actor].ai_phase, Some(AiPhase::There));
+}
+
+/// EnableNavMesh on the navmesh that left a package out of reach: the package set aside
+/// may be chosen again at once, as after a door unlocked, not when its hour is up (#7051).
+#[test]
+fn a_navmesh_enabled_again_brings_back_the_package_set_aside() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let actor = FormId(R_TRAVEL);
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&actor].activity, Activity::Travelling);
+    s.game.nav_switches.navmeshes.insert(FormId(2), false);
+    assert_eq!(s.ai.apply_navmesh_switches(&mut s.game, &mut s.nav), Some(vec![actor]));
+    s.run(5.0);
+    assert!(s.game.extra.get(&actor).is_some_and(|e| e.package_blocked.contains_key(&FormId(P_TRAVEL_B))), "set aside");
+    // Enabled again: no longer set aside, the actor takes its package up afresh.
+    s.game.nav_switches.navmeshes.insert(FormId(2), true);
+    assert_eq!(s.ai.apply_navmesh_switches(&mut s.game, &mut s.nav), Some(vec![actor]));
+    assert!(s.game.extra[&actor].package_blocked.is_empty());
+    s.run(40.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "{:?}", s.feet(R_TRAVEL));
 }
 
 /// What a sandboxer does is told to the game for GetCurrentAIProcedure
@@ -5437,6 +5601,24 @@ fn an_actor_whose_walk_starts_away_from_the_player_is_left_to_the_low_process() 
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
 }
 
+/// #5771: an actor of a place loaded ahead behind a seamless door, the player still on
+/// this side, is put at its package's place only when its walk ends out of the player's
+/// sight: one whose walk ends where the player can see walks it, so nobody appears there.
+#[test]
+fn ahead_of_the_player_a_walk_ending_in_sight_is_walked_not_skipped() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let actor = FormId(R_TRAVEL);
+    // In A, walking to B, where the player is: left where it is.
+    assert_eq!(s.ai.arrive_unseen(&mut s.game, &s.nav, actor, &|p| p.space == A, &|p| p.space != B), None);
+    assert!(dist(s.feet(R_TRAVEL), START) < 1.0);
+    assert_eq!(s.ai.agents[&actor].walker.travelled, 0.0);
+    // B out of sight: put there, as on arrival.
+    let arr = s.ai.arrive_unseen(&mut s.game, &s.nav, actor, &|p| p.space == A, &|p| p.space == B).expect("put at its place");
+    assert_eq!((arr.from.space, arr.to.space, arr.walks), (A, B, 1));
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
+}
+
 /// An actor whose package's place is the player (a hunter, a hit squad) is not put
 /// beside the player on arrival (coordinator review of #1269).
 #[test]
@@ -5720,7 +5902,7 @@ fn sandbox_interrupt_post_flee_and_search_do_not_complete_the_old_choice() {
                 s.game.awareness.tactics.posts.insert(actor, Post { at: [10200.0, 10600.0, 0.0], kind: PostKind::Flank, run: true });
             } else {
                 s.game.awareness.tactics.settings = Some(GroupSettings { flee_normal: 300.0, ..GroupSettings::default() });
-                s.game.awareness.tactics.flights.insert(actor, Flight { from: FormId::PLAYER_REF, from_at: threat, since: s.game.time, spot: None, arrived: None });
+                s.game.awareness.tactics.flights.insert(actor, Flight { from: FormId::PLAYER_REF, from_at: threat, since: s.game.time, spot: None, arrived: None, forced: false });
             }
         }
         let before = doings(&s, R_SB_OBJECTS).len();

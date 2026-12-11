@@ -61,10 +61,10 @@ use bevy::render::mesh::RenderMesh;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode,
-    FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+    Extent3d, FilterMode, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+    TextureUsages, TextureView, TextureViewDescriptor, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::texture::GpuImage;
@@ -202,10 +202,14 @@ fn is_lens_veil(name: &str, mode: AlphaMode) -> bool {
 /// Active off-screen scope overlay image handles extracted to the render world for
 /// [`scope_composite_pass`] [design, #3225].
 #[derive(Resource, Default, Clone, PartialEq, Eq)]
-struct ScopeCompositeTargets {
+pub(crate) struct ScopeCompositeTargets {
     over: Option<AssetId<Image>>,
     multiply: Option<AssetId<Image>>,
     add: Option<AssetId<Image>>,
+    /// True when the active 2D scope NIF carries zero drawable shapes (e.g. an empty
+    /// placeholder NIF used by scripted 3D PiP scopes to suppress vanilla's 2D mask),
+    /// so `player_body` keeps the 1st-person weapon rig visible instead of hiding it [design].
+    pub(crate) empty_model: bool,
 }
 
 impl ExtractResource<RenderApp> for ScopeCompositeTargets {
@@ -380,6 +384,50 @@ struct PictureCamera {
     frames: u32,
 }
 
+/// 2-slot ping-pong bind-group cache for `ViewTarget::post_process_write` source alternation.
+struct ScopePingPongCache<S, K, T> {
+    scope: Option<S>,
+    slots: [Option<(K, T)>; 2],
+    next_slot: usize,
+}
+
+impl<S, K, T> Default for ScopePingPongCache<S, K, T> {
+    fn default() -> Self {
+        Self { scope: None, slots: [None, None], next_slot: 0 }
+    }
+}
+
+impl<S: Copy + PartialEq, K: Copy + PartialEq, T> ScopePingPongCache<S, K, T> {
+    fn clear(&mut self) {
+        self.scope = None;
+        self.slots = [None, None];
+        self.next_slot = 0;
+    }
+
+    fn get_or_insert_with(&mut self, scope: S, key: K, create: impl FnOnce() -> T) -> &T {
+        if self.scope != Some(scope) {
+            self.scope = Some(scope);
+            self.slots = [None, None];
+            self.next_slot = 0;
+        }
+        let slot_idx = match self.slots.iter().position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key)) {
+            Some(idx) => idx,
+            None => {
+                let idx = self.slots.iter().position(Option::is_none).unwrap_or_else(|| {
+                    let i = self.next_slot;
+                    self.next_slot = (i + 1) & 1;
+                    i
+                });
+                self.slots[idx] = Some((key, create()));
+                idx
+            }
+        };
+        &self.slots[slot_idx].as_ref().unwrap().1
+    }
+}
+
+type ScopeBindGroupScope = (BindGroupLayoutId, Extent3d, TextureViewId, TextureViewId, TextureViewId);
+
 /// Render-world pipelines and 1×1 identity fallback views for [`scope_composite_pass`].
 #[derive(Resource)]
 struct ScopeCompositePipelines {
@@ -389,6 +437,8 @@ struct ScopeCompositePipelines {
     black: TextureView,
     base: RenderPipelineDescriptor,
     by_format: HashMap<TextureFormat, CachedRenderPipelineId>,
+    /// 2-slot ping-pong bind group cache cleared on scope exit, resize, overlay swap, or view despawn.
+    bind_groups: ScopePingPongCache<ScopeBindGroupScope, TextureViewId, BindGroup>,
 }
 
 /// Pipeline specialized for the main camera's target format.
@@ -430,7 +480,15 @@ fn init_scope_composite(mut commands: Commands, device: Res<RenderDevice>, queue
         fragment: Some(FragmentState { shader: assets.load("embedded://nvforever/scope_composite.wesl"), ..default() }),
         ..default()
     };
-    commands.insert_resource(ScopeCompositePipelines { layout, sampler, white, black, base, by_format: HashMap::default() });
+    commands.insert_resource(ScopeCompositePipelines {
+        layout,
+        sampler,
+        white,
+        black,
+        base,
+        by_format: HashMap::default(),
+        bind_groups: ScopePingPongCache::default(),
+    });
 }
 
 type ScopeCompositeViews<'w, 's> = Query<'w, 's, (Entity, &'static ExtractedView), (With<ImageSpaceGrade>, Without<LensGrade>)>;
@@ -439,8 +497,12 @@ fn prepare_scope_composite(
     mut commands: Commands,
     cache: Res<PipelineCache>,
     mut pipelines: ResMut<ScopeCompositePipelines>,
+    targets: Res<ScopeCompositeTargets>,
     views: ScopeCompositeViews,
 ) {
+    if views.is_empty() || targets.over.is_none() {
+        pipelines.bind_groups.clear();
+    }
     let ScopeCompositePipelines { base, by_format, .. } = &mut *pipelines;
     for (entity, view) in &views {
         let format = view.target_format;
@@ -459,27 +521,42 @@ fn scope_composite_pass(
     view: ViewQuery<(&ViewTarget, &ScopeCompositePipelineId)>,
     targets: Res<ScopeCompositeTargets>,
     gpu_images: Res<RenderAssets<GpuImage>>,
-    pipelines: Res<ScopeCompositePipelines>,
+    mut pipelines: ResMut<ScopeCompositePipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
 ) {
-    let Some(over_id) = targets.over else { return };
+    let Some(over_id) = targets.over else {
+        pipelines.bind_groups.clear();
+        return;
+    };
     let (target, pid) = view.into_inner();
     if !crate::ssao::format_matches(target, pid.1) {
+        pipelines.bind_groups.clear();
         return;
     }
-    let Some(pipeline) = cache.get_render_pipeline(pid.0) else { return };
-    let Some(over) = gpu_images.get(over_id) else { return };
+    let Some(pipeline) = cache.get_render_pipeline(pid.0) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
+    let Some(over) = gpu_images.get(over_id) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
+    let target_size = target.main_texture().size();
+    let post = target.post_process_write();
+    let pipelines = &mut *pipelines;
     let mul = targets.multiply.and_then(|id| gpu_images.get(id)).map_or(&pipelines.white, |g| &g.texture_view);
     let add = targets.add.and_then(|id| gpu_images.get(id)).map_or(&pipelines.black, |g| &g.texture_view);
     let layout = cache.get_bind_group_layout(&pipelines.layout);
-    let post = target.post_process_write();
-    let bind_group = device.create_bind_group(
-        "scope_composite_bind_group",
-        &layout,
-        &BindGroupEntries::sequential((post.source, &pipelines.sampler, &over.texture_view, mul, add)),
-    );
+    let scope = (layout.id(), target_size, over.texture_view.id(), mul.id(), add.id());
+    let bind_group = pipelines.bind_groups.get_or_insert_with(scope, post.source.id(), || {
+        device.create_bind_group(
+            "scope_composite_bind_group",
+            &layout,
+            &BindGroupEntries::sequential((post.source, &pipelines.sampler, &over.texture_view, mul, add)),
+        )
+    });
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("scope_composite_pass"),
         color_attachments: &[Some(RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: Operations::default() })],
@@ -489,7 +566,7 @@ fn scope_composite_pass(
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bind_group, &[]);
+    pass.set_bind_group(0, bind_group, &[]);
     pass.draw(0..3, 0..1);
 }
 
@@ -617,6 +694,22 @@ fn spawn_scope_overlay(
     plain: &mut Assets<StandardMaterial>,
     size: UVec2,
 ) -> Overlay {
+    let half_width = mask_half_width_from_bounds(model.bounds);
+    if model.shapes.is_empty() {
+        // An empty scope NIF (0 shapes, e.g. a script-installed blank sentinel via
+        // `SetScopeModelPath`) carries no mask or reticle; skip side bars, off-screen
+        // cameras, and render targets so nothing composites, leaks VRAM, or waits to
+        // settle [design, #6757].
+        return Overlay {
+            entities: Vec::new(),
+            targets: ScopeCompositeTargets::default(),
+            counts: ScopePassCounts::default(),
+            half_width,
+            images: Vec::new(),
+            cameras: Vec::new(),
+            shapes: Vec::new(),
+        };
+    }
     let over_layer = RenderLayers::layer(SCOPE_LAYER);
     let mul_layer = RenderLayers::layer(SCOPE_MULTIPLY_LAYER);
     let add_layer = RenderLayers::layer(SCOPE_ADDITIVE_LAYER);
@@ -663,7 +756,6 @@ fn spawn_scope_overlay(
         entities.push(e);
     }
     // Black beyond the mask's sides, for screens wider than the mask's own aspect ratio.
-    let half_width = mask_half_width_from_bounds(model.bounds);
     let bar = meshes.add(Rectangle::new(4.0 * VIEW_HEIGHT, 2.0 * VIEW_HEIGHT));
     let black = plain.add(StandardMaterial { base_color: Color::BLACK, unlit: true, ..default() });
     for side in [-1.0f32, 1.0] {
@@ -695,27 +787,22 @@ fn spawn_scope_overlay(
         over: Some(over_image.id()),
         multiply: mul_image.as_ref().map(Handle::id),
         add: add_image.as_ref().map(Handle::id),
+        empty_model: false,
     };
     let images = [Some(over_image), mul_image, add_image].into_iter().flatten().collect();
     Overlay { entities, targets, counts, half_width, images, cameras, shapes }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn show(
-    mut commands: Commands,
-    scope: Res<Scope>,
-    mut models: ModelCtx,
-    mut plain: ResMut<Assets<StandardMaterial>>,
-    mut composite: ResMut<ScopeCompositeTargets>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    (mounts, main_cam): (Query<(Entity, &LensMount)>, Query<Entity, With<PlayerCamera>>),
-    mut check: ResMut<PictureCheck>,
-    mut drawn: Local<Drawn>,
+fn apply_keep(
+    commands: &mut Commands,
+    drawn: &mut Drawn,
+    composite: &mut ScopeCompositeTargets,
+    check: &mut PictureCheck,
+    want: Option<&str>,
+    lens: bool,
+    size: UVec2,
 ) {
-    let size = window.single().map(|w| UVec2::new(w.physical_width().max(1), w.physical_height().max(1))).unwrap_or(UVec2::new(1280, 720));
-    let want = scope.model.as_deref().filter(|_| scope.on).map(model_path);
-    let lens = scope.lens_3d;
-    match keep(drawn.model.as_deref(), drawn.lens, drawn.size, drawn.hidden, want.as_deref(), lens, size) {
+    match keep(drawn.model.as_deref(), drawn.lens, drawn.size, drawn.hidden, want, lens, size) {
         Keep::Leave => {}
         k @ (Keep::Hide | Keep::Show) => {
             drawn.hidden = k == Keep::Hide;
@@ -738,6 +825,41 @@ fn show(
             check.ready.store(0, Relaxed);
         }
     }
+}
+
+fn mark_empty_scope(
+    drawn: &mut Drawn,
+    composite: &mut ScopeCompositeTargets,
+    path: String,
+    size: UVec2,
+) {
+    let targets = ScopeCompositeTargets { empty_model: true, ..default() };
+    *composite = targets.clone();
+    drawn.entities.clear();
+    drawn.images.clear();
+    drawn.targets = targets;
+    drawn.model = Some(path);
+    drawn.lens = false;
+    drawn.size = size;
+    info!("scope view: {} has 0 shapes; suppressing 2D overlay and keeping 1st-person rig visible", drawn.model.as_deref().unwrap_or(""));
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn show(
+    mut commands: Commands,
+    scope: Res<Scope>,
+    mut models: ModelCtx,
+    mut plain: ResMut<Assets<StandardMaterial>>,
+    mut composite: ResMut<ScopeCompositeTargets>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    (mounts, main_cam): (Query<(Entity, &LensMount)>, Query<Entity, With<PlayerCamera>>),
+    mut check: ResMut<PictureCheck>,
+    mut drawn: Local<Drawn>,
+) {
+    let size = window.single().map(|w| UVec2::new(w.physical_width().max(1), w.physical_height().max(1))).unwrap_or(UVec2::new(1280, 720));
+    let want = scope.model.as_deref().filter(|_| scope.on).map(model_path);
+    let lens = scope.lens_3d;
+    apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, want.as_deref(), lens, size);
     let Some(path) = want else { return };
     if drawn.model.is_some() {
         return;
@@ -756,6 +878,10 @@ fn show(
         drawn.model = Some(path);
         drawn.lens = true;
         *composite = ScopeCompositeTargets::default();
+        return;
+    }
+    if model.shapes.is_empty() {
+        mark_empty_scope(&mut drawn, &mut composite, path, size);
         return;
     }
     let Overlay { entities, targets, counts, half_width, images, cameras, shapes } = spawn_scope_overlay(
@@ -851,7 +977,8 @@ fn draw_lens(commands: &mut Commands, model: &nvf_assets::model::PreparedModel, 
             Projection::Perspective(PerspectiveProjection { fov: 0.1, near: 5.0, far: crate::sky::OUTDOOR_FAR, aspect_ratio: 1.0, ..default() }),
             crate::sky::initial_fog(),
             bevy::core_pipeline::prepass::DepthPrepass,
-            RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
+            // On the current seamless doors place's slot (place_layers.rs).
+            (RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]), crate::place_layers::SlotAware),
             (crate::imagespace::ImageSpaceGrade::default(), crate::imagespace::LensGrade),
             Transform::IDENTITY,
         ))
@@ -1023,10 +1150,13 @@ struct SwayState {
     told: bool,
 }
 
+/// The game and real clocks and VATS mode (the sway's clock while marking, #6873).
+type SwayClocks<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>, Option<Res<'w, nvf_play::vats_mode::VatsMode>>);
+
 /// Sway the view while the scope is up (§5).
 #[allow(clippy::too_many_arguments)]
 fn sway(
-    time: Res<Time>,
+    (time, real, vats): SwayClocks<'_>,
     scope: Res<Scope>,
     combat: Res<Combat>,
     sim: Option<Res<nvf_play::sim::SimState>>,
@@ -1059,7 +1189,9 @@ fn sway(
             st.told = true;
             info!("scope sway: PSp {spread:.3}, radius {radius:.2}°");
         }
-        st.t += time.delta_secs();
+        // Marking in VATS mode the sway (and a held breath's) runs at its usual pace on the
+        // real clock, the world slowed (#6873, vats-mode.md §11.5).
+        st.t += nvf_play::vats_mode::aim_seconds_in(vats.as_deref(), time.delta_secs(), real.as_ref().map_or(0.0, |r| r.delta_secs()));
         let t = st.t;
         st.wobble.as_ref().and_then(Option::as_ref).map_or([0.0, 0.0], |w| w.turn(t, radius))
     } else {
@@ -1342,6 +1474,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_scope_model_spawns_no_side_bars_cameras_or_targets() {
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<NifMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut plain = Assets::<StandardMaterial>::default();
+        let model = PreparedModel::default();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let overlay = {
+            let mut commands = Commands::new(&mut queue, &world);
+            spawn_scope_overlay(&mut commands, &model, &mut materials, &mut meshes, &mut images, &mut plain, UVec2::new(1280, 720))
+        };
+        queue.apply(&mut world);
+
+        assert!(overlay.entities.is_empty(), "0-shape scope NIF spawns no entities");
+        assert!(overlay.cameras.is_empty(), "0-shape scope NIF spawns no off-screen cameras");
+        assert!(overlay.shapes.is_empty(), "0-shape scope NIF registers no picture shapes");
+        assert!(overlay.images.is_empty(), "0-shape scope NIF allocates no render targets");
+        assert!(overlay.targets.over.is_none() && overlay.targets.multiply.is_none() && overlay.targets.add.is_none());
+        assert_eq!(overlay.counts, ScopePassCounts::default());
+    }
+
+    #[test]
     fn lens_veil_filters_masks_and_multiply_add_shapes_while_keeping_reticles() {
         assert!(!is_lens_veil("keepAdditive03:0", AlphaMode::Blend));
         assert!(!is_lens_veil("Plane01:0", AlphaMode::Blend));
@@ -1372,5 +1527,63 @@ mod tests {
             .resource::<EmbeddedAssetRegistry>()
             .remove_asset(std::path::Path::new("nvforever/scope_composite.wesl"));
         assert!(removed.is_some(), "scope_composite.wesl should be registered in EmbeddedAssetRegistry");
+    }
+
+    #[test]
+    fn scope_ping_pong_cache_invalidates_on_resize_overlay_swap_and_scope_exit() {
+        let mut cache = ScopePingPongCache::<(u32, u32, u32), u32, u32>::default();
+        let mut builds = 0u32;
+        let scope_a = (1920, 1, 2);
+
+        assert_eq!(*cache.get_or_insert_with(scope_a, 10, || { builds += 1; 1 }), 1);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 11, || { builds += 1; 2 }), 2);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 10, || panic!("expected hit")), 1);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 11, || panic!("expected hit")), 2);
+        assert_eq!(builds, 2);
+
+        // Viewport resize or overlay texture change drops both slots.
+        let scope_resized = (2560, 1, 2);
+        assert_eq!(*cache.get_or_insert_with(scope_resized, 10, || { builds += 1; 3 }), 3);
+        assert!(cache.slots[1].is_none());
+        assert_eq!(builds, 3);
+
+        // Scope exit (`targets.over == None`) drops all cached handles immediately.
+        cache.clear();
+        assert!(cache.scope.is_none() && cache.slots.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn empty_scope_overlay_sets_empty_model_and_resets_restores_across_hide_show_remake() {
+        let mut world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut drawn = Drawn::default();
+        let mut composite = ScopeCompositeTargets::default();
+        let mut check = PictureCheck::default();
+        let size = UVec2::new(1280, 720);
+
+        mark_empty_scope(&mut drawn, &mut composite, "meshes/scope/empty.nif".into(), size);
+        assert!(composite.empty_model);
+        assert!(composite.over.is_none() && composite.multiply.is_none() && composite.add.is_none());
+
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, None, false, size);
+        }
+        queue.apply(&mut world);
+        assert!(drawn.hidden && !composite.empty_model, "Keep::Hide clears active empty_model");
+
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/empty.nif"), false, size);
+        }
+        queue.apply(&mut world);
+        assert!(!drawn.hidden && composite.empty_model, "Keep::Show restores empty_model");
+
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/other.nif"), false, size);
+        }
+        queue.apply(&mut world);
+        assert!(drawn.model.is_none() && !drawn.targets.empty_model && !composite.empty_model, "Keep::Remake resets empty_model");
     }
 }

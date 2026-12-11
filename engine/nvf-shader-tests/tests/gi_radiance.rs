@@ -5,7 +5,7 @@
 //!    `wgpu_ray_query_vertex_return`, `hash_resolve`, `resolve`, `history_copy`) with
 //!    `Capabilities::RAY_QUERY | Capabilities::RAY_HIT_VERTEX_POSITION`.
 //! 2. World materials with `pbr_functions.wesl` patched for both display-value and Physical PBR
-//!    lighting, verifying bindings 54-56 are declared iff `NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH`.
+//!    lighting, verifying bindings 58-60 are declared iff `NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH`.
 
 mod support;
 use support::{Compiled, Compiler};
@@ -78,19 +78,19 @@ fn world_materials_compile_with_gi_radiance_in_display_and_physical_lighting() {
                 let compiled = compiler.compile(shader, &defs);
                 let first_person = defs.contains(&"FIRST_PERSON_DEPTH");
                 assert_eq!(
-                    binds(&compiled, 0, 54),
+                    binds(&compiled, 0, 58),
                     on && !first_person,
-                    "physical={physical} {shader} {defs:?}: binding 54 iff NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH"
+                    "physical={physical} {shader} {defs:?}: binding 58 iff NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH"
                 );
                 assert_eq!(
-                    binds(&compiled, 0, 55),
+                    binds(&compiled, 0, 59),
                     on && !first_person,
-                    "physical={physical} {shader} {defs:?}: binding 55 iff NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH"
+                    "physical={physical} {shader} {defs:?}: binding 59 iff NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH"
                 );
                 assert_eq!(
-                    binds(&compiled, 0, 56),
+                    binds(&compiled, 0, 60),
                     on && !first_person,
-                    "physical={physical} {shader} {defs:?}: binding 56 iff NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH"
+                    "physical={physical} {shader} {defs:?}: binding 60 iff NVF_GI_RADIANCE && !FIRST_PERSON_DEPTH"
                 );
                 assert!(
                     compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),

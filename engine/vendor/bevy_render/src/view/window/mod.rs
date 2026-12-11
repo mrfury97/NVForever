@@ -718,7 +718,11 @@ pub fn create_surfaces(
                 format,
                 width: window.physical_width,
                 height: window.physical_height,
-                usage: TextureUsages::RENDER_ATTACHMENT,
+                // NVForever (2026-12-03): `COPY_DST` lets a deferred presenter copy the
+                // finished stand-in into the image bit for bit (deferred_present.rs); left
+                // out where the surface does not offer it.
+                usage: TextureUsages::RENDER_ATTACHMENT
+                    | if caps.usages.contains(TextureUsages::COPY_DST) { TextureUsages::COPY_DST } else { TextureUsages::empty() },
                 present_mode,
                 desired_maximum_frame_latency: window
                     .desired_maximum_frame_latency

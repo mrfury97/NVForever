@@ -81,8 +81,36 @@ pub const STICK_PRESS: f32 = 0.5;
 /// on) [design].
 pub const STICK_WALK_BELOW: f32 = 0.6;
 /// A push of a stick under this counts as none [design; Bevy's own dead zone comes
-/// first].
+/// first]: the right stick's for the game's actions ([`action_dead_zone`]); the left stick's
+/// direction buttons ([`StickButtons`]) and automatic input switching read it too.
 pub const STICK_DEAD: f32 = 0.12;
+/// The left (movement) stick's dead zone for the game's actions until the player sets one
+/// [observed: the original's default for the left stick, `GetDeadZoneLS` 0.24,
+/// docs/spec-notes/ext-input.md §3; owner decision 2026-12-07, #6536: 7849 of a full push,
+/// the share 0.2395 of an axis of -32768 to 32767, documented: Microsoft Learn, "Getting
+/// Started With XInput" `XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE` 7849 and `XINPUT_GAMEPAD`].
+/// The right stick keeps [`STICK_DEAD`] [design: the owner asked for the left stick only;
+/// the original's right default, 0.27, is not taken].
+pub const LEFT_STICK_DEAD: f32 = 0.24;
+
+/// A stick's dead zone for the game's actions until the player sets one: the left stick
+/// [`LEFT_STICK_DEAD`], the right [`STICK_DEAD`] (`device::ActionPads::dead_zone`; on Android
+/// the Controller stick dead zone row's one value stands for both, `crate::controller_aim`).
+pub fn action_dead_zone(left: bool) -> f32 {
+    if left {
+        LEFT_STICK_DEAD
+    } else {
+        STICK_DEAD
+    }
+}
+
+/// The dead zone a stick's action reading uses: the Controller Dead Zones tweak's while it
+/// is on (`custom`), else a saved controller preference (`saved`, Android's row), else the
+/// stick's own default ([`action_dead_zone`]), so a player's stored value is never replaced
+/// by a default [design, #6536].
+pub(crate) fn chosen_dead_zone(custom: Option<f32>, saved: Option<f32>, left: bool) -> f32 {
+    custom.or(saved).unwrap_or_else(|| action_dead_zone(left))
+}
 
 /// The sticks' dead zones (left, right) as `f32` bits: [`STICK_DEAD`] unless the player's
 /// Controller Dead Zones tweak sets its own [design: docs/design/tweaks.md].
@@ -1524,6 +1552,10 @@ impl Plugin for PadPlugin {
             .init_resource::<crate::bindings::AskHold>()
             .init_resource::<crate::bindings::AskTake>()
             .add_systems(PreUpdate, crate::bindings::settle_ask_hold.after(update_stick_buttons).after(device::automatic))
+            // The vanity camera's double tap on the keyboard (`crate::bindings::KeyTaps`), as
+            // the binding kinds are: after the switching filter, before every reader.
+            .init_resource::<crate::bindings::KeyTaps>()
+            .add_systems(PreUpdate, crate::bindings::step_key_taps.after(InputSystems).after(device::automatic))
             // The pointer sleeps with the controller (#2310): before UI focus and picking read it.
             .add_systems(PreUpdate, pointer::follow.after(InputSystems).after(device::automatic).before(bevy::ui::UiSystems::Focus).before(bevy::picking::PickingSystems::ProcessInput))
             .add_systems(Update, (log_pads, load_pad_glyphs.before(crate::PlaySet::Ui)));
@@ -1554,6 +1586,17 @@ impl Plugin for PadPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6536: the left stick's default for the game's actions is 0.24 and the right's stays
+    /// 0.12, and only until the player sets a dead zone: the Controller Dead Zones tweak's
+    /// values (even 0), then a saved controller preference, win over them.
+    #[test]
+    fn a_stored_dead_zone_wins_over_the_sticks_defaults() {
+        assert_eq!((chosen_dead_zone(None, None, true), chosen_dead_zone(None, None, false)), (0.24, 0.12));
+        assert_eq!(chosen_dead_zone(None, Some(0.05), true), 0.05, "a saved preference");
+        assert_eq!(chosen_dead_zone(Some(0.0), Some(0.05), true), 0.0, "the tweak's, even none");
+        assert_eq!(chosen_dead_zone(Some(0.3), None, false), 0.3);
+    }
 
     /// Issue #1910: the D-pad's Left and Right (arrow keys pressed with no keyboard
     /// event) count once each; a keyboard press is not counted twice, and its repeats

@@ -42,6 +42,11 @@
 //! highest point (by up to the relief inside one texel). The distant terrain drawn from the
 //! game's own LOD meshes is simplified and may differ from LAND by more [hypothesis].
 //!
+//! **Object occluders** (Physical lighting, #6074): each cell's tile is raised by its Level-4
+//! object LOD stand-ins ([`run_request`]), but never in the cells the sun's cascades reach
+//! (#6482): the grid keeps the LAND tile beside the merged one, and a publication takes the
+//! LAND alone in the cells an [`ObjectCut`] covers (docs/design/terrain-shadows.md).
+//!
 //! **Validity**: a texel is valid only when its cell's LAND was read and has heights. A cell
 //! with no LAND, not loaded yet, or outside the worldspace (no cell record in its grid) is
 //! invalid: its heights are [`INVALID_HEIGHT`], far below any terrain, and `valid` is 0, so
@@ -82,6 +87,7 @@
 use crate::world::{bevy_to_game, Streamer, WorldData};
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
+use bevy::light::CascadeShadowConfig;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -147,8 +153,13 @@ pub struct HeightGrid {
     /// The window's south-west cell; `None` until placed.
     origin_cell: Option<Cell>,
     heights: Vec<f32>,
+    /// The LAND heights alone, without the object occluders merged into `heights`
+    /// ([`run_request`]); equal to `heights` wherever no occluder rose above LAND.
+    land: Vec<f32>,
     valid: Vec<u8>,
     state: Vec<CellState>,
+    /// Per cell: its tile was raised by object occluders (`land` differs from `heights`).
+    raised: Vec<bool>,
     /// Contents (or the origin) changed since the last [`HeightGrid::mark_published`].
     changed: bool,
 }
@@ -171,8 +182,10 @@ impl HeightGrid {
             cells,
             origin_cell: None,
             heights: vec![INVALID_HEIGHT; side * side],
+            land: vec![INVALID_HEIGHT; side * side],
             valid: vec![0; side * side],
             state: vec![CellState::Pending; cells * cells],
+            raised: vec![false; cells * cells],
             changed: false,
         }
     }
@@ -201,6 +214,7 @@ impl HeightGrid {
         self.origin_cell.map(|(x, y)| (x + half, y + half))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // published through `heights_cut` since #6482
     pub fn heights(&self) -> &[f32] {
         &self.heights
     }
@@ -255,8 +269,10 @@ impl HeightGrid {
     fn move_to(&mut self, origin: Cell) {
         let n = self.side * self.side;
         let mut heights = vec![INVALID_HEIGHT; n];
+        let mut land = vec![INVALID_HEIGHT; n];
         let mut valid = vec![0u8; n];
         let mut state = vec![CellState::Pending; self.cells * self.cells];
+        let mut raised = vec![false; self.cells * self.cells];
         if let Some(old) = self.origin_cell {
             let per = self.per_cell;
             for (slot, &st) in self.state.iter().enumerate() {
@@ -265,16 +281,20 @@ impl HeightGrid {
                 }
                 let Some(to) = self.slot_in(origin, self.cell_of_slot(old, slot)) else { continue };
                 state[to] = st;
+                raised[to] = self.raised[slot];
                 for (from, dst) in self.rows_of_slot(slot).zip(self.rows_of_slot(to)) {
                     heights[dst..dst + per].copy_from_slice(&self.heights[from..from + per]);
+                    land[dst..dst + per].copy_from_slice(&self.land[from..from + per]);
                     valid[dst..dst + per].copy_from_slice(&self.valid[from..from + per]);
                 }
             }
         }
         self.origin_cell = Some(origin);
         self.heights = heights;
+        self.land = land;
         self.valid = valid;
         self.state = state;
+        self.raised = raised;
         self.changed = true;
     }
 
@@ -297,7 +317,14 @@ impl HeightGrid {
     /// Take a cell's answer: its downsampled tile (`per_cell²` heights, rows south to
     /// north), or `None` for no LAND. False (and nothing changes) when the cell is not in
     /// the window or not pending.
+    #[cfg_attr(not(test), allow(dead_code))] // the loader uses `apply_tiles` since #6482
     pub fn apply(&mut self, cell: Cell, tile: Option<&[f32]>) -> bool {
+        self.apply_tiles(cell, tile, None)
+    }
+
+    /// [`HeightGrid::apply`] with the cell's LAND-only tile beside it (`land`, the same
+    /// size), when object occluders raised `tile` above LAND ([`CellResult::land`]).
+    pub fn apply_tiles(&mut self, cell: Cell, tile: Option<&[f32]>, land: Option<&[f32]>) -> bool {
         let Some(slot) = self.slot(cell) else { return false };
         if self.state[slot] != CellState::Pending {
             return false;
@@ -306,32 +333,48 @@ impl HeightGrid {
             self.state[slot] = CellState::Empty;
             return true;
         };
+        let land = land.filter(|l| l.len() == tile.len());
         let per = self.per_cell;
         let (cx, cy) = (slot % self.cells, slot / self.cells);
         for (r, src) in tile.chunks_exact(per).enumerate() {
             let dst = (cy * per + r) * self.side + cx * per;
             self.heights[dst..dst + per].copy_from_slice(src);
+            self.land[dst..dst + per].copy_from_slice(land.map_or(src, |l| &l[r * per..(r + 1) * per]));
             self.valid[dst..dst + per].fill(1);
         }
         self.state[slot] = CellState::Loaded;
+        self.raised[slot] = land.is_some();
         self.changed = true;
         true
     }
 
     /// Valid texels, and the lowest and highest valid height (0, 0 when none).
+    #[cfg_attr(not(test), allow(dead_code))] // published through `heights_cut` since #6482
     pub fn stats(&self) -> (usize, f32, f32) {
-        let mut n = 0;
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (&h, _) in self.heights.iter().zip(&self.valid).filter(|(_, &v)| v != 0) {
-            n += 1;
-            lo = lo.min(h);
-            hi = hi.max(h);
+        height_stats(&self.heights, &self.valid)
+    }
+
+    /// The heights to publish, into `out`: [`HeightGrid::heights`], except that every cell
+    /// `cut` covers holds its LAND heights alone, without the object occluders (#6482:
+    /// the cascades already shade the objects there).
+    pub fn heights_cut(&self, cut: Option<ObjectCut>, out: &mut Vec<f32>) {
+        out.clear();
+        out.extend_from_slice(&self.heights);
+        let (Some(cut), Some(origin)) = (cut, self.origin_cell) else { return };
+        let per = self.per_cell;
+        for slot in (0..self.raised.len()).filter(|&s| self.raised[s] && cut.covers(self.cell_of_slot(origin, s))) {
+            for row in self.rows_of_slot(slot) {
+                out[row..row + per].copy_from_slice(&self.land[row..row + per]);
+            }
         }
-        if n == 0 {
-            (0, 0.0, 0.0)
-        } else {
-            (n, lo, hi)
-        }
+    }
+
+    /// Whether publishing with cut `b` instead of `a` changes any height: a cell raised by
+    /// object occluders is covered by one and not the other.
+    pub fn cut_differs(&self, a: Option<ObjectCut>, b: Option<ObjectCut>) -> bool {
+        let Some(origin) = self.origin_cell else { return false };
+        let covers = |cut: Option<ObjectCut>, cell| cut.is_some_and(|c| c.covers(cell));
+        a != b && (0..self.raised.len()).any(|s| self.raised[s] && covers(a, self.cell_of_slot(origin, s)) != covers(b, self.cell_of_slot(origin, s)))
     }
 
     /// Whether contents or origin changed since the last publication.
@@ -347,10 +390,52 @@ impl HeightGrid {
     pub fn clear(&mut self) {
         self.origin_cell = None;
         self.heights.fill(INVALID_HEIGHT);
+        self.land.fill(INVALID_HEIGHT);
         self.valid.fill(0);
         self.state.fill(CellState::Pending);
+        self.raised.fill(false);
         self.changed = false;
     }
+}
+
+/// Valid texels of `heights`, and the lowest and highest valid height (0, 0 when none).
+pub fn height_stats(heights: &[f32], valid: &[u8]) -> (usize, f32, f32) {
+    let mut n = 0;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (&h, _) in heights.iter().zip(valid).filter(|(_, &v)| v != 0) {
+        n += 1;
+        lo = lo.min(h);
+        hi = hi.max(h);
+    }
+    if n == 0 {
+        (0, 0.0, 0.0)
+    } else {
+        (n, lo, hi)
+    }
+}
+
+/// The cells whose object occluders are left out of the published map (#6482; design
+/// note `terrain-shadows.md`, "object occluders"): those within `rings` cells (Chebyshev)
+/// of `at`, the camera's cell. The sun's cascades shade the objects there, so the coarse
+/// Level-4 stand-ins would shade them a second time (`Vsolid = min(C, T)`); their LAND stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectCut {
+    pub at: Cell,
+    pub rings: i32,
+}
+
+impl ObjectCut {
+    pub fn covers(&self, cell: Cell) -> bool {
+        (cell.0 - self.at.0).abs().max((cell.1 - self.at.1).abs()) <= self.rings
+    }
+}
+
+/// The rings of cells around the camera's cell that hold every point within `reach` units
+/// (the last cascade's far bound) of the camera wherever it stands in its cell:
+/// ⌈reach / CELL_SIZE⌉ [design: whole cells, so the cut changes only when the camera's
+/// cell or the cascades do]. `None` when nothing is in reach (no sun shadow maps).
+pub fn object_cut_rings(reach: f32) -> Option<i32> {
+    (reach.is_finite() && reach > 0.0).then(|| (reach / CELL_SIZE).ceil().min(1024.0) as i32)
 }
 
 /// A cell's texels from its LAND heights (`land::SIDE²`, rows south to north): each texel
@@ -387,6 +472,8 @@ pub struct CellResult {
     pub generation: u64,
     pub cell: Cell,
     pub tile: Option<Vec<f32>>,
+    /// The cell's LAND texels alone, when object occluders raised `tile` above them.
+    pub land: Option<Vec<f32>>,
 }
 
 /// Where LAND heights come from (the records; synthetic grids in tests).
@@ -747,11 +834,13 @@ impl HeightSource for RecordSource {
 
 /// Answer one request (what a loader thread does).
 pub fn run_request(source: &dyn HeightSource, step: usize, req: Request) -> CellResult {
+    let mut land = None;
     let tile = source.cell_heights(req.world, req.cell).filter(|h| h.len() == LAND_SIDE * LAND_SIDE).map(|h| {
         let mut t = downsample_max(&h, step);
         let per = (LAND_SIDE - 1) / step;
         if let Some(occ) = source.cell_occluder_tile(req.world, req.cell, per) {
-            if occ.len() == t.len() {
+            if occ.len() == t.len() && t.iter().zip(&occ).any(|(dst, src)| src > dst) {
+                land = Some(t.clone());
                 for (dst, src) in t.iter_mut().zip(occ) {
                     if src > *dst {
                         *dst = src;
@@ -761,7 +850,7 @@ pub fn run_request(source: &dyn HeightSource, step: usize, req: Request) -> Cell
         }
         t
     });
-    CellResult { generation: req.generation, cell: req.cell, tile }
+    CellResult { generation: req.generation, cell: req.cell, tile, land }
 }
 
 /// The grid with the worldspace and generation its requests belong to.
@@ -805,7 +894,7 @@ impl HeightTracker {
 
     /// Take a loader result; false when it is of an earlier generation or no longer wanted.
     pub fn accept(&mut self, r: CellResult) -> bool {
-        r.generation == self.generation && self.grid.apply(r.cell, r.tile.as_deref())
+        r.generation == self.generation && self.grid.apply_tiles(r.cell, r.tile.as_deref(), r.land.as_deref())
     }
 }
 
@@ -977,6 +1066,8 @@ struct Work {
     /// When the footprint was placed or last moved (for the log).
     placed: Instant,
     last_publish: Option<Instant>,
+    /// The cells published without their object occluders ([`ObjectCut`]).
+    cut: Option<ObjectCut>,
 }
 
 impl Work {
@@ -993,7 +1084,7 @@ impl Work {
             lod_blocks: Mutex::new(BlockCache::default()),
         });
         let loader = Loader::new(source, tracker.grid.step(), threads);
-        Work { tracker, loader, index: world.index as *const WorldIndex as usize, placed: Instant::now(), last_publish: None }
+        Work { tracker, loader, index: world.index as *const WorldIndex as usize, placed: Instant::now(), last_publish: None, cut: None }
     }
 }
 
@@ -1032,6 +1123,7 @@ pub(crate) fn update_heightfield(
     game: Option<Res<nvf_assets::GameData>>,
     streamer: Option<Res<Streamer>>,
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    suns: Query<(&DirectionalLight, &CascadeShadowConfig), With<crate::sky::Sun>>,
     mut work: ResMut<HeightWork>,
     mut field: ResMut<SunHeightfield>,
     mut images: ResMut<Assets<Image>>,
@@ -1073,21 +1165,24 @@ pub(crate) fn update_heightfield(
         let Some(r) = w.loader.try_recv() else { break };
         w.tracker.accept(r);
     }
+    // The object occluders stay out of the cells the sun's cascades reach (#6482): the
+    // last cascade's far bound, while the sun casts shadow maps.
+    let reach = suns.iter().find(|(light, _)| light.shadow_maps_enabled).and_then(|(_, config)| config.bounds.last().copied());
+    let cut = at.zip(reach.and_then(object_cut_rings)).map(|(at, rings)| ObjectCut { at, rings });
     let pending = w.tracker.grid.pending();
     let due = pending == 0 || w.last_publish.is_none_or(|t| t.elapsed().as_secs_f32() >= PUBLISH_INTERVAL_SECS);
-    if w.tracker.grid.changed() && due {
-        publish(w, pending, &mut field, &mut images);
+    if (w.tracker.grid.changed() || w.tracker.grid.cut_differs(w.cut, cut)) && due {
+        publish(w, pending, cut, &mut field, &mut images);
     }
 }
 
 /// Copy the grid into [`SunHeightfield`] and its image, and log it.
-fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mut Assets<Image>) {
+fn publish(w: &mut Work, pending: usize, cut: Option<ObjectCut>, field: &mut SunHeightfield, images: &mut Assets<Image>) {
     let started = Instant::now();
     let g = &mut w.tracker.grid;
     let Some(origin) = g.origin() else { return };
-    let (valid_texels, min, max) = g.stats();
-    field.heights.clear();
-    field.heights.extend_from_slice(g.heights());
+    g.heights_cut(cut, &mut field.heights);
+    let (valid_texels, min, max) = height_stats(&field.heights, g.valid());
     field.valid.clear();
     field.valid.extend_from_slice(g.valid());
     field.origin = origin;
@@ -1102,10 +1197,11 @@ fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mu
     // `create_texture_with_data` (reusing an existing COPY_DST GpuImage only writes mip 0).
     field.image = Some(images.add(heightfield_image(bytes, field.side, mips)));
     g.mark_published();
+    w.cut = cut;
     w.last_publish = Some(Instant::now());
     let percent = 100.0 * field.valid_texels as f32 / (field.side * field.side) as f32;
     info!(
-        "sun heightfield: origin ({:.0},{:.0}) texel {} side {} valid {:.1}% min {:.0} max {:.0} version {} in {:.2} ms; {} cells pending, {:.0} ms since the footprint was placed",
+        "sun heightfield: origin ({:.0},{:.0}) texel {} side {} valid {:.1}% min {:.0} max {:.0} version {} in {:.2} ms; {} cells pending, {:.0} ms since the footprint was placed{}",
         field.origin.x,
         field.origin.y,
         field.texel,
@@ -1116,7 +1212,8 @@ fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mu
         field.version,
         started.elapsed().as_secs_f64() * 1000.0,
         pending,
-        w.placed.elapsed().as_secs_f64() * 1000.0
+        w.placed.elapsed().as_secs_f64() * 1000.0,
+        cut.map_or(String::new(), |c| format!("; no object occluders within {} cells of ({},{})", c.rings, c.at.0, c.at.1))
     );
 }
 
@@ -1741,15 +1838,97 @@ mod tests {
         assert_eq!(tile.len(), per * per);
         assert_eq!((tile[0], tile[1], tile[2], tile[per * per - 1]), (500.0, 100.0, 100.0, 100.5));
         assert!(tile[2..per * per - 1].iter().all(|&h| h == 100.0));
+        // The LAND-only tile comes along, for the cells the cascades shade (#6482).
+        assert_eq!(got.land, Some(vec![100.0; per * per]));
+        // Occluders nowhere above LAND: no second tile.
+        let got = run_request(&WithOccluders { land: Some(100.0), occ: Some(vec![50.0; per * per]) }, step, req);
+        assert_eq!((got.tile, got.land), (Some(vec![100.0; per * per]), None));
         // A tile of the wrong length is ignored.
         let got = run_request(&WithOccluders { land: Some(100.0), occ: Some(vec![900.0; per * per - 1]) }, step, req);
-        assert_eq!(got.tile, Some(vec![100.0; per * per]));
+        assert_eq!((got.tile, got.land), (Some(vec![100.0; per * per]), None));
         // No occluders (the trait's default): exactly the LAND-only result.
         let plain = run_request(&Synthetic(|_, _| Some(100.0)), step, req);
         assert_eq!(run_request(&WithOccluders { land: Some(100.0), occ: None }, step, req), plain);
         assert_eq!(plain.tile, Some(downsample_max(&[100.0; LAND_SIDE * LAND_SIDE], step)));
         // No LAND: no tile, whatever the occluders.
         assert_eq!(run_request(&WithOccluders { land: None, occ: Some(vec![900.0; per * per]) }, step, req).tile, None);
+    }
+
+    #[test]
+    fn object_cut_rings_hold_the_cascades_reach() {
+        assert_eq!(object_cut_rings(0.0), None, "no sun shadow maps: nothing cut");
+        assert_eq!(object_cut_rings(f32::NAN), None);
+        assert_eq!(object_cut_rings(4096.0), Some(1));
+        // The default 8,000 units, and 12,000 with Longer sun shadows.
+        assert_eq!(object_cut_rings(8000.0), Some(2));
+        assert_eq!(object_cut_rings(12000.0), Some(3));
+        // Wherever the camera stands in its cell, every point within the reach is in a cut cell.
+        for reach in [700.0, 4096.0, 8000.0, 12000.0] {
+            let cut = ObjectCut { at: (-1, 2), rings: object_cut_rings(reach).unwrap() };
+            for (fx, fy) in [(0.0, 0.0), (0.999, 0.999), (0.5, 0.0), (0.0, 0.999), (0.999, 0.0)] {
+                let cam = Vec2::new((-1.0 + fx) * CELL_SIZE, (2.0 + fy) * CELL_SIZE);
+                for k in 0..64 {
+                    let a = k as f32 * std::f32::consts::TAU / 64.0;
+                    let p = cam + Vec2::new(a.cos(), a.sin()) * reach * 0.999;
+                    assert!(cut.covers(cell_of(p.x, p.y)), "reach {reach}, camera {cam}, point {p}");
+                }
+            }
+        }
+    }
+
+    /// #6482: the published map holds the LAND alone in the cells the sun's cascades reach
+    /// (the cascades shade the objects there; `Vsolid = min(C, T)` would shade them again
+    /// with the coarse Level-4 stand-in) and keeps the object occluders beyond them.
+    #[test]
+    fn object_occluders_stay_out_of_the_cascades_cells() {
+        let mut t = HeightTracker::new(PHYSICAL_TEXEL, PHYSICAL_SIDE);
+        t.begin(1);
+        let reqs = t.follow((0, 0)).unwrap();
+        let step = t.grid.step();
+        let per = (LAND_SIDE - 1) / step;
+        // Flat LAND at 100 and a stand-in 400 units above it on every cell's first texel.
+        let mut occ = vec![INVALID_HEIGHT; per * per];
+        occ[0] = 500.0;
+        let src = WithOccluders { land: Some(100.0), occ: Some(occ) };
+        for r in &reqs {
+            assert!(t.accept(run_request(&src, step, *r)));
+        }
+        let first = |g: &HeightGrid, (x, y): Cell| g.texel_index(x as f32 * CELL_SIZE + 1.0, y as f32 * CELL_SIZE + 1.0).unwrap();
+        let mut out = Vec::new();
+        // No cut (no sun shadow maps): the stand-ins everywhere, the camera's cell included.
+        t.grid.heights_cut(None, &mut out);
+        assert_eq!(out, t.grid.heights());
+        assert_eq!(out[first(&t.grid, (0, 0))], 500.0);
+        let cut = ObjectCut { at: (0, 0), rings: object_cut_rings(8000.0).unwrap() };
+        t.grid.heights_cut(Some(cut), &mut out);
+        for (cell, want) in [((0, 0), 100.0), ((2, -2), 100.0), ((-2, 1), 100.0), ((3, 0), 500.0), ((-3, 3), 500.0), ((15, -16), 500.0)] {
+            assert_eq!(out[first(&t.grid, cell)], want, "cell {cell:?}");
+        }
+        // Only the stand-ins' texels differ, and only in the 5 x 5 cells.
+        let changed = out.iter().zip(t.grid.heights()).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 25);
+        assert!(out.iter().all(|&h| h == 100.0 || h == 500.0));
+        // A new publication is due when the camera's cell or the reach moves the cut.
+        assert!(t.grid.cut_differs(None, Some(cut)));
+        assert!(!t.grid.cut_differs(Some(cut), Some(cut)));
+        assert!(t.grid.cut_differs(Some(cut), Some(ObjectCut { at: (1, 0), ..cut })));
+        assert!(t.grid.cut_differs(Some(cut), Some(ObjectCut { rings: 3, ..cut })));
+        // The cut follows the window when it recentres.
+        assert!(t.follow((5, 0)).is_some());
+        t.grid.heights_cut(Some(ObjectCut { at: (5, 0), ..cut }), &mut out);
+        for (cell, want) in [((5, 0), 100.0), ((3, 0), 100.0), ((2, 0), 500.0), ((8, 0), 500.0)] {
+            assert_eq!(out[first(&t.grid, cell)], want, "after the move, cell {cell:?}");
+        }
+        // Without occluders (display-value lighting) the cut changes nothing.
+        let mut plain = HeightTracker::new(TEXEL, SIDE);
+        plain.begin(1);
+        let reqs = plain.follow((0, 0)).unwrap();
+        for r in &reqs {
+            assert!(plain.accept(run_request(&Synthetic(|_, _| Some(100.0)), plain.grid.step(), *r)));
+        }
+        assert!(!plain.grid.cut_differs(None, Some(cut)));
+        plain.grid.heights_cut(Some(cut), &mut out);
+        assert_eq!(out, plain.grid.heights());
     }
 
     #[test]

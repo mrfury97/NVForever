@@ -595,7 +595,8 @@ fn gather(
     // Nor while a kill camera plays (`crate::kill_cam`) [owner's playtest request #1034].
     // Nor while the classic VATS style plays its queued attacks (`VatsMode::playing_back`).
     let playback = vats.as_ref().is_some_and(|v| v.playing_back());
-    let camera = kill_cam.is_some_and(|k| k.active());
+    let camera = kill_cam.as_deref().is_some_and(|k| k.active());
+    let kill_playing = kill_cam.as_deref().is_some_and(|k| k.kill_playing());
     let killcam = camera || playback;
     if killcam != view.kill_cam {
         let why = if camera { "the kill camera has the view" } else { "the VATS attacks play" };
@@ -619,9 +620,9 @@ fn gather(
     let mut now = HudView { shown: hidden.is_none(), kill_cam: killcam, hidden, ..view.clone() };
     let mut sneak_who: Option<String> = None;
     // [design, #2659] Only the classic enemy piece survives playback, including its
-    // attack camera. All other HUD visibility rules keep using `shown`.
+    // attack camera, but not a kill camera. All other HUD visibility rules keep using `shown`.
     now.enemy_shown = *state.get() == PlayState::Playing && !held && !creating && !posed && !wheel_open
-        && (!killcam || vats.as_ref().is_some_and(|v| v.style() == crate::vats_classic::VatsStyle::Classic && v.active()));
+        && (!killcam || (!kill_playing && vats.as_ref().is_some_and(|v| v.style() == crate::vats_classic::VatsStyle::Classic && v.active())));
     if let Some(p) = &player {
         // Where the camera looks, not where the character faces (third person).
         now.heading = control.as_deref().map_or(p.heading, |c| c.view_heading(p.heading)).to_degrees();

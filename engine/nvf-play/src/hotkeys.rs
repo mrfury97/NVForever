@@ -219,6 +219,21 @@ pub fn takes_hand(world: &mut World<'_>, slot: Option<Slot>) -> bool {
     count > 0 && !worn_is(world, item, pick)
 }
 
+/// Use a slot from a live engine path, notifying scripts before a weapon switch.
+pub(crate) fn use_live_slot(
+    sim: &mut crate::sim::SimState, script: Option<&mut crate::script::ScriptState>, slot: Option<Slot>,
+) -> Used {
+    if let Some(slot) = slot {
+        crate::script::with_itr_weapon_events(script, sim, |game| {
+            let (count, pick) = carried(&mut game.world, slot);
+            if count > 0 {
+                game.itr_before_weapon_equip(PLAYER, FormId(slot.item), pick, false);
+            }
+        });
+    }
+    use_slot(&mut sim.world, slot)
+}
+
 /// Use the item in a slot (module notes).
 pub fn use_slot(world: &mut World<'_>, slot: Option<Slot>) -> Used {
     let Some(slot) = slot else { return Used::Empty };

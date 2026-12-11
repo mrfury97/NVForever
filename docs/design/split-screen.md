@@ -55,6 +55,32 @@ lobby, cannot start split screen (its entry is not offered): player 2 would join
 through player 1's game, #3910's relay, which is not ported yet (coop-networking.md §17). A
 load's restart hands a network lobby to the new run (`connect::hand_over`) but never split
 screen's: `split.rs` opens it again itself with the secret it kept [design].
+Player 2's game stays through the restart. The old run keeps the lobby open until it ends
+and then goes without a goodbye (`coop.rs` `hand_over_on_load`), so player 2's game takes
+the host for lost, not gone, and joins the new run's lobby when it opens; before, the
+goodbye sent it to its main menu (#7090). It quits only once player 1's process has been
+gone for 15 s. The run handing over names the new run's process in `p1.txt` (keeping the rest
+of the file) as soon as it starts it, and the new run names itself there from its first
+frames until it writes the whole file, so neither a load longer than that (20-37 s on some
+machines, #2407) nor one long frame ends split screen (#7090). The new run then takes
+player 2's game over.
+
+### Opening it to online players [design]
+
+Split screen's lobby is local and asks the matchmaking service for nothing: its Co-op page
+(`Hosting::Local`) shows no code and no "asking for a code". Its own action, Open to online
+players (`LobbyRequest::OpenOnline`, which carries the page's visibility, title and
+password), asks for a code the normal online way (`connect::network_side`: an encrypted
+`Stack` with `go_online`; join approval as the host's choices say) and
+`Session::open_network` puts it beside player 2's loopback side (`seam::Together` and
+`seam::TogetherAdmission`: a peer is answered on the side it was heard on, and the loopback
+secret admits only a Hello from this PC). The page then shows the code (also written to
+lobby-code.txt) and Close to online players (`LobbyRequest::CloseOnline`): online guests are
+told, the code is given back, the file removed, and player 2 stays. If the service cannot be
+reached the page says why and the lobby stays local; no address code is tried for split
+screen. Online guests and player 2 share the lobby's six places. A load's restart still
+keeps only the loopback lobby: it comes back closed to online players. The wire is
+unchanged. Single player and an ordinary hosted lobby are unchanged.
 
 ## Input
 

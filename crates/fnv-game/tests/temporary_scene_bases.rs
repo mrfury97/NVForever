@@ -86,20 +86,59 @@ fn ordinary_scene_placement_keeps_its_original_base_and_snapshot() {
 }
 
 #[test]
-fn actual_headless_save_boundary_rejects_scene_clones_and_keeps_ordinary_saves() {
+fn actual_headless_save_boundary_saves_with_live_scene_clones_and_ordinary_references() {
+    // #6808: a live placed reference of a temporary scene clone no longer stops the save.
     let f = fixture();
     for temporary in [false, true] {
         let prepare = if temporary { "let ownBase := TempCloneForm OwnedSceneBase 1" } else { "let ownBase := OwnedSceneBase" };
         let script = format!("ref ownBase\nref ownPlaced\nBegin Function {{}}\n{prepare}\nlet ownPlaced := player.PlaceAtMe ownBase\nSetFunctionValue ownPlaced\nEnd");
         let result = save_result(&f, &script);
-        if temporary {
-            assert!(result["errors"]["action"].as_str().is_some_and(|e| e.contains("temporary cloned base")), "{result}");
-            assert!(result.get("bytes").is_none(), "no successful save-size answer after refusal");
-        } else {
-            assert!(result.get("errors").is_none(), "{result}");
-            assert!(result["bytes"].as_u64().is_some_and(|n| n > 0));
-        }
+        assert!(result.get("errors").is_none(), "{result}");
+        assert!(result["bytes"].as_u64().is_some_and(|n| n > 0));
     }
+}
+
+#[test]
+fn live_scene_clone_references_are_left_out_of_the_save_and_the_rest_round_trips() {
+    // #6808: placed STAT and PROJ clones become retired tombstones in the save copy,
+    // as placed temporary MISC clones do; the running world keeps them.
+    let f = fixture();
+    let mut g = game(&f);
+    let stat = place(&mut g, true);
+    let stat_alias = g.world.peek(stat).unwrap().base;
+    let XVal::Ref(proj) = retired_query(&mut g, "let ownBase := TempCloneForm OwnedProjectileBase 0\nlet ownPlaced := player.PlaceAtMe ownBase\nSetFunctionValue ownPlaced") else { panic!("projectile") };
+    let proj = FormId(proj);
+    let proj_alias = g.world.peek(proj).unwrap().base;
+    let ordinary = place(&mut g, false);
+    let ordinary_before = g.world.peek(ordinary).unwrap().clone();
+    let live_before = g.world.snapshot();
+
+    let snapshot = g.checked_snapshot().expect("a live scene clone must not stop the whole save");
+    assert_eq!(g.world.snapshot(), live_before, "saving must not change the running world");
+    assert!(g.world.peek(stat).is_some_and(|s| !s.deleted()));
+    for (r, alias, kind) in [(stat, stat_alias, *b"STAT"), (proj, proj_alias, *b"PROJ")] {
+        assert!(!snapshot.sim.refs.contains_key(&r));
+        assert_eq!(snapshot.sim.deleted_created.get(&r), Some(&alias));
+        assert_eq!(snapshot.retired_scene_bases[&alias].kind, kind);
+    }
+    assert_eq!(snapshot.retired_scene_bases[&stat_alias].model_override.as_deref(), Some("owned\\replacement.nif"));
+    let json = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(json["format"], "fnv.game.state/2-retired-scenes");
+
+    let mut back = restore_scene(&f, &json).unwrap();
+    for (r, alias) in [(stat, stat_alias), (proj, proj_alias)] {
+        assert!(!back.present(r));
+        assert_eq!(back.world.deleted_base(r), Some(alias));
+        assert!(back.world.temporary_scene_base(alias).is_none(), "the clone is not revived");
+    }
+    assert_eq!(back.world.peek(ordinary).unwrap(), &ordinary_before);
+    let again = serde_json::to_value(back.checked_snapshot().unwrap()).unwrap();
+    assert_eq!(again["retired_scene_bases"], json["retired_scene_bases"]);
+    let fresh = place(&mut back, true);
+    assert!(fresh.0 > ordinary.0, "retired reference IDs are not reused");
+    let fresh_alias = back.world.peek(fresh).unwrap().base;
+    assert!(fresh_alias != stat_alias && fresh_alias != proj_alias, "retired clone IDs are not reused");
+    assert!(back.checked_snapshot().is_ok(), "a clone placed after loading saves too");
 }
 
 #[test]
@@ -397,8 +436,12 @@ fn retired_scene_metadata_cannot_admit_a_live_or_unresolved_scene_alias() {
     let f = fixture(); let mut g = game(&f);
     let (_, retired) = retire_scene(&mut g, true, "owned\\retired.nif");
     let live = place(&mut g, true);
-    assert_ne!(g.world.peek(live).unwrap().base, retired);
-    assert!(g.checked_snapshot().unwrap_err().contains("temporary cloned base"));
+    let live_alias = g.world.peek(live).unwrap().base;
+    assert_ne!(live_alias, retired);
+    // #6808: the live reference is left out as a tombstone, not saved as live.
+    let snapshot = g.checked_snapshot().unwrap();
+    assert!(!snapshot.sim.refs.contains_key(&live));
+    assert_eq!(snapshot.sim.deleted_created.get(&live), Some(&live_alias));
     let mut g = game(&f);
     let XVal::Ref(alias) = retired_query(&mut g, "SetFunctionValue (TempCloneForm OwnedSceneBase 1)") else { panic!("clone") };
     let reference = g.world.place(FormId(0xD10), None, [0.0; 3], [0.0; 3], 1).unwrap();

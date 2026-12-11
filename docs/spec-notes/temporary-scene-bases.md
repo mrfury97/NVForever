@@ -206,3 +206,25 @@ retired provenance, as a picked-up clone does. The alias and item definition
 are absent on reload. Saving leaves the current session's placed magazines
 and inventory intact. Authored items and normal placed references save as
 usual. Other live scene-clone kinds continue to use the existing save guard.
+
+### Live scene clones in a save (#6808)
+
+[observed: player reports store, builds 0.8.1 and 0.9.1, read 2026-12-08, #6808]
+On three installs a mod placed a reference of a temporary scene clone early in the
+session, and from then on every save failed with "saving reference ... of temporary
+cloned base ... is not supported yet": no quicksave or autosave for the rest of the
+session.
+
+[design, #6808] The MISC policy above now covers every admitted scene-clone kind
+(STAT, MSTT, PROJ, MISC). A save leaves out each live placed reference whose base
+has an admitted scene descriptor: the save copy keeps a tombstone and the retired
+provenance, exactly as for a placed temporary MISC. The running session keeps the
+reference; after loading it is gone and the alias is not revived, consistent with
+[documented: [ext-save.md](ext-save.md)] temporary clones not being saved. The log
+says how many references a save left out and the first one's base and original.
+References with a clone base that has no admitted scene descriptor keep the
+refusal, whose message now names the clone's original base.
+
+[hypothesis] The original may keep such references in its save; whether a mod's
+script sees the reference again after loading in the original is not checked
+(docs/handoff/observer-checks.md has no row for it yet).

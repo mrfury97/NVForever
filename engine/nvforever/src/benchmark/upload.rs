@@ -226,6 +226,7 @@ mod tests {
         let frame = |duration_ns| Frame {
             duration_ns,
             main_thread_ms: Some(1.0),
+            extract_wait_ms: None,
             render_thread_ms: None,
             surface_wait_ms: None,
             loaded_cells: 25,

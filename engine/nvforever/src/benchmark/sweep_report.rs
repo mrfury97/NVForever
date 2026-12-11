@@ -744,6 +744,7 @@ mod tests {
         Frame {
             duration_ns: (ms * 1e6) as u64,
             main_thread_ms: Some(main),
+            extract_wait_ms: None,
             render_thread_ms: Some(render),
             surface_wait_ms: None,
             loaded_cells: 1,

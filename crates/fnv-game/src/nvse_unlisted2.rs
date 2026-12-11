@@ -41,6 +41,19 @@ pub struct Unlisted2State {
     /// Currently tracks script-visible toggle state/return value only; renderer visual hit-effect
     /// suppression is not yet wired [design].
     pub hit_effects_disabled: bool,
+    /// EnableImprovedRecipeMenu (JIP LN): true when the improved RecipeMenu behavior
+    /// (remembering per-category selection/filter across re-opens and skipping the quantity
+    /// prompt when only 1 item can be crafted) has been enabled for the session
+    /// [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu;
+    /// design, #6766: no third-party DLL or source consulted].
+    pub improved_recipe_menu: bool,
+}
+
+impl Game<'_> {
+    /// Whether `EnableImprovedRecipeMenu` has been activated in this session (default `false`).
+    pub fn improved_recipe_menu(&self) -> bool {
+        self.other.unlisted2.improved_recipe_menu
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +143,74 @@ fn directory_files(pattern: &str) -> Vec<String> {
     let mut out: Vec<String> = names.into_iter().filter(|n| wild(last, n)).collect();
     out.sort_by_key(|n| std::cmp::Reverse(n.to_ascii_lowercase()));
     out.into_iter().map(|n| format!("{dir}\\{n}")).collect()
+}
+
+/// Normalized world-map `(u, v)` for `r`, following child-worldspace `PNAM` bit 2 ("Use
+/// Map Data") -> `WNAM` to the map root for `MNAM` bounds while applying the reference's
+/// own worldspace `ONAM` (`world_map_scale`, `cell_x_offset`, `cell_y_offset`) and
+/// `NAM0`/`NAM9` bounds centre — matching `nvf_play::pipboy::data::read::world_map`
+/// (`docs/spec-notes/pipboy.md` §5.3) [hypothesis; design: cycle guard].
+fn world_map_pos_mults(g: &mut Game, r: FormId) -> Option<(f64, f64)> {
+    let cell = g.cell_of(r)?;
+    let world = g.world.placed.world_of(cell)?;
+    let (pos, _) = g.ref_pos_rot(r)?;
+
+    let f32_field = |w: FormId, sub: &str, name: &str| -> Option<f64> {
+        match crate::nvse::record_value(g, w, sub, name) {
+            Some(XVal::Num(n)) if n.is_finite() => Some(n),
+            _ => None,
+        }
+    };
+    let (scale, offset) = match (
+        f32_field(world, "ONAM", "world_map_scale"),
+        f32_field(world, "ONAM", "cell_x_offset"),
+        f32_field(world, "ONAM", "cell_y_offset"),
+    ) {
+        (Some(s), Some(ox), Some(oy)) => (s, [ox, oy]),
+        _ => (1.0, [0.0, 0.0]),
+    };
+    let centre = match (
+        f32_field(world, "NAM0", "x"),
+        f32_field(world, "NAM0", "y"),
+        f32_field(world, "NAM9", "x"),
+        f32_field(world, "NAM9", "y"),
+    ) {
+        (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) => [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5],
+        _ => [0.0, 0.0],
+    };
+
+    let mut root = world;
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !visited.insert(root) {
+            return None;
+        }
+        let uses_map = match crate::nvse::record_value(g, root, "PNAM", "") {
+            Some(XVal::Num(n)) if n.is_finite() => ((n.trunc() as i64 as u64) & 4) != 0,
+            _ => false,
+        };
+        if !uses_map {
+            break;
+        }
+        let parent = match crate::nvse::record_value(g, root, "WNAM", "") {
+            Some(XVal::Ref(p)) if p != 0 && g.data.sig(g.unclone(FormId(p))) == Some(*b"WRLD") => FormId(p),
+            _ => break,
+        };
+        root = parent;
+    }
+
+    let [nw_x, nw_y, se_x, se_y] = g.world_map_bounds(root)?;
+    const CELL: f64 = 4096.0;
+    const MAP_SPAN: f64 = 51.0 / 64.0;
+    let mx = scale * (f64::from(pos[0]) - centre[0]) + centre[0] + offset[0];
+    let my = scale * (f64::from(pos[1]) - centre[1]) + centre[1] + offset[1];
+    let across = f64::from((se_x - nw_x + 1).max(1));
+    let down = f64::from((nw_y - se_y + 1).max(1));
+    let cx = (mx / CELL - f64::from(nw_x)) / across;
+    let cy = (f64::from(nw_y + 1) - my / CELL) / down;
+    let u = 0.5 + MAP_SPAN * (cx - 0.5);
+    let v = 0.5 + MAP_SPAN * (cy - 0.5);
+    Some((u, v))
 }
 
 /// The functions of this file; `None` for any other name.
@@ -304,13 +385,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // Lists with nothing in them here [observed: rest4.eligibleperks, pipboyradio,
         // comparenif: empty arrays; nifids.id no array].
-        "geteligibleperksex" | "getpipboyradiovoiceentrydata" | "comparenifblocks" | "getnifchildrenidsbyname" => {
+        "getpipboyradiovoiceentrydata" | "comparenifblocks" | "getnifchildrenidsbyname" => {
             XVal::Array(g.ext.new_array(fnv_script::vm::ArrayKind::List, Vec::new()))
         }
         "getnifchildrenidsbyid" => XVal::Array(0),
-        // A string map whose keys the probe did not read [observed: rest4.cover.info.doc,
-        // five keys; NVForever gives it empty].
-        "getactorcoverinfo" => XVal::Array(g.ext.new_array(fnv_script::vm::ArrayKind::StringMap, Vec::new())),
         // No form outside a SayTo [observed: rest4.sayto.*].
         "sayto_getspeakingactor" | "sayto_getquest" => XVal::Ref(0),
         "getnifstringbyid" => XVal::Str(String::new()),
@@ -328,7 +406,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             XVal::Array(g.ext.new_array(fnv_script::vm::ArrayKind::List, entries))
         }
         // The answers the original gave (§8), with what each is not known to change.
-        "getactorcoverstate" | "getweapadditionalfloat" | "hudbarsetforcehide" => XVal::Num(-1.0),
+        "getweapadditionalfloat" | "hudbarsetforcehide" => XVal::Num(-1.0),
         "getextraaccuracypenaltymult" | "setextraaccuracypenaltymult" | "removeextraaccuracypenaltymult" | "getcamerashotpath"
         | "setcamerashotpath" | "setmusictypepath" | "setmedialocationcontrolleroverride" | "clearmedialocationcontrolleroverride" => XVal::Num(1.0),
         // `casino index path`: updates the casino deck texture returned by
@@ -366,7 +444,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             XVal::Num(1.0)
         }
-        "getcurrentdialogue" | "setdismemberedlimbvelocity" | "spawntempparticle" | "getswitchnodeindex" | "setweapadditionalfloat"
+        "getswitchnodeindex" | "setweapadditionalfloat"
         | "setweapadditionalflag" | "setondamagecalcflag" | "addperkentry" | "istemporaryreference" | "getlevelupmenuunspentpoints"
         | "setlevelupmenupoints" | "getnoequipshowoff" | "setnoequipshowoff" | "getliveeffectbasetrait" | "setliveeffectmagnitudemodifier"
         | "showingoffdisable" | "showingoffenable" | "setfactioncombatreactiontemp" | "getniftypebyid"
@@ -479,40 +557,38 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getobjectiveteleportlinks" => XVal::Array(0),
         "getcollisionnodes" => XVal::Array(g.ext.new_array(fnv_script::vm::ArrayKind::List, Vec::new())),
         "getbodypartvatstarget" => XVal::Str(String::new()),
+        // `EnableImprovedRecipeMenu` (JIP LN): enables improved RecipeMenu behavior for the
+        // session and returns 0 [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu;
+        // 0 return recorded in docs/spec-notes/ext-unlisted-rest.md §9; design, #6766: off by
+        // default so vanilla RecipeMenu behavior is unchanged; no third-party DLL or source consulted].
+        "enableimprovedrecipemenu" => {
+            g.other.unlisted2.improved_recipe_menu = true;
+            XVal::Num(0.0)
+        }
         // The answers the original gave, effects not seen (§9).
         "getscriptblockdisabled" | "setscriptblockdisabled" | "calculateshotspersec" | "isattackqueued" | "getrecipemenunumsubcategories"
         | "toggledepthclear" | "togglenomovementcombat" | "togglenozposreset" | "togglenodecollision"
         | "suppressquestmessages" | "unlockrecipemenuquantity" | "setitemfilter" | "settexturetransformkey" | "clearmodelalttextures"
-        | "initrockitlauncher" | "enableimprovedrecipemenu" | "setwindspeedmult" | "swapobjectlod" | "scrollmousewheel"
+        | "initrockitlauncher" | "setwindspeedmult" | "swapobjectlod" | "scrollmousewheel"
         | "inititemfilter" | "initminimap" | "updateminimap" | "reloadcharcontroller" | "reloadcloudtextures"
         | "resetclouds" | "executescript" | "showlevelupmenuex" | "ccctaskpackageflags" | "gettranslatedpos"
         | "transformworldtolocal" => XVal::Num(0.0),
         // `ref.GetWorldMapPosMults fX fY`: returns 0 and writes the reference's normalized
         // world-map `(u, v)` (matching `WorldMap::uv`, `MAP_SPAN = 51/64`, `CELL = 4096.0`)
-        // into the two float out-vars when the reference sits in an exterior worldspace with
-        // `MNAM` map bounds; on interior references (or missing bounds), returns 0 without
-        // modifying the caller's out-vars [observed: 2026-11-25, `GSDocMitchellHouse`
-        // (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30,
+        // into the two float out-vars when the reference sits in an exterior worldspace whose
+        // map family has `MNAM` map bounds; on interior references (or missing bounds / cyclic
+        // parent chain), returns 0 without modifying the caller's out-vars [documented: GECK
+        // Wiki GetWorldMapPosMults; observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`),
+        // Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30,
         // `w6d4_13_get_world_map_pos_mults_outvars` (`p(r=0,-9.0000,-9.0000)|d(r=0,-9.0000,-9.0000)|m(r=0,0.3323,0.5636)`)
         // and `w6d4p3_13c_world_map_pos_mults_4markers` (`gs(-70992,2560->0.3323,0.5636)|nel(34322,125976->0.6682,0.1701)|srch(26319,-96652->0.6427,0.8800)|nov(22205,-32624->0.6296,0.6758)`);
-        // hypothesis: child worldspace `ONAM` map-scale/offset inheritance and worldspaces
-        // without `MNAM` bounds leave out-vars unchanged; design: clamp cell span to >= 1].
+        // hypothesis: child worldspace `PNAM` bit 2 ("Use Map Data") -> `WNAM` root `MNAM`
+        // resolution and own `ONAM`/`NAM0`/`NAM9` map transform match the Pip-Boy World Map
+        // reader (`nvf_play::pipboy::data::read::world_map`, [observed: run08 captures of
+        // MapMenu traits, 2026-11-07; documented: xEdit wbWorldMapOffset, wbWorldObjectBounds;
+        // schemas/fnv/world.json]); design: cycle guard and clamp cell span to >= 1].
         "getworldmapposmults" => {
-            let uv = subject.and_then(|r| {
-                let cell = g.cell_of(r)?;
-                let world = g.world.placed.world_of(cell)?;
-                let [nw_x, nw_y, se_x, se_y] = g.world_map_bounds(world)?;
-                let (pos, _) = g.ref_pos_rot(r)?;
-                const CELL: f64 = 4096.0;
-                const MAP_SPAN: f64 = 51.0 / 64.0;
-                let across = f64::from((se_x - nw_x + 1).max(1));
-                let down = f64::from((nw_y - se_y + 1).max(1));
-                let cx = (f64::from(pos[0]) / CELL - f64::from(nw_x)) / across;
-                let cy = (f64::from(nw_y + 1) - f64::from(pos[1]) / CELL) / down;
-                let u = 0.5 + MAP_SPAN * (cx - 0.5);
-                let v = 0.5 + MAP_SPAN * (cy - 0.5);
-                Some((u, v))
-            });
+            let uv = subject.and_then(|r| world_map_pos_mults(g, r));
             match uv {
                 Some((u, v)) => {
                     let entries = vec![

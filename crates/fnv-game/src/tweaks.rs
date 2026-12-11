@@ -750,6 +750,23 @@ pub struct Tweaks {
     /// off at `0.0` by default so unmodded vanilla crafting stays unchanged, clamped to
     /// `0.01..=1.0`, and `bRepairScalesCraftingCondition` keeps precedence when enabled].
     pub crafted_item_health_pct: f32,
+    /// Native multi-plugin `RACE` `HNAM`/`ENAM` additive union merging [design, #6768:
+    /// opt-in tweak off by default; no third-party DLL or source consulted].
+    pub merge_race_hairs_and_eyes: bool,
+    /// Share live playable `HAIR` and `EYES` records across all playable `RACE` records,
+    /// keeping each race's own entries first and deduplicating [design, #6768: opt-in
+    /// tweak off by default; no third-party DLL or source consulted].
+    pub share_playable_hairs_and_eyes: bool,
+}
+
+impl Tweaks {
+    /// Current `RACE` `HNAM`/`ENAM` merge and playable-sharing switches.
+    pub fn race_hair_eye_merge(&self) -> fnv_sim::race_merge::RaceHairEyeMerge {
+        fnv_sim::race_merge::RaceHairEyeMerge {
+            merge_overrides: self.merge_race_hairs_and_eyes,
+            share_playable: self.share_playable_hairs_and_eyes,
+        }
+    }
 }
 
 /// The factor on a vendor's repair price under the Barter Affects Repair Costs tweak:
@@ -1173,6 +1190,8 @@ impl Default for Tweaks {
             faster_sleep_wait: false,
             wasd_as_arrow_keys: false,
             crafted_item_health_pct: 0.0,
+            merge_race_hairs_and_eyes: false,
+            share_playable_hairs_and_eyes: false,
         }
     }
 }

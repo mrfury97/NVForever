@@ -5,9 +5,10 @@
 //! [observed: pp probes, the row named]; what neither settles is marked [hypothesis]. Its file functions
 //! (pReadFile, pWriteFile, pWriteFileAlt) are in `crate::mod_files`.
 //!
-//! Devkit, the plugin's text files that give forms traits, item-mod slots and akimbo sets,
-//! is not read by NVForever [decision: a separate loader, ext-pp.md §6], so the traits and
-//! akimbo functions find none and no extended slot is defined, so none can be filled.
+//! Devkit text files under `Data/Devkit/` (`.trait`, `.kit`, `.txt`) are loaded by
+//! `crate::nvse_pp_devkit` to populate extended item-mod slots and form traits when
+//! present, leaving unmodded vanilla untouched when absent (akimbo sets stay unloaded
+//! until a documented source is found; `ext-pp.md` §7).
 
 use crate::game::{Game, RunCtx};
 use crate::trace::EventKind;
@@ -78,6 +79,15 @@ pub type AxKey = (Option<FormId>, String);
 /// An AX key's entries: the key as first given and the entries (`None` a nulled one).
 pub type AxList = (String, Vec<Option<XVal>>);
 
+/// One Devkit-registered compatible item mod for an extended slot (`[hypothesis]` /
+/// `[design]`: see `docs/spec-notes/ext-pp.md` §6; `attached_model` is stored for future
+/// visual attachment).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotModEntry {
+    pub item_mod: FormId,
+    pub attached_model: Option<String>,
+}
+
 /// This plugin's state.
 #[derive(Debug, Default)]
 pub struct PpState {
@@ -94,8 +104,17 @@ pub struct PpState {
     /// slot lower case -> (slot as given, item mod). Session only [hypothesis].
     pub attached: HashMap<FormId, BTreeMap<String, (String, FormId)>>,
     /// The extended slots Devkit defines (lower case); AttachMod attaches only in these.
-    /// Empty: NVForever reads no Devkit (ext-pp.md §6).
+    /// Populated by `crate::nvse_pp_devkit` when `Data/Devkit/` files are present; empty
+    /// on unmodded vanilla.
     pub slots: std::collections::BTreeSet<String>,
+    /// Per-form extended slot compatibility lists populated by `crate::nvse_pp_devkit`:
+    /// base form -> (slot lower case -> (slot display name, compatible item mods)).
+    pub slot_mods: HashMap<FormId, BTreeMap<String, (String, Vec<SlotModEntry>)>>,
+    /// Per-form Devkit traits populated by `crate::nvse_pp_devkit`:
+    /// (base form, trait key lower case) -> ordered trait values.
+    pub traits: HashMap<(FormId, String), Vec<XVal>>,
+    /// Pre-processor `.trait` schema declarations (trait key lower case -> param types).
+    pub trait_schemas: HashMap<String, Vec<String>>,
     pub loops: Vec<CallLoop>,
     /// SetSightingNode's node and the weapon the player had then.
     pub sighting: Option<(Option<FormId>, String)>,
@@ -586,8 +605,8 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             }
             let lower = slot.trim().to_lowercase();
             // A slot name Devkit does not define attaches nothing and gives 0 [observed: pp
-            // probe attach, "nvfslot"]; NVForever reads no Devkit (§6), so `slots` stays
-            // empty outside tests until a loader fills it.
+            // probe attach, "nvfslot"]; `slots` is populated by `crate::nvse_pp_devkit`
+            // when `Data/Devkit/` files exist and stays empty on unmodded vanilla (§6).
             if !g.pp.slots.contains(&lower) {
                 return Some(Ok(zero));
             }
@@ -633,18 +652,32 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getallmodsinslot" | "getallslotmods" => {
             let Some(object) = form(args, 0) else { return Some(Ok(slot_map(g, Vec::new()))) };
             let want = text(args, 1).to_lowercase();
+            let base = g.unclone(g.pp_base(object));
             let mut slots: Vec<(String, FormId)> = (1..=3u8).filter_map(|s| g.pp_vanilla_mod(object, s).map(|m| (s.to_string(), m))).collect();
+            if let Some(devkit_slots) = g.pp.slot_mods.get(&base) {
+                for (display, entries) in devkit_slots.values() {
+                    for e in entries {
+                        if !slots.iter().any(|(s, m)| s.eq_ignore_ascii_case(display) && *m == e.item_mod) {
+                            slots.push((display.clone(), e.item_mod));
+                        }
+                    }
+                }
+            }
             if let Some(m) = g.pp.attached.get(&object) {
-                slots.extend(m.values().cloned());
+                for (display, item_mod) in m.values() {
+                    if !slots.iter().any(|(s, im)| s.eq_ignore_ascii_case(display) && *im == *item_mod) {
+                        slots.push((display.clone(), *item_mod));
+                    }
+                }
             }
             slots.retain(|(s, _)| want.is_empty() || s.to_lowercase() == want);
             slot_map(g, slots)
         }
-        // `object [checkVanillaMods]`: the object has a mod in an extended slot
-        // [documented: HasExtendedMods; hypothesis: "uses the extended mod system" read as
-        // having an extended mod], or, with the flag, vanilla mods: the 10mm pistol's base
-        // form, with no extended mod and its three WMI slots filled, gives 0 without the
-        // flag and 1 with it [observed: pp probes hasext.pistol, hasext.pistol.vanilla].
+        // `object [checkVanillaMods]`: the object has a mod attached in an extended slot
+        // (not merely Devkit slot definitions on its base form), or, with the flag,
+        // vanilla mods: the 10mm pistol's base form, with no extended mod and its three
+        // WMI slots filled, gives 0 without the flag and 1 with it [observed: pp probes
+        // hasext.pistol, hasext.pistol.vanilla].
         "hasextendedmods" => {
             let Some(object) = form(args, 0) else { return Some(Ok(zero)) };
             let ext = g.pp.attached.get(&object).is_some_and(|m| !m.is_empty());
@@ -677,20 +710,56 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.pp.mod_handlers.push(h);
             zero
         }
-        // Akimbo sets come from Devkit files [decision: not read, ext-pp.md §6]: no form
-        // is one.
+        // Akimbo sets are not yet loaded from Devkit until a documented source for akimbo
+        // set syntax is found (ext-pp.md §6–§7): keep "no Devkit" behavior (0, no forms).
         "isakimboform" | "hasakimboset" => zero,
         // `akimbo left right` (the last two written) [documented: GetAkimboWeaponsAlt]:
-        // none.
+        // none until akimbo set loading is implemented (ext-pp.md §7).
         "getakimboweaponsalt" => {
             let entries = (0..3).map(|i| (XKey::Num(f64::from(i)), if i == 0 { XVal::Num(0.0) } else { XVal::Ref(0) })).collect();
             XVal::Array(g.ext.new_array(ArrayKind::List, entries))
         }
-        // Form traits come from Devkit files too [decision: ext-pp.md §6]: none exists, so
-        // its type is −1 [documented: GetFormTraitType, "Trait does not exist"], its size
-        // 0 and its value 0 [hypothesis].
-        "getformtrait" | "getformtraitsize" | "hasformtrait" => zero,
-        "getformtraittype" => XVal::Num(-1.0),
+        // Form traits populated by `crate::nvse_pp_devkit` (see docs/spec-notes/ext-pp.md §6).
+        // Both `(form, key)` (index 0) and `(index, form, key)` argument orders are accepted
+        // [design]; `GetFormTrait`'s `linkedForm`, `linkedKey`, and `Priority` parameters
+        // are currently ignored [design].
+        "getformtrait" | "getformtraittype" | "hasformtrait" => {
+            let (idx, parent, key) = match (args.first(), args.get(1), args.get(2)) {
+                (Some(XVal::Ref(_)), _, _) => (Some(0usize), form(args, 0), text(args, 1)),
+                _ => (num(args, 0).and_then(|n| usize::try_from(n as i64).ok()), form(args, 1), text(args, 2)),
+            };
+            let entry = parent.and_then(|p| {
+                let base = g.unclone(g.pp_base(p));
+                let list = g.pp.traits.get(&(base, key.to_ascii_lowercase()))?;
+                idx.and_then(|i| list.get(i))
+            });
+            match name {
+                "hasformtrait" => yes(entry.is_some()),
+                "getformtrait" => entry.cloned().unwrap_or(zero),
+                // -1 [documented: "Trait does not exist"]; 0 number, 1 form, 2 string,
+                // 3 array [hypothesis: same numbering as AX_GetType].
+                _ => XVal::Num(match entry {
+                    None => -1.0,
+                    Some(XVal::Num(_)) => 0.0,
+                    Some(XVal::Ref(_)) => 1.0,
+                    Some(XVal::Str(_)) => 2.0,
+                    Some(XVal::Array(_)) => 3.0,
+                }),
+            }
+        }
+        "getformtraitsize" => {
+            let (parent, key) = match args.first() {
+                Some(XVal::Ref(_)) => (form(args, 0), text(args, 1)),
+                _ => (form(args, 1), text(args, 2)),
+            };
+            let len = parent
+                .and_then(|p| {
+                    let base = g.unclone(g.pp_base(p));
+                    g.pp.traits.get(&(base, key.to_ascii_lowercase()))
+                })
+                .map_or(0, Vec::len);
+            XVal::Num(len as f64)
+        }
         // ---- the player and the weapons ----
         // [documented: IsThirdPerson] the camera the engine tells (`Game::set_first_person`).
         "isthirdperson" => yes(!g.senses.first_person),

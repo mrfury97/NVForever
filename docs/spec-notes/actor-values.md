@@ -28,8 +28,20 @@ An actor value is a base value and three pools added to it [documented: ActorVal
 | Base | the record or a formula (§2 to §5); `SetActorValue` puts a number in its place | `GetBaseActorValue` |
 | Permanent modifier | `ModActorValue`; `ForceActorValue` moves it so the current value is the number asked for; skill books; for the player, abilities without conditions | `GetPermanentActorValue` = base + this |
 | Temporary modifier | active effects and worn enchantments ("Value Modifier" effects with Recover) | `GetActorValue` (aid-items.md §3) |
-| Damage | `DamageActorValue`, `RestoreActorValue` (never past zero); combat's health and limb damage; effects without Recover | `GetActorValue` = base + both modifiers − damage |
+| Damage | `DamageActorValue`, `RestoreActorValue` (never past zero); combat's health and limb damage; effects without Recover | `GetActorValue` = base + both modifiers − damage (or + damage for growing meters below) |
 
+- **Growing actor values** (`RadiationRads` 54, `Dehydration` 73, `Hunger` 74,
+  `SleepDeprivation` 75; issue #4375): `DamageActorValue`, `RestoreActorValue`, Hardcore
+  need ticks, ambient radiation ticks, aid deltas, and `.fos` AV3 growing meters all
+  route through the damage pool (`av_damage`, clamped at `>= 0`) rather than shifting the
+  base, and actor-value readers add `+ damage` so `GetBaseActorValue` remains `0` while
+  natural rads/needs accumulate [observed: vanilla `.fos` AV3 stores natural growing
+  rads/needs meters in the damage pool, save-files.md; hypothesis: unclamped
+  `GetAVDamage` sign and mixed `SetAV` + `DamageAV` interactions on growing meters].
+  `Game::restore` preserves `actor_values` base overrides untouched (for `SetActorValue`
+  and `.fos` AV2 imports), while `RestoreActorValue` and negative aid/need deltas drain
+  `av_damage` first and only reduce a non-zero `base` toward `0` once `av_damage` is
+  empty so older pre-fix saves still drain cleanly [design].
 - `DamageActorValue` on Health at 0 or less kills, or knocks out an essential actor
   [hypothesis: unconscious.md §2.2].
 - NVForever keeps the base override, the permanent modifier, the temporary modifier and
@@ -171,7 +183,7 @@ Settings]. A tagged skill gains `fAVDTagSkillBonus` (15) [documented].
 | 12 | Action Points | `fAVDActionPointsBase` (65) + `fAVDActionPointsMult` (3) × Agility | names [documented: Settings]; values [observed: masters]; the form [hypothesis] |
 | 13 | Carry Weight | `fAVDCarryWeightsBase` (150) + `fAVDCarryWeightMult` (10) × Strength | [observed in game: 200 at Strength 5, 160 at Strength 1, simulation.md §3] |
 | 14 | Critical Chance | `fAVDCritLuckBase` (0) + `fAVDCritLuckMult` (1) × Luck | [documented: Critical Hit Chance Formula] |
-| 15 | Heal Rate | 0 | [hypothesis]; the masters hold `fAVDHealRateEndurance6Bonus` to `…10Bonus` (5, 5, 5, 10, 10) [observed], unread |
+| 15 | Heal Rate | `fAVDHealRateBase` (0) + `fAVDHealRateEndurance<6..10>Bonus` (0 for END 1–5; 5 for END 6–8; 10 for END 9–10) | values [observed: `FalloutNV.esm` holds `fAVDHealRateEndurance6Bonus` to `…10Bonus` (5, 5, 5, 10, 10)]; `fAVDHealRateBase` [documented: Complete_List_of_GameSettings]; the form [hypothesis] |
 | 16 | Health | the maximum health of combat-rules.md §9 | as there |
 | 17 | Melee Damage | `fAVDMeleeDamageStrengthMult` (0.5) × (`fAVDMeleeDamageStrengthOffset` (0) + Strength) | [documented: Weapon Damage Formula] |
 | 56 | Unarmed Damage | `fAVDUnarmedDamageBase` (0.5) + `fAVDUnarmedDamageMult` (0.05) × Unarmed | [documented: Weapon Damage Formula] |

@@ -424,8 +424,15 @@ impl Game<'_> {
         }
         // A card joins the collection as its script's AddCardToPlayer does on the host;
         // it is not left in the inventory.
+        // What is taken here is recorded with the quest and stage that gave it, for the
+        // guest's own save to give back unless it claimed that stage
+        // (`crate::coop_story::HandOut`, `Game::coop_story_to_undo`).
+        let record = |story: &mut crate::coop_story::CoopStory, item: FormId, count: i32, kind: crate::coop_story::HandOutKind| {
+            story.record_hand_out(crate::coop_story::HandOut { item, count, kind, quest: gift.quest, stage: gift.stage });
+        };
         if kind == Some(ItemKind::Note) {
             self.file_note(item);
+            record(&mut self.coop_story, item, 1, crate::coop_story::HandOutKind::Note);
             tracing::info!("co-op: the host's hand-out: note {item} filed with this player's notes");
             return Ok(1);
         }
@@ -434,6 +441,7 @@ impl Game<'_> {
             for _ in 0..n {
                 crate::caravan::add_card(self, item);
             }
+            record(&mut self.coop_story, item, n, crate::coop_story::HandOutKind::Card);
             tracing::info!("co-op: the host's hand-out: Caravan card {item} x{n} to this player's cards ({} now)", self.player.caravan.cards.len());
             return Ok(n);
         }
@@ -442,6 +450,7 @@ impl Game<'_> {
         let n = if matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)) { 1 } else { count.max(1) };
         let added = self.world.add_item(FormId::PLAYER_REF, item, n).map_err(|e| e.to_string())?;
         for (item, count) in added {
+            record(&mut self.coop_story, item, count, crate::coop_story::HandOutKind::Item);
             self.emit(crate::trace::EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, silent: false });
         }
         if let Some(c) = held_in {

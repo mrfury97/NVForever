@@ -156,6 +156,12 @@ work in New Vegas.
 - **Room edges must meet exactly.** Gaps or overlaps between rooms render wrongly;
   portals that are too small or not flush with their rooms make the level vanish at some
   angles [documented: Optimization].
+  The data has overlaps all the same [observed: `fnvtool esm decode`, 2026-12-08]: in
+  RocketLabBasement (0x0007EA61) the catwalk's room 0x000CD148 (z 8364 ± 276) reaches
+  down into the hall's 0x0008D54B (z 7940 ± 420) for y -2855 to -2372, and the catwalk
+  has no portal to the hall. NVForever takes a camera in several boxes to be in all of
+  them, each seen whole with its portals followed [design, #6938; how the original picks
+  a room there is not known].
 - **Moving objects keep their room.** An object belongs to the room it was placed in.
   While Havok moves it, it is drawn regardless; once it comes to rest it is drawn again
   only with its original room, even if it now lies in another one, where it is then

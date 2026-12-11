@@ -87,6 +87,59 @@ pub const CLIP_SECONDS: f32 = 0.733_333_3;
 /// Where the clip is held while the Pip-Boy is up: its `Hit` key [observed: 0.3333 s].
 pub const HOLD_SECONDS: f32 = 0.333_333_3;
 
+/// Minimum raise or lower phase duration, seconds (guards against divide-by-zero or
+/// stalled transitions on malformed zero-length `.kf` replacers) [design, #6756].
+pub const MIN_PHASE_SECONDS: f32 = 0.01;
+
+/// Authored raise/lower durations (seconds) of the loaded `pipboy.kf` / `pipboyfemale.kf`
+/// clip. Defaults to the vanilla clip (`HOLD_SECONDS` raise, `CLIP_SECONDS - HOLD_SECONDS`
+/// lower) so stock behavior is unchanged; faster or slower `.kf` replacers scale
+/// [`PipBoy::advance`] so raise and lower finish in the clip's authored wall-clock time
+/// [design, #6756].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PipBoyTiming {
+    pub raise_seconds: f32,
+    pub lower_seconds: f32,
+}
+
+impl Default for PipBoyTiming {
+    fn default() -> Self {
+        Self {
+            raise_seconds: HOLD_SECONDS,
+            lower_seconds: CLIP_SECONDS - HOLD_SECONDS,
+        }
+    }
+}
+
+impl PipBoyTiming {
+    /// Derive raise/lower wall-clock durations from a clip's `start`, `stop`, and optional
+    /// `Hit` text-key time. Falls back to vanilla [`Self::default`] when the clip has a
+    /// non-positive or non-finite span, and clamps positive phases to [`MIN_PHASE_SECONDS`].
+    pub fn from_clip(start: f32, stop: f32, hit: Option<f32>) -> Self {
+        if !start.is_finite() || !stop.is_finite() || stop <= start {
+            return Self::default();
+        }
+        let span = stop - start;
+        let hit_t = hit
+            .filter(|h| h.is_finite() && *h > start && *h < stop)
+            .unwrap_or(start + span * (HOLD_SECONDS / CLIP_SECONDS));
+        Self {
+            raise_seconds: (hit_t - start).max(MIN_PHASE_SECONDS),
+            lower_seconds: (stop - hit_t).max(MIN_PHASE_SECONDS),
+        }
+    }
+
+    /// Speed multiplier applied to `dt` while advancing [`PipBoy::clip_time`] in `0..HOLD_SECONDS`.
+    pub fn raise_rate(self) -> f32 {
+        HOLD_SECONDS / self.raise_seconds.max(MIN_PHASE_SECONDS)
+    }
+
+    /// Speed multiplier applied to `dt` while advancing [`PipBoy::clip_time`] in `HOLD_SECONDS..CLIP_SECONDS`.
+    pub fn lower_rate(self) -> f32 {
+        (CLIP_SECONDS - HOLD_SECONDS) / self.lower_seconds.max(MIN_PHASE_SECONDS)
+    }
+}
+
 /// The raise clip [observed: archive file list].
 pub const RAISE_CLIP: &str = "meshes\\characters\\_1stperson\\locomotion\\male\\pipboy.kf";
 
@@ -292,6 +345,8 @@ pub struct PipBoy {
     /// Seconds into the clip: from 0 coming up to [`HOLD_SECONDS`], held there while up,
     /// on to [`CLIP_SECONDS`] going down.
     pub clip_time: f32,
+    /// Authored raise/lower durations of the loaded `pipboy.kf` / `pipboyfemale.kf` clip.
+    pub timing: PipBoyTiming,
     /// Owned direct arm preview: rendered on the real rig, without menu input.
     manual_pose: bool,
     pub page: Page,
@@ -392,16 +447,18 @@ impl PipBoy {
         if self.warming.is_some() || self.manual_pose {
             return false;
         }
+        let raise_dt = dt * self.timing.raise_rate();
+        let lower_dt = dt * self.timing.lower_rate();
         match self.phase {
             Phase::Raising => {
-                self.clip_time = (self.clip_time + dt).min(self.hold());
+                self.clip_time = (self.clip_time + raise_dt).min(self.hold());
                 if self.clip_time >= self.hold() {
                     self.phase = Phase::Up;
                     return true;
                 }
             }
             Phase::Lowering => {
-                self.clip_time = (self.clip_time + dt).min(CLIP_SECONDS);
+                self.clip_time = (self.clip_time + lower_dt).min(CLIP_SECONDS);
                 if self.clip_time >= CLIP_SECONDS {
                     self.phase = Phase::Down;
                     self.clip_time = 0.0;
@@ -409,7 +466,7 @@ impl PipBoy {
                 }
             }
             // The live Pip-Boy made the full one (Tab): on up to the full hold.
-            Phase::Up if self.clip_time < self.hold() => self.clip_time = (self.clip_time + dt).min(self.hold()),
+            Phase::Up if self.clip_time < self.hold() => self.clip_time = (self.clip_time + raise_dt).min(self.hold()),
             Phase::Down | Phase::Up => {}
         }
         false
@@ -611,6 +668,7 @@ impl Plugin for PipBoyPlugin {
             .add_message::<data::SummonCompanions>()
             .add_systems(Update, data::summon_companions.in_set(crate::PlaySet::Sync))
             .add_message::<data::travel::FastTravelGo>()
+            .add_message::<data::travel::FastTravelConfirmed>()
             .init_resource::<data::travel::Pending>()
             .init_resource::<data::travel::WeatherHold>()
             .init_resource::<data::WaveScope>()
@@ -621,6 +679,7 @@ impl Plugin for PipBoyPlugin {
             // The scripts' requests in the frame they were made, before the menus act on
             // them: unordered, it could run before the scripts and act a frame late (#6113).
             .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).before(crate::menu::MenuSystems))
+            .add_systems(Update, sync_pipboy_lowering_before_scripts.before(crate::script::run_scripts).in_set(PlaySet::Scripts))
             .add_systems(Update, hotkey_panel::controller.before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
             .add_systems(
                 Update,
@@ -645,7 +704,7 @@ impl Plugin for PipBoyPlugin {
                     (stats::draw, items::draw, data::draw),
                     (hotkey_panel::draw_over_tiles, data::trace_over_tiles, data::popup_over_tiles, data::wave_moves).chain(),
                     stats::use_hints,
-                    (data::travel::answer, data::travel::go, data::travel::depart),
+                    data::travel::systems(),
                     (frame::hover_boxes, sounds::play),
                 )
                     .chain()
@@ -701,7 +760,7 @@ pub(crate) fn takes_keys(script: Option<Res<crate::script::ScriptState>>, tiles:
 /// The rule of [`takes_keys`], by the scripts' open menu and the tiles' state: a box over the
 /// Pip-Boy holds its keys. Also read by the STATS page's own keys (`stats::prepare`).
 pub(crate) fn box_holds_keys(game: Option<&fnv_game::Game<'_>>, tiles: Option<&crate::tiles::stats_menu::StatsTiles>) -> bool {
-    game.is_some_and(|g| g.menu == Some(menus::TUTORIAL) || g.pipboy_under_message().is_some())
+    game.is_some_and(|g| matches!(g.menu, Some(menus::TUTORIAL | menus::BOOK)) || g.pipboy_under_message().is_some())
         || tiles.is_some_and(|t| t.modal)
 }
 
@@ -722,15 +781,29 @@ pub fn menu_code(page: Page, repairing: bool, modding: bool) -> u16 {
 /// While the Pip-Boy is up, the scripts' open menu is its page's code ([`menu_code`];
 /// it opens as the inventory, 1002, `crate::script::engine_menu_opened`). Logged:
 /// `pipboy: menu code <code>`.
-fn report_menu(pip: Res<PipBoy>, repair: Res<repair::PipRepair>, modding: Res<item_mod::PipItemMod>, script: Option<ResMut<crate::script::ScriptState>>) {
+fn report_menu(
+    pip: Res<PipBoy>,
+    repair: Res<repair::PipRepair>,
+    modding: Res<item_mod::PipItemMod>,
+    mut sim: Option<ResMut<crate::sim::SimState>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+) {
     if !pip.opening() || pip.live {
         return;
     }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), false);
     let code = menu_code(pip.page, repair.is_open(), modding.is_open());
-    if rt.game.menu != Some(code) && rt.game.set_pipboy_menu(code) {
-        info!("pipboy: menu code {code}");
+    if rt.game.menu != Some(code) {
+        let changed = match sim.as_deref_mut() {
+            Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.set_pipboy_menu(code)),
+            None => rt.game.set_pipboy_menu(code),
+        };
+        if changed {
+            info!("pipboy: menu code {code}");
+        }
     }
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), true);
 }
 
 /// The `GetPipBoyMode` transition override for the current Pip-Boy animation phase:
@@ -773,6 +846,30 @@ pub fn pipboy_mode(pip: &PipBoy) -> Option<u8> {
 fn sync_pipboy_mode(pip: Res<PipBoy>, script: Option<ResMut<crate::script::ScriptState>>) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     rt.game.ui.pipboy_mode = pipboy_mode(&pip);
+}
+
+/// Bridge the one-frame gap between `OnExit(PlayState::Menu)` (`close_menu`, which clears
+/// `ActiveMenu` before `Update`) and `PlaySet::Ui` (`follow_menu`, which calls `pip.lower()`):
+/// when the device Pip-Boy is still `Phase::Raising` or `Phase::Up` after the inventory menu
+/// closed, publish `GetPipBoyMode == 4` before `PlaySet::Scripts::run_scripts` so scripts
+/// waiting on `!menumode && !GetPipBoyMode` do not observe a spurious 1-frame `0` dip before
+/// the lowering animation begins [design].
+fn sync_pipboy_lowering_before_scripts(
+    pip: Res<PipBoy>,
+    active: Option<Res<ActiveMenu>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+) {
+    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    let inventory_open = active.as_deref().and_then(|a| a.0.as_ref()).is_some_and(|m| m.mode == Mode::Inventory);
+    if !inventory_open
+        && pip.frame == Frame::Device
+        && !pip.manual_pose
+        && !pip.live
+        && !pip.warming.as_ref().is_some_and(|w| w.covered)
+        && matches!(pip.phase, Phase::Raising | Phase::Up)
+    {
+        rt.game.ui.pipboy_mode = Some(4);
+    }
 }
 
 #[cfg(test)]
@@ -1595,6 +1692,201 @@ mod tests {
     }
 
     #[test]
+    fn item_mod_menu_open_handler_sees_target_weapon_ref_and_live_world() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::inventory::Extra;
+        use fnv_sim::FormId;
+
+        const TEST_WEAPON: FormId = FormId(0x0000_434F);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let files = fnv_ui::MemSource::default().with(
+                "menus/hud.xml",
+                r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class><_OpenRef>0</_OpenRef><_OpenStr>-1</_OpenStr><_OpenMods>-1</_OpenMods><_CloseRef>0</_CloseRef></menu>"#,
+            );
+            fnv_game::ui_loading::load(&mut rt.game, Box::new(files), ["menus/hud.xml".to_owned()]);
+            rt.game.run_query(
+                &format!(
+                    r#"Begin Function {{}}
+                        SetWeaponRequiredStrength 3 {id:#x}
+                        SetOnMenuOpenEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_OpenRef" (IsFormValid rWeap)
+                            SetUIFloat "HUDMainMenu/_OpenStr" (rWeap.GetWeaponRequiredStrength)
+                            SetUIFloat "HUDMainMenu/_OpenMods" (rWeap.GetWeaponRefModFlags)
+                        End) 1 1061
+                        SetOnMenuCloseEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_CloseRef" (IsFormValid rWeap)
+                        End) 1 1061
+                    End"#,
+                    id = TEST_WEAPON.0
+                ),
+                RunCtx::default(),
+            ).unwrap();
+            rt.game.open_menu(menus::INVENTORY);
+        }
+
+        let mut weapon = crate::sim::test_world::item_base(TEST_WEAPON.0);
+        if let fnv_sim::forms::BaseData::Item(item) = &mut weapon.data {
+            item.kind = fnv_sim::forms::ItemKind::Weapon;
+        }
+        let mut sim = crate::sim::test_world::sim(vec![weapon], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, TEST_WEAPON, 1).unwrap();
+        assert!(sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().set_mods_one(TEST_WEAPON, Extra::default(), 5));
+
+        let mut world = World::new();
+        world.insert_resource(sim);
+        world.insert_resource(script);
+        world.insert_resource(repair::PipRepair::default());
+        world.insert_resource(item_mod::PipItemMod(Some(item_mod::Session {
+            offer: item_mod::Offer {
+                item: TEST_WEAPON,
+                extra: Extra { mods: 5, ..Extra::default() },
+                name: "Test Sidearm +".into(),
+                icon: None,
+                choices: Vec::new(),
+            },
+            first: 0,
+            selected: 0,
+        })));
+        world.insert_resource(PipBoy { page: Page::Items, phase: Phase::Up, ..default() });
+
+        // Opening ItemModMenu (1061) must publish the target weapon ref and swap the live world
+        // BEFORE OnMenuOpen(1061) fires, even when publish_menu_picks has not run yet.
+        world.run_system_once(report_menu).unwrap();
+        {
+            let rt = world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::ITEM_MOD));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenRef"), Some(1.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenStr"), Some(3.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenMods"), Some(5.0));
+        }
+        // Verify with_world restored SimState::world cleanly after the handler ran.
+        assert_eq!(world.resource_mut::<crate::sim::SimState>().world.item_count(FormId::PLAYER_REF, TEST_WEAPON), Ok(1));
+
+        // Closing ItemModMenu must let OnMenuClose(1061) still read GetMenuTargetRef 1061,
+        // then clear the closed menu's picks afterwards.
+        world.resource_mut::<item_mod::PipItemMod>().0 = None;
+        world.run_system_once(report_menu).unwrap();
+        {
+            let mut state = world.resource_mut::<crate::script::ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::INVENTORY));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_CloseRef"), Some(1.0));
+            assert_eq!(
+                rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1061)\nEnd", RunCtx::default()).unwrap(),
+                XVal::Ref(0)
+            );
+        }
+    }
+
+    #[test]
+    fn repair_menu_open_and_close_handlers_see_target_and_selected_part_refs() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::inventory::Extra;
+        use fnv_sim::FormId;
+
+        const TARGET_ITEM: FormId = FormId(0x0000_5101);
+        const PART_ITEM: FormId = FormId(0x0000_5102);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let files = fnv_ui::MemSource::default().with(
+                "menus/hud.xml",
+                r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class><_OpenTarget>0</_OpenTarget><_OpenSelected>0</_OpenSelected><_CloseTarget>0</_CloseTarget></menu>"#,
+            );
+            fnv_game::ui_loading::load(&mut rt.game, Box::new(files), ["menus/hud.xml".to_owned()]);
+            rt.game.run_query(
+                r#"Begin Function {}
+                    SetOnMenuOpenEventHandler (Begin Function {int menu}
+                        ref rTarget
+                        ref rSelected
+                        rTarget = GetMenuTargetRef 1035
+                        rSelected = GetSelectedItemRef
+                        SetUIFloat "HUDMainMenu/_OpenTarget" (IsFormValid rTarget)
+                        SetUIFloat "HUDMainMenu/_OpenSelected" (IsFormValid rSelected)
+                    End) 1 1035
+                    SetOnMenuCloseEventHandler (Begin Function {int menu}
+                        ref rTarget
+                        rTarget = GetMenuTargetRef 1035
+                        SetUIFloat "HUDMainMenu/_CloseTarget" (IsFormValid rTarget)
+                    End) 1 1035
+                End"#,
+                RunCtx::default(),
+            ).unwrap();
+            rt.game.open_menu(menus::INVENTORY);
+        }
+
+        let target_base = crate::sim::test_world::item_base(TARGET_ITEM.0);
+        let part_base = crate::sim::test_world::item_base(PART_ITEM.0);
+        let mut sim = crate::sim::test_world::sim(vec![target_base, part_base], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, TARGET_ITEM, 1).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, PART_ITEM, 1).unwrap();
+
+        let mut world = World::new();
+        world.insert_resource(sim);
+        world.insert_resource(script);
+        world.insert_resource(item_mod::PipItemMod::default());
+        world.insert_resource(repair::PipRepair(Some(repair::Session {
+            offer: repair::Offer {
+                item: TARGET_ITEM,
+                extra: Extra::default(),
+                name: "Test Gear".into(),
+                gear: fnv_game::repair::Gear::Weapon,
+                condition: 0.5,
+                icon: None,
+                parts: vec![repair::Part {
+                    item: PART_ITEM,
+                    extra: Extra::default(),
+                    name: "Test Spare".into(),
+                    condition: 0.6,
+                    kit: false,
+                }],
+            },
+            skill: 50.0,
+            settings: fnv_game::repair::MergeSettings::default(),
+            first: 0,
+            selected: 1,
+            preview: false,
+        })));
+        world.insert_resource(PipBoy { page: Page::Items, phase: Phase::Up, ..default() });
+
+        world.run_system_once(report_menu).unwrap();
+        {
+            let rt = world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::REPAIR));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenTarget"), Some(1.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenSelected"), Some(1.0));
+        }
+        {
+            let mut sim = world.resource_mut::<crate::sim::SimState>();
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, TARGET_ITEM), Ok(1));
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, PART_ITEM), Ok(1));
+        }
+
+        world.resource_mut::<repair::PipRepair>().0 = None;
+        world.run_system_once(report_menu).unwrap();
+        {
+            let mut state = world.resource_mut::<crate::script::ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::INVENTORY));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_CloseTarget"), Some(1.0));
+            assert_eq!(
+                rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1035)\nEnd", RunCtx::default()).unwrap(),
+                XVal::Ref(0)
+            );
+        }
+    }
+
+    #[test]
     fn the_screen_camera_stops_after_a_hidden_warm() {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
@@ -1693,6 +1985,53 @@ mod tests {
         p.lower();
         assert!(p.advance(1.0));
         assert_eq!((p.phase, p.clip_time), (Phase::Down, 0.0));
+    }
+
+    #[test]
+    fn custom_pipboy_clip_timing_scales_raise_and_lower_speed() {
+        // Default timing matches vanilla 0.3333 s raise / 0.4000 s lower.
+        let vanilla = PipBoyTiming::default();
+        assert!((vanilla.raise_rate() - 1.0).abs() < 1e-6);
+        assert!((vanilla.lower_rate() - 1.0).abs() < 1e-6);
+
+        // 3x faster custom clip: stop = 0.244444 s, Hit = 0.111111 s.
+        let fast = PipBoyTiming::from_clip(0.0, CLIP_SECONDS / 3.0, Some(HOLD_SECONDS / 3.0));
+        assert!((fast.raise_rate() - 3.0).abs() < 1e-4);
+        assert!((fast.lower_rate() - 3.0).abs() < 1e-4);
+
+        let mut p = PipBoy { timing: fast, ..Default::default() };
+        p.raise();
+        assert!(!p.advance(0.05));
+        assert_eq!(p.phase, Phase::Raising);
+        // Finishes raise in ~0.111 s (well under vanilla 0.333 s).
+        assert!(p.advance(0.07));
+        assert_eq!((p.phase, p.clip_time), (Phase::Up, HOLD_SECONDS));
+
+        p.lower();
+        assert!(!p.advance(0.06));
+        assert_eq!(p.phase, Phase::Lowering);
+        // Finishes lower in ~0.133 s (well under vanilla 0.400 s).
+        assert!(p.advance(0.08));
+        assert_eq!((p.phase, p.clip_time), (Phase::Down, 0.0));
+    }
+
+    #[test]
+    fn malformed_and_tiny_pipboy_clip_timings_are_clamped_safely() {
+        // Zero / reversed / non-finite spans fall back to vanilla defaults without NaN or div-by-zero.
+        assert_eq!(PipBoyTiming::from_clip(0.0, 0.0, None), PipBoyTiming::default());
+        assert_eq!(PipBoyTiming::from_clip(1.0, 0.5, Some(0.2)), PipBoyTiming::default());
+        assert_eq!(PipBoyTiming::from_clip(0.0, f32::NAN, None), PipBoyTiming::default());
+
+        // Very tiny positive clips clamp to MIN_PHASE_SECONDS and stay finite.
+        let tiny = PipBoyTiming::from_clip(0.0, 0.002, Some(0.001));
+        assert_eq!(tiny.raise_seconds, MIN_PHASE_SECONDS);
+        assert_eq!(tiny.lower_seconds, MIN_PHASE_SECONDS);
+        assert!(tiny.raise_rate().is_finite() && tiny.lower_rate().is_finite());
+
+        // Missing or out-of-range Hit falls back to the vanilla split ratio of the clip.
+        let no_hit = PipBoyTiming::from_clip(0.0, CLIP_SECONDS / 2.0, None);
+        assert!((no_hit.raise_seconds - HOLD_SECONDS / 2.0).abs() < 1e-5);
+        assert!((no_hit.lower_seconds - (CLIP_SECONDS - HOLD_SECONDS) / 2.0).abs() < 1e-5);
     }
 
     /// Under `--menu-pause original` the inventory stops the virtual clock: the Pip-Boy

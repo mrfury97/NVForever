@@ -411,10 +411,15 @@ Rules (`crates/fnv-game/src/perks.rs`) [hypothesis unless said]:
 - The owner tab's conditions are evaluated with the owner as subject; an entry with
   conditions on another tab is not applied (no aid entry point of the masters has any).
 - Modify Positive Chem Duration lengthens the beneficial effects (neither Hostile nor
-  Detrimental) with a duration of an item whose equip type is Chems, not the usage
-  monitor [hypothesis: Chemist's "any chems you take last twice as long"; the wiki says
-  "any ingestible"]. The Stealth Boy's equip type is Chems [observed], so Chemist doubles
-  it here.
+  Detrimental) with a duration (`> 0`) of an item whose equip type is Chems (`ETYP 10`) or
+  Stimpak (`ETYP 11`, Hardcore Stimpak heal-over-time), not Food/Alcohol or the usage
+  monitor [documented: GECK wiki Entry Point, "Modify Positive Chem Duration"; observed
+  2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30
+  (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated staging,
+  committed probe `w6d7p2_14_chemist_durations_fixed` in
+  `tools/capture/nvse/catalogs/wave6d7_chemist_stimpak.json`:
+  `PROBE|w6d7p2_14_chemist_durations_fixed|buf(240.0->480.0)|beer(240.0->240.0)|steak(15.0->15.0)|sb(120.0->240.0)|hcStim(6.0->12.0)`].
+  The Stealth Boy's equip type is Chems [observed], so Chemist doubles it here.
 - Modify Radiation Consumed multiplies the rads an ingestible's effects give, any
   ingestible [documented: "Modifies the radiation from ingestibles"].
 - The other entry points are read where their systems are (combat, VATS, locks, weight,
@@ -650,7 +655,14 @@ An aid item's EFFECTS card (pipboy.md §5) is what using it would do to the play
 - With the item's potency (§4) [hypothesis: the original's Stimpak shows "HP +40" on the
   owner's screenshot, its record's instant effect 30, which fits a Medicine potency near
   1.33].
-- Without the scripts' game the record's effects are listed as before (no conditions).
+- A value that grows (rads, Hardcore's dehydration, hunger and sleep deprivation, §3) is
+  written the way it moves: a "Damage Rads" item reads `+`, a "Restore Rads" item `-`
+  (`fnv_game::aid::written_minus`), and the rads figure carries the perks' Modify
+  Radiation Consumed as the use does (§10) [design: the card says what the value will
+  do; a player read the earlier "Rads -10" on a Nuka-Cola as rads taken away, report
+  R-8E5EREHW, #6599; hypothesis: the original's card is not captured for these].
+- Without the scripts' game the record's effects are listed as before (no conditions),
+  with the same signs.
 
 ### Wave 6D-7 Confirmed Aid & Hardcore Observations (2026-11-25)
 - **Potency rounding and detrimental effect exclusion** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_13_aid_potency_rounding_detrimental_and_dual_flag`]: Stimpak Medicine scaling floors each effect (`stim(m33=58.00,m100=90.00,bh=95.00)`); `Beer` at Survival `100` scales beneficial STR/CHA to `+3` while leaving detrimental INT at `-1.00` (`beerSrv100(dS=3.00,dC=3.00,dI=-1.00)`).

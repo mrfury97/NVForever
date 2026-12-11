@@ -20,10 +20,157 @@ use eframe::egui::{self, Align2, RichText, ScrollArea};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
-const LOOSE: &[&str] = &[
-    "meshes", "textures", "sound", "music", "video", "menus", "interface", "scripts", "facegen", "shaders", "lodsettings", "trees", "materials", "distantlod", "lsdata", "nvse", "config", "uio", "plugins",
-];
+/// How far an install running off the UI thread is, and its Stop button (#5396). The thread
+/// that unpacks or copies sets one with [`with_progress`]; the code below adds to it and checks
+/// `stop` between entries, files and 1 MiB pieces. On a thread without one (the UI thread, the
+/// tests) every call below does nothing and nothing stops.
+#[derive(Clone, Default)]
+pub struct Progress {
+    /// Bytes unpacked or copied so far.
+    pub done: Arc<AtomicU64>,
+    /// The bytes the step will handle; 0 while it is not known (an outside tool, a nested archive).
+    pub total: Arc<AtomicU64>,
+    /// One of the `PHASE_` values.
+    pub phase: Arc<AtomicU8>,
+    /// The file being copied, for the line under the bar.
+    pub file: Arc<Mutex<String>>,
+    /// Set by the Stop button and by Quit anyway.
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Unpacking the archive.
+pub const PHASE_UNPACK: u8 = 0;
+/// Unpacking the one archive that the archive held.
+pub const PHASE_INNER: u8 = 1;
+/// Copying the files into the mods folder.
+pub const PHASE_COPY: u8 = 2;
+
+/// The error a stopped install ends with. More text may follow it when undoing the step left
+/// something behind (`is_stopped`).
+pub const STOPPED: &str = "Install stopped.";
+
+/// True when `error` is a stopped install's.
+pub fn is_stopped(error: &str) -> bool {
+    error.starts_with(STOPPED)
+}
+
+thread_local! {
+    static PROGRESS: std::cell::RefCell<Option<Progress>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `progress` as this thread's install progress; it is cleared again afterwards,
+/// a panic included.
+pub fn with_progress<T>(progress: &Progress, f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            PROGRESS.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    PROGRESS.with(|p| *p.borrow_mut() = Some(progress.clone()));
+    let _clear = Clear;
+    f()
+}
+
+fn on_progress(f: impl FnOnce(&Progress)) {
+    PROGRESS.with(|p| {
+        if let Some(progress) = p.borrow().as_ref() {
+            f(progress);
+        }
+    });
+}
+
+/// A new step: its phase, nothing done, its total not known yet.
+fn progress_phase(phase: u8) {
+    on_progress(|p| {
+        p.phase.store(phase, Ordering::Relaxed);
+        p.done.store(0, Ordering::Relaxed);
+        p.total.store(0, Ordering::Relaxed);
+    });
+}
+
+/// Start the step's count again with no known total: an outside tool after the built-in reader gave up.
+fn progress_unknown() {
+    on_progress(|p| {
+        p.done.store(0, Ordering::Relaxed);
+        p.total.store(0, Ordering::Relaxed);
+    });
+}
+
+/// The step's total. A nested archive's own size is not shown: its bar has no end.
+fn progress_total(total: u64) {
+    on_progress(|p| {
+        if p.phase.load(Ordering::Relaxed) != PHASE_INNER {
+            p.total.store(total, Ordering::Relaxed);
+        }
+    });
+}
+
+fn progress_add(bytes: u64) {
+    on_progress(|p| {
+        p.done.fetch_add(bytes, Ordering::Relaxed);
+    });
+}
+
+fn progress_file(path: &Path) {
+    on_progress(|p| {
+        if let Ok(mut file) = p.file.lock() {
+            *file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+    });
+}
+
+/// True once Stop was pressed for this thread's install.
+fn stopped() -> bool {
+    let mut stop = false;
+    on_progress(|p| stop = p.stop.load(Ordering::Relaxed));
+    stop
+}
+
+fn check_stop() -> Result<(), String> {
+    if stopped() { Err(STOPPED.into()) } else { Ok(()) }
+}
+
+/// The piece size of the copies that count progress and can stop.
+const CHUNK: usize = 1 << 20;
+
+/// Copy `from` into `out` a piece at a time, adding each piece to the progress when `count`,
+/// and ending with [`STOPPED`] between two pieces once Stop is pressed.
+fn copy_chunks(from: &mut impl std::io::Read, out: &mut impl std::io::Write, count: bool) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut copied: u64 = 0;
+    loop {
+        if stopped() {
+            return Err(std::io::Error::other(STOPPED));
+        }
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(copied),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        out.write_all(&buf[..n])?;
+        copied += n as u64;
+        if count {
+            progress_add(n as u64);
+        }
+    }
+}
+
+/// A reader that adds what it reads to the progress: a tar's progress is how far into the
+/// archive file the reader is, measured before any decompression.
+struct Counted<R>(R);
+
+impl<R: std::io::Read> std::io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        progress_add(n as u64);
+        Ok(n)
+    }
+}
 
 #[allow(clippy::large_enum_variant)]
 pub enum Staged {
@@ -162,13 +309,12 @@ pub fn stage(src: &Path, facts: FactsInput) -> Result<Staged, String> {
     }
     let temp = make_temp()?;
     let limit = unpack_limit(src);
+    progress_phase(PHASE_UNPACK);
     if let Err(e) = extract_archive(src, &temp, limit) {
-        remove_temp(&temp);
-        return Err(e);
+        return Err(drop_temp_after(e, &temp));
     }
     if let Err(e) = unwrap_nested(&temp, limit) {
-        remove_temp(&temp);
-        return Err(e);
+        return Err(drop_temp_after(e, &temp));
     }
     let stem = archive_stem(src);
     stage_tree(&temp, Some(temp.clone()), &stem, facts)
@@ -230,75 +376,322 @@ fn stage_tree(tree: &Path, temp: Option<PathBuf>, fallback: &str, facts: Facts) 
     Ok(Staged::Tree { name, from, temp })
 }
 
+/// Installs an unpacked mod as `mods/<name>`. The copy is made in the staging folder first and
+/// renamed into place, so `mods/<name>` is never half made (#5396). The launcher always goes
+/// through [`replace_tree`]; the tests use this.
+#[cfg(test)]
 pub fn place_tree(mods: &Path, name: &str, from: &Path) -> Result<String, String> {
-    let name = clean_name(name)?;
-    let dest = mods.join(&name);
-    if dest.exists() {
-        return Err("That folder is already in the mods folder.".into());
-    }
-    if let Err(e) = copy_tree(from, &dest) {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(e);
-    }
-    if let Err(e) = surface_hidden_plugins(&dest) {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(e);
-    }
-    keep_if_game_files(&dest, &name)
+    place_staged(mods, name, Fill::Tree(from), None)
 }
 
 pub fn place_plan(mods: &Path, plan: &Plan) -> Result<String, String> {
-    let name = clean_name(&plan.name)?;
-    let dest = mods.join(&name);
-    if dest.exists() {
-        return Err("That folder is already in the mods folder.".into());
-    }
-    std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    if let Err(e) = copy_items(&plan.root, &dest, &plan.items) {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(e);
-    }
-    if let Err(e) = surface_hidden_plugins(&dest) {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(e);
-    }
-    keep_if_game_files(&dest, &name)
+    place_staged(mods, &plan.name, Fill::Plan(plan), None)
 }
 
-/// Installs over a mod of the same name. The old folder is moved into `recycle` first and put back if the new copy fails.
+/// Installs over a mod of the same name. The old folder is moved into `recycle` only once the new
+/// copy is complete, and put back if the new one cannot be renamed into place.
 pub fn replace_tree(mods: &Path, name: &str, from: &Path, recycle: &Path) -> Result<String, String> {
-    let name = clean_name(name)?;
-    let dest = mods.join(&name);
-    let aside = move_aside(&dest, recycle, &name)?;
-    match place_tree(mods, &name, from) {
-        Ok(done) => Ok(done),
-        Err(e) => {
-            restore_aside(aside, &dest);
-            Err(e)
-        }
-    }
+    place_staged(mods, name, Fill::Tree(from), Some(recycle))
 }
 
 pub fn replace_plan(mods: &Path, plan: &Plan, recycle: &Path) -> Result<String, String> {
-    let name = clean_name(&plan.name)?;
+    place_staged(mods, &plan.name, Fill::Plan(plan), Some(recycle))
+}
+
+/// Manual's install: the ticked files of `data` as a new `mods/<name>`.
+pub fn place_manual(mods: &Path, name: &str, data: &Path, node: &ManFile) -> Result<String, String> {
+    place_staged(mods, name, Fill::Checked(data, node), None)
+}
+
+/// The folder inside the mods folder where copies are made before they are renamed into place.
+/// Its name starts with a dot, so no scan of the mods folder takes it for a mod
+/// (docs/design/mod-folders.md).
+pub const STAGING: &str = ".nvf-installing";
+
+/// The mods folders this process is installing into: one install per folder at a time here; the
+/// lock file does the same between processes. Taken before the file lock: on some network shares
+/// a file lock is per process.
+static INSTALLING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Numbers this process's staging folders (`<pid>-<n>`).
+static STAGE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// What fills a staging folder.
+enum Fill<'a> {
+    /// An unpacked tree, copied whole.
+    Tree(&'a Path),
+    /// An installer's plan.
+    Plan(&'a Plan),
+    /// Manual's ticked files under a folder.
+    Checked(&'a Path, &'a ManFile),
+}
+
+/// The mods folder's install lock, held while it is alive. `file` is None where the file system
+/// has no locks: the install goes on, as it did before the lock existed.
+struct ModsLock {
+    _file: Option<std::fs::File>,
+    gate: PathBuf,
+}
+
+impl Drop for ModsLock {
+    fn drop(&mut self) {
+        let mut busy = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
+        busy.retain(|p| p != &self.gate);
+    }
+}
+
+/// Mark `key` as this process's install folder, unless an install here already has it.
+fn take_gate(key: &Path) -> bool {
+    let mut busy = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
+    if busy.iter().any(|p| p == key) {
+        return false;
+    }
+    busy.push(key.to_path_buf());
+    true
+}
+
+/// Take the mods folder's install lock, trying for up to `wait`. None: another install holds it.
+fn lock_mods(mods: &Path, wait: std::time::Duration) -> Result<Option<ModsLock>, String> {
+    let root = mods.join(STAGING);
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let path = root.join("lock");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let key = root.canonicalize().unwrap_or(root);
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if take_gate(&key) {
+            let mut gate = ModsLock { _file: None, gate: key.clone() };
+            match file.try_lock() {
+                Ok(()) => {
+                    gate._file = Some(file);
+                    return Ok(Some(gate));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Ok(Some(gate)),
+                // `gate` drops here: the folder is free again in this process.
+                Err(std::fs::TryLockError::WouldBlock) => drop(gate),
+            }
+        }
+        if std::time::Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Copy into `mods/.nvf-installing/<k>`, then rename it into `mods/<name>`. A mod already there is
+/// moved into `recycle` (when given; refused otherwise) after the copy is complete, with a journal
+/// written first so a launcher that ends between the two renames puts it back at its next start
+/// ([`recover_installs`]). Stop and errors remove the staging folder; `mods/<name>` is untouched.
+fn place_staged(mods: &Path, name: &str, fill: Fill, recycle: Option<&Path>) -> Result<String, String> {
+    let name = clean_name(name)?;
     let dest = mods.join(&name);
-    let aside = move_aside(&dest, recycle, &name)?;
-    let mut placed = plan.clone_for_place();
-    placed.name = name;
-    match place_plan(mods, &placed) {
-        Ok(done) => Ok(done),
+    if dest.exists() && recycle.is_none() {
+        return Err("That folder is already in the mods folder.".into());
+    }
+    let Some(_lock) = lock_mods(mods, std::time::Duration::from_secs(2))? else {
+        return Err("Another launcher is installing a mod into this mods folder. Try again when it ends.".into());
+    };
+    let root = mods.join(STAGING);
+    let k = format!("{}-{}", std::process::id(), STAGE_COUNT.fetch_add(1, Ordering::Relaxed));
+    let stage = root.join(&k);
+    if dest.exists() {
+        if let Some(recycle) = recycle {
+            probe_recycle(&root, &k, recycle)?;
+        }
+    }
+    progress_phase(PHASE_COPY);
+    let filled = match fill {
+        Fill::Tree(from) => {
+            progress_total(raw_size(from));
+            copy_tree(from, &stage).and_then(|()| surface_hidden_plugins(&stage)).and_then(|()| no_game_files(&stage))
+        }
+        Fill::Plan(plan) => {
+            progress_total(plan_size(plan));
+            std::fs::create_dir_all(&stage)
+                .map_err(|e| format!("{}: {e}", stage.display()))
+                .and_then(|()| copy_items(&plan.root, &stage, &plan.items))
+                .and_then(|()| surface_hidden_plugins(&stage))
+                .and_then(|()| no_game_files(&stage))
+        }
+        Fill::Checked(data, node) => copy_checked(data, node, &stage),
+    };
+    filled.map_err(|e| undo_copy(e, &stage))?;
+    // Windows: a file just written may still be held (an indexer, antivirus), which blocks renaming
+    // its folder. That wait happens here, inside the staging folder, while the old mod is still in place.
+    let ready = root.join(format!("{k}.ready"));
+    rename_retry(&stage, &ready, true).map_err(|e| undo_copy(e, &stage))?;
+    // From here the swap runs to its end: Stop is not checked again.
+    check_stop().map_err(|e| undo_copy(e, &ready))?;
+    let journal = root.join(format!("{k}.journal"));
+    let aside = if dest.exists() {
+        let Some(recycle) = recycle else {
+            return Err(undo_copy("That folder is already in the mods folder.".into(), &ready));
+        };
+        std::fs::create_dir_all(recycle).map_err(|e| undo_copy(format!("{}: {e}", recycle.display()), &ready))?;
+        let aside = pick_aside(recycle, &name);
+        let aside_name = aside.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        write_journal(&journal, &name, &aside_name).map_err(|e| undo_copy(e, &ready))?;
+        if let Err(e) = std::fs::rename(&dest, &aside) {
+            let _ = std::fs::remove_file(&journal);
+            return Err(undo_copy(format!("{}: {e}", dest.display()), &ready));
+        }
+        Some(aside)
+    } else {
+        None
+    };
+    match rename_retry(&ready, &dest, false) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&journal);
+            Ok(name)
+        }
         Err(e) => {
-            restore_aside(aside, &dest);
-            Err(e)
+            let new_copy = format!("The new copy is in {}; it is removed the next time the launcher starts.", ready.display());
+            match restore_aside(aside, &dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&journal);
+                    Err(format!("{e} {new_copy}"))
+                }
+                // The journal stays: the next start tries again to put the old folder back.
+                Err(left) => Err(format!("{e} {left} {new_copy}")),
+            }
         }
     }
 }
 
-fn move_aside(dest: &Path, recycle: &Path, name: &str) -> Result<Option<PathBuf>, String> {
-    if !dest.exists() {
-        return Ok(None);
+/// An install with nothing the game reads is refused (Manual can pick files instead).
+fn no_game_files(dest: &Path) -> Result<(), String> {
+    if has_game_files(dest) {
+        Ok(())
+    } else {
+        Err("That archive had no plugin and no game files, so nothing was added. Use Manual to pick the files.".into())
     }
+}
+
+/// Before a long copy over an existing mod: can a folder be moved from the mods folder into
+/// `recycle`? (Two disks, or no rights.) Says so now rather than after the copy.
+fn probe_recycle(root: &Path, k: &str, recycle: &Path) -> Result<(), String> {
     std::fs::create_dir_all(recycle).map_err(|e| format!("{}: {e}", recycle.display()))?;
+    let probe = root.join(format!("{k}.probe"));
+    std::fs::create_dir_all(&probe).map_err(|e| format!("{}: {e}", probe.display()))?;
+    let moved = recycle.join(format!(".nvf-probe-{k}"));
+    let result = std::fs::rename(&probe, &moved).map_err(|e| format!("The mod already in the mods folder cannot be moved into {} ({e}), so it cannot be replaced.", recycle.display()));
+    let _ = std::fs::remove_dir(&probe);
+    let _ = std::fs::remove_dir(&moved);
+    result
+}
+
+/// Rename a folder, on Windows trying again for up to 10 s (a file in it may still be held for a
+/// moment after it was written). `stoppable`: Stop ends the wait.
+fn rename_retry(from: &Path, to: &Path, stoppable: bool) -> Result<(), String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if !cfg!(windows) || std::time::Instant::now() >= until => return Err(format!("{} could not be renamed to {}: {e}", from.display(), to.display())),
+            Err(_) if stoppable && stopped() => return Err(STOPPED.into()),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Write the journal of a swap, and flush it and its folder to disk before the first rename.
+fn write_journal(journal: &Path, name: &str, aside: &str) -> Result<(), String> {
+    use std::io::Write;
+    let fail = |e: std::io::Error| format!("{}: {e}", journal.display());
+    let mut file = std::fs::File::create(journal).map_err(fail)?;
+    file.write_all(format!("dest={name}\naside={aside}\n").as_bytes()).map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    #[cfg(unix)]
+    if let Some(dir) = journal.parent() {
+        if let Ok(dir) = std::fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// What a launcher start found in the staging folder ([`recover_installs`]).
+#[derive(Default)]
+pub struct Recovery {
+    /// What was put right, for the mods log.
+    pub done: Vec<String>,
+    /// What could not be: shown to the player and logged. Its journal stays for the next start.
+    pub failed: Vec<String>,
+}
+
+/// At launcher start, before anything reads the mods folder: finish what an install that ended
+/// between its two renames left. A mod moved into recycle whose replacement never arrived is put
+/// back. Skipped while another launcher installs into the same folder.
+pub fn recover_installs(mods: &Path, recycle: Option<&Path>) -> Recovery {
+    let mut out = Recovery::default();
+    let root = mods.join(STAGING);
+    if !root.is_dir() {
+        return out;
+    }
+    let Ok(Some(_lock)) = lock_mods(mods, std::time::Duration::ZERO) else { return out };
+    let mine = format!("{}-", std::process::id());
+    let Ok(rd) = std::fs::read_dir(&root) else { return out };
+    for entry in rd.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !file.ends_with(".journal") || file.starts_with(&mine) {
+            continue;
+        }
+        let journal = entry.path();
+        let text = std::fs::read_to_string(&journal).unwrap_or_default();
+        let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)).map(str::to_string).unwrap_or_default();
+        let (name, aside_name) = (field("dest="), field("aside="));
+        if name.is_empty() || clean_name(&name).ok().as_deref() != Some(name.as_str()) {
+            out.failed.push(format!("An interrupted install left {} and it cannot be read.", journal.display()));
+            continue;
+        }
+        let dest = mods.join(&name);
+        if dest.exists() {
+            let _ = std::fs::remove_file(&journal);
+            out.done.push(format!("an interrupted install of {name} had finished"));
+            continue;
+        }
+        let aside = recycle.filter(|_| !aside_name.is_empty()).map(|r| r.join(&aside_name));
+        match aside {
+            Some(aside) if aside.is_dir() => match std::fs::rename(&aside, &dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&journal);
+                    out.done.push(format!("put {name} back from recycle after an interrupted install"));
+                }
+                Err(e) => out.failed.push(format!("{name} could not be put back after an interrupted install ({e}): it is in {}.", aside.display())),
+            },
+            _ => out.failed.push(format!("An interrupted install replaced {name}, and the old folder ({aside_name}) is not in recycle.")),
+        }
+    }
+    out
+}
+
+/// Remove what dead installs left in the staging folder: their copies, not the lock and not a
+/// journal that could not be finished. Run off the UI thread after [`recover_installs`]; skipped
+/// while another install holds the lock. This process's own folders are kept.
+pub fn sweep_staging(mods: &Path) {
+    let root = mods.join(STAGING);
+    if !root.is_dir() {
+        return;
+    }
+    let Ok(Some(_lock)) = lock_mods(mods, std::time::Duration::ZERO) else { return };
+    let mine = format!("{}-", std::process::id());
+    let Ok(rd) = std::fs::read_dir(&root) else { return };
+    for entry in rd.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file == "lock" || file.ends_with(".journal") || file.starts_with(&mine) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = remove_temp_checked(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// A free name in `recycle` for the old folder of a mod being replaced.
+fn pick_aside(recycle: &Path, name: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut aside = recycle.join(format!("{name} {stamp}"));
     let mut n = 2u32;
@@ -306,13 +699,45 @@ fn move_aside(dest: &Path, recycle: &Path, name: &str) -> Result<Option<PathBuf>
         aside = recycle.join(format!("{name} {stamp}-{n}"));
         n += 1;
     }
-    std::fs::rename(dest, &aside).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(Some(aside))
+    aside
 }
 
-fn restore_aside(aside: Option<PathBuf>, dest: &Path) {
-    if let Some(aside) = aside {
-        let _ = std::fs::rename(&aside, dest);
+/// Put the folder `move_aside` moved back at `dest`. When it cannot be, the error says where it is.
+fn restore_aside(aside: Option<PathBuf>, dest: &Path) -> Result<(), String> {
+    let Some(aside) = aside else { return Ok(()) };
+    if dest.exists() {
+        return Err(format!("The mod it was replacing was not put back: it is in {}.", aside.display()));
+    }
+    std::fs::rename(&aside, dest).map_err(|e| format!("The mod it was replacing was not put back ({e}): it is in {}.", aside.display()))
+}
+
+/// Remove the partly copied `dest` of a failed or stopped copy. `error`, and after it what was
+/// left when it could not be removed.
+fn undo_copy(error: String, dest: &Path) -> String {
+    match remove_tree_checked(dest) {
+        Ok(()) => error,
+        Err(left) => format!("{error} A partly copied folder is left at {}: {left}", dest.display()),
+    }
+}
+
+/// Remove an install's temporary folder after `error`; `error`, and after it what was left.
+fn drop_temp_after(error: String, temp: &Path) -> String {
+    match remove_temp_checked(temp) {
+        Ok(()) => error,
+        Err(left) => format!("{error} {left}"),
+    }
+}
+
+/// Remove `dir` and everything in it, as `remove_temp` does, trying again for up to 10 s
+/// (Windows: an indexer or antivirus may still hold a file just written). Gone already is done.
+fn remove_tree_checked(dir: &Path) -> Result<(), String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match remove_temp_checked(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if std::time::Instant::now() >= until => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
     }
 }
 
@@ -368,23 +793,23 @@ pub fn discard(temp: &Option<PathBuf>) {
     }
 }
 
-fn keep_if_game_files(dest: &Path, name: &str) -> Result<String, String> {
-    if !has_game_files(dest) {
-        let _ = std::fs::remove_dir_all(dest);
-        return Err("That archive had no plugin and no game files, so nothing was added. Use Manual to pick the files.".into());
-    }
-    Ok(name.to_string())
-}
-
-impl Plan {
-    fn clone_for_place(&self) -> Plan {
-        Plan { name: self.name.clone(), root: self.root.clone(), items: self.items.clone(), temp: None }
+/// [`discard`], saying what was left: for an install off the UI thread, whose launcher may have
+/// no console for the warning line.
+pub fn discard_checked(temp: &Option<PathBuf>) -> Result<(), String> {
+    match temp {
+        Some(t) => remove_temp_checked(t),
+        None => Ok(()),
     }
 }
 
 impl Wizard {
     pub fn discard(&self) {
         discard(&self.temp);
+    }
+
+    /// The temporary folder the wizard's files are in, if it has one.
+    pub fn temp_path(&self) -> Option<PathBuf> {
+        self.temp.clone()
     }
 
     #[allow(dead_code)]
@@ -394,14 +819,20 @@ impl Wizard {
 
     /// Same as [`install`], and a folder of this name already in `mods` is moved to `recycle` first.
     pub fn install_over(&mut self, mods: &Path, recycle: Option<&Path>) -> Result<String, String> {
-        if let Some(e) = self.validate_all() {
-            return Err(e);
-        }
-        let plan = Plan { name: self.folder_name.clone(), root: self.root.clone(), items: self.plan(), temp: None };
+        let plan = self.take_plan()?;
         match recycle {
             Some(recycle) => replace_plan(mods, &plan, recycle),
             None => place_plan(mods, &plan),
         }
+    }
+
+    /// What Install copies, once every step's choices are valid: for a copy run off the UI
+    /// thread while the wizard keeps its temporary folder (a failed copy can be tried again).
+    pub fn take_plan(&mut self) -> Result<Plan, String> {
+        if let Some(e) = self.validate_all() {
+            return Err(e);
+        }
+        Ok(Plan { name: self.folder_name.clone(), root: self.root.clone(), items: self.plan(), temp: None })
     }
 
     /// The choices, so a later install of this mod can start from them.
@@ -1190,9 +1621,63 @@ fn copy_items(root: &Path, dest: &Path, items: &[Item]) -> Result<(), String> {
 fn copy_counted(src: &Path, to: &Path, left: &mut u64) -> Result<(), String> {
     let size = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.len();
     charge(left, entry_cost(size))?;
-    let copied = std::fs::copy(src, to).map_err(|e| format!("{}: {e}", src.display()))?;
+    let copied = copy_file(src, to)?;
     *left = left.saturating_sub(copied.saturating_sub(size));
     Ok(())
+}
+
+/// Files this big are copied in pieces, so the bar moves and Stop works inside them; smaller ones
+/// keep `std::fs::copy`, which uses the system's fast paths.
+const PIECEWISE_FROM: u64 = 64 << 20;
+
+/// Copy one file into the mods folder, counting it in the progress; [`STOPPED`] once Stop is pressed.
+fn copy_file(src: &Path, to: &Path) -> Result<u64, String> {
+    check_stop()?;
+    progress_file(src);
+    let fail = |e: std::io::Error| if stopped() { STOPPED.to_string() } else { format!("{}: {e}", src.display()) };
+    let size = std::fs::metadata(src).map_err(fail)?.len();
+    if size < PIECEWISE_FROM {
+        let copied = std::fs::copy(src, to).map_err(fail)?;
+        // The bar counts the file's size too: under Wine `std::fs::copy` returns 0 for a whole
+        // copy [observed 2026-12-03, a 4-byte file], and the total was taken from the sizes.
+        progress_add(copied.max(size));
+        return Ok(copied);
+    }
+    let mut from = std::fs::File::open(src).map_err(fail)?;
+    let mut out = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let copied = copy_chunks(&mut from, &mut out, true).map_err(fail)?;
+    // `std::fs::copy` keeps the file's permissions; this copy does too.
+    if let Ok(meta) = from.metadata() {
+        let _ = std::fs::set_permissions(to, meta.permissions());
+    }
+    Ok(copied)
+}
+
+/// The bytes of the files under `root`, not following links: the copy step's total.
+fn raw_size(root: &Path) -> u64 {
+    let Ok(meta) = root.symlink_metadata() else { return 0 };
+    if meta.is_file() {
+        return meta.len();
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// The bytes a plan's items name (an item named twice counts twice): the copy step's total.
+fn plan_size(plan: &Plan) -> u64 {
+    plan.items.iter().filter_map(|item| rel_path(&item.source).ok()).map(|rel| raw_size(&plan.root.join(rel))).fold(0, u64::saturating_add)
 }
 
 fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
@@ -1258,13 +1743,11 @@ fn has_game_files(root: &Path) -> bool {
 }
 
 fn loose_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    LOOSE.iter().any(|n| *n == l)
+    crate::modlist::is_data_folder(name)
 }
 
 fn is_game_file(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".bsa") || l.ends_with(".ba2")
+    crate::modlist::is_plugin_or_archive(name)
 }
 
 fn hoist(dir: &Path) -> PathBuf {
@@ -1591,6 +2074,8 @@ fn extract_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), ReadFail> 
     // Stored and Deflated only) or an encrypted one hand the archive to an outside tool.
     let mut decodable = true;
     let mut declared: u64 = 0;
+    // The bytes the entries unpack to, for the progress (`declared` counts the limits' way).
+    let mut declared_raw: u64 = 0;
     for i in 0..z.len() {
         let entry = z.by_index_raw(i).map_err(|e| refused(&e))?;
         let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
@@ -1609,6 +2094,7 @@ fn extract_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), ReadFail> 
             decodable = false;
         }
         declared = declared.saturating_add(entry_cost(entry.size()));
+        declared_raw = declared_raw.saturating_add(entry.size());
     }
     // The sizes the entries declare, before any is unpacked.
     if declared > limit {
@@ -1618,7 +2104,9 @@ fn extract_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), ReadFail> 
         return Err(ReadFail::Unreadable(bad(&"an entry is encrypted or packed in a way this reader does not decode")));
     }
     std::fs::create_dir_all(dest).map_err(|e| ReadFail::Refused(format!("{}: {e}", dest.display())))?;
+    progress_total(declared_raw);
     for i in 0..z.len() {
+        check_stop().map_err(ReadFail::Refused)?;
         let mut entry = z.by_index(i).map_err(|e| refused(&e))?;
         let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
         let Some(rel) = entry.enclosed_name() else {
@@ -1635,7 +2123,7 @@ fn extract_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), ReadFail> 
         let mut out = std::fs::File::create(&to).map_err(|e| ReadFail::Refused(format!("{}: {e}", to.display())))?;
         // The zip reader stops an entry that unpacks to more than it declared, so with the
         // check above the total stays within `limit`.
-        std::io::copy(&mut entry, &mut out).map_err(|e| refused(&e))?;
+        copy_chunks(&mut entry, &mut out, true).map_err(|e| if stopped() { ReadFail::Refused(STOPPED.into()) } else { refused(&e) })?;
     }
     Ok(())
 }
@@ -1643,11 +2131,14 @@ fn extract_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), ReadFail> 
 fn extract_tar(src: &Path, dest: &Path, gzip: bool, limit: u64) -> Result<(), ReadFail> {
     let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", src.display());
     let f = std::fs::File::open(src).map_err(|e| ReadFail::Unreadable(bad(&e)))?;
-    if gzip {
-        unpack_tar(flate2::read::GzDecoder::new(f), dest, limit, &bad)
-    } else {
-        unpack_tar(f, dest, limit, &bad)
+    progress_total(f.metadata().map(|m| m.len()).unwrap_or(0));
+    let f = Counted(f);
+    let done = if gzip { unpack_tar(flate2::read::GzDecoder::new(f), dest, limit, &bad) } else { unpack_tar(f, dest, limit, &bad) };
+    if done.is_ok() {
+        // The reader stops at the end marker, before the padding after it: the step is whole.
+        on_progress(|p| p.done.store(p.total.load(Ordering::Relaxed), Ordering::Relaxed));
     }
+    done
 }
 
 /// A reader that gives at most `left` bytes. Past that it fails and sets `hit`.
@@ -1697,6 +2188,7 @@ fn unpack_tar<R: std::io::Read>(reader: R, dest: &Path, limit: u64, bad: &impl F
         }
     };
     for entry in archive.entries().map_err(|e| fail(false, bad(&e)))? {
+        check_stop().map_err(ReadFail::Refused)?;
         let mut entry = entry.map_err(|e| fail(read_one, bad(&e)))?;
         read_one = true;
         let path = entry.path().map_err(|e| ReadFail::Refused(bad(&e)))?.into_owned();
@@ -1725,7 +2217,8 @@ fn unpack_tar<R: std::io::Read>(reader: R, dest: &Path, limit: u64, bad: &impl F
             std::fs::create_dir_all(&to).map_err(wrote)?;
         } else {
             let mut out = std::fs::File::create(&to).map_err(wrote)?;
-            std::io::copy(&mut entry, &mut out).map_err(wrote)?;
+            // The tar's progress is counted where the archive file is read (`Counted`).
+            copy_chunks(&mut entry, &mut out, false).map_err(|e| if stopped() { ReadFail::Refused(STOPPED.into()) } else { wrote(e) })?;
         }
     }
     Ok(())
@@ -1761,7 +2254,18 @@ fn names_7z(listings: &[String]) -> Result<Vec<String>, String> {
             continue;
         }
         let Some(name) = current.as_deref() else { continue };
-        let Some((key, value)) = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, ""))) else { continue };
+        if line.is_empty() {
+            continue;
+        }
+        // Every other line of an entry's block is `Key = value`, the key words of letters,
+        // digits and spaces. Anything else is the rest of a name holding a line break: the
+        // listing and the unpack would disagree on that entry, so the archive is refused (#4589).
+        // [observed: 7-Zip 26.06 on this machine lists such a name with `_` for the break, so
+        // this guards other builds; every key of its .7z, .zip and .tar listings passes]
+        let pair = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, "")));
+        let Some((key, value)) = pair.filter(|(k, _)| k.starts_with(|c: char| c.is_ascii_uppercase()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')) else {
+            return Err(format!("an entry's name in the archive holds a line break ({name}), so its entries could not be checked"));
+        };
         let value = value.trim();
         let refused = match key {
             "Symbolic Link" | "Hard Link" | "Copy Link" => !value.is_empty(),
@@ -1900,13 +2404,15 @@ fn extract_external(src: &Path, dest: &Path) -> Result<(), String> {
         for name in &listed {
             rel_path(name).map_err(|e| format!("{src_s}: entry {name}: {e}"))?;
         }
-        match Command::new(bin).args(args).output() {
+        // An outside tool says nothing about how far it is: the bar has no end while it runs.
+        progress_unknown();
+        match run_stoppable(bin, args) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if stopped() => return Err(STOPPED.into()),
             Err(e) => return Err(format!("{bin}: {e}")),
-            Ok(out) if out.status.success() => return Ok(()),
-            Ok(out) => {
+            Ok((true, _)) => return Ok(()),
+            Ok((false, err)) => {
                 missing = false;
-                let err = String::from_utf8_lossy(&out.stderr);
                 last = format!("{bin}: {}", err.lines().next().unwrap_or("could not open the archive"));
             }
         }
@@ -1916,6 +2422,58 @@ fn extract_external(src: &Path, dest: &Path) -> Result<(), String> {
     } else {
         Err(last)
     }
+}
+
+/// The most of an outside tool's error output kept for the message.
+const TOOL_ERR_MAX: usize = 64 * 1024;
+
+/// Run an outside unpacker: whether it succeeded, and the start of what it wrote to stderr.
+/// Unlike `output()` it can be stopped: Stop kills it. Its stdin and stdout are not used (an
+/// unexpected question gets end of input; nothing fills a pipe), and stderr is read by a thread
+/// of its own that is never waited for after a kill, since a program the tool started may keep
+/// that pipe open.
+fn run_stoppable(bin: &str, args: &[String]) -> std::io::Result<(bool, String)> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let text = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let ended = Arc::new(AtomicBool::new(false));
+    if let Some(mut err) = child.stderr.take() {
+        let (text, ended) = (text.clone(), ended.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut t) = text.lock() {
+                    let room = TOOL_ERR_MAX.saturating_sub(t.len());
+                    t.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            ended.store(true, Ordering::Relaxed);
+        });
+    } else {
+        ended.store(true, Ordering::Relaxed);
+    }
+    let status = loop {
+        if stopped() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other(STOPPED));
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    // The tool has ended; its last error lines may still be on their way, for a moment.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !ended.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let err = text.lock().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
+    Ok((status.success(), err))
 }
 
 fn reject_links(root: &Path) -> Result<(), String> {
@@ -1959,6 +2517,7 @@ fn unwrap_nested(dir: &Path, limit: u64) -> Result<(), String> {
     if archives.len() == 1 && others == 0 {
         let inner = &archives[0];
         let sub = dir.join("_nvf_inner");
+        progress_phase(PHASE_INNER);
         extract_archive(inner, &sub, limit)?;
         std::fs::remove_file(inner).map_err(|e| format!("{}: {e}", inner.display()))?;
         for entry in std::fs::read_dir(&sub).map_err(|e| format!("{}: {e}", sub.display()))?.flatten() {
@@ -1989,7 +2548,17 @@ pub(crate) fn make_temp() -> Result<PathBuf, String> {
     #[cfg(not(unix))]
     let builder = std::fs::DirBuilder::new();
     builder.create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(test)]
+    MADE_HERE.with(|m| m.borrow_mut().push(dir.clone()));
     Ok(dir)
+}
+
+// The temporary folders `make_temp` made on this thread (#7155). A test runs on a thread of
+// its own, so it can tell its own folders from the ones the tests beside it make at the same
+// time in the same process.
+#[cfg(test)]
+thread_local! {
+    static MADE_HERE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The prefix of every install's temporary folder (`make_temp`).
@@ -2073,8 +2642,16 @@ pub(crate) fn process_alive(pid: u32) -> bool {
 /// point outside it) is made writable by this account and the removal is tried again. If that
 /// fails too, a line says what was left.
 fn remove_temp(dir: &Path) {
+    if let Err(e) = remove_temp_checked(dir) {
+        eprintln!("warning: {e}");
+    }
+}
+
+/// [`remove_temp`], with what was left as the error, for the installs run off the UI thread:
+/// the Windows launcher has no console for the warning line.
+fn remove_temp_checked(dir: &Path) -> Result<(), String> {
     if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
-        return;
+        return Ok(());
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(folder) = stack.pop() {
@@ -2094,8 +2671,9 @@ fn remove_temp(dir: &Path) {
             }
         }
     }
-    if let Err(e) = std::fs::remove_dir_all(dir) {
-        eprintln!("warning: the temporary folder {} could not be removed: {e}", dir.display());
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if dir.exists() => Err(format!("The folder {} could not be removed: {e}", dir.display())),
+        _ => Ok(()),
     }
 }
 
@@ -2407,8 +2985,27 @@ fn manual_file_ok(name: &str) -> bool {
 
 /// Copies ticked files from `data` into `dest`. Unticked files are left out. The game folder is not used.
 pub fn copy_checked(data: &Path, node: &ManFile, dest: &Path) -> Result<(), String> {
+    progress_phase(PHASE_COPY);
+    progress_total(checked_size(data, node));
     std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     copy_checked_into(data, node, dest)
+}
+
+/// The bytes of the ticked files under `dir`: Manual's copy total.
+fn checked_size(dir: &Path, node: &ManFile) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![(dir.to_path_buf(), node)];
+    while let Some((dir, node)) = stack.pop() {
+        for child in node.children.iter().filter(|c| c.checked) {
+            let path = dir.join(&child.name);
+            if child.dir {
+                stack.push((path, child));
+            } else if let Ok(meta) = path.symlink_metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 fn copy_checked_into(dir: &Path, node: &ManFile, dest: &Path) -> Result<(), String> {
@@ -2431,7 +3028,7 @@ fn copy_checked_into(dir: &Path, node: &ManFile, dest: &Path) -> Result<(), Stri
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
+            copy_file(&from, &to)?;
         }
     }
     Ok(())
@@ -2448,13 +3045,12 @@ pub fn open_manual(src: &Path) -> Result<(Option<PathBuf>, PathBuf, ManFile), St
     let temp = make_temp()?;
     if is_archive(src) {
         let limit = unpack_limit(src);
+        progress_phase(PHASE_UNPACK);
         if let Err(e) = extract_archive(src, &temp, limit) {
-            remove_temp(&temp);
-            return Err(e);
+            return Err(drop_temp_after(e, &temp));
         }
         if let Err(e) = unwrap_nested(&temp, limit) {
-            remove_temp(&temp);
-            return Err(e);
+            return Err(drop_temp_after(e, &temp));
         }
     } else {
         let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -2663,6 +3259,13 @@ mod tests {
         let one = |s: &str| vec![s.to_string()];
         let seven = "Path = Mod/Plugin.esp\r\nFolder = -\r\nSize = 4\r\nAttributes = A -rw-r--r--\r\nSymbolic Link = \r\n\r\nPath = ../evil.esp\r\nFolder = -\r\n\r\nPath = Mod\r\nAttributes = D drwxr-xr-x\r\n";
         assert_eq!(super::names_7z(&one(seven)).unwrap(), ["Mod/Plugin.esp", "../evil.esp", "Mod"]);
+        // #4589: a name split by a line break is refused; real keys (spaces, digits, capitals) pass.
+        let split = super::names_7z(&one("Path = Mod/a\nb.esp\nSize = 1\n")).unwrap_err();
+        assert!(split.contains("line break"), "{split}");
+        let split = super::names_7z(&one("Path = Mod/a\n../b.esp = x\nSize = 1\n")).unwrap_err();
+        assert!(split.contains("line break"), "{split}");
+        let keys = "Path = Mod/a.esp\nFolder = -\nPacked Size = 6\nCRC = 8CDC1683\nHost OS = Unix\nGroup ID = 1000\nVolume Index = 0\nCharacteristics = 0 GNU ASCII\nMethod = LZMA2:12\n";
+        assert_eq!(super::names_7z(&one(keys)).unwrap(), ["Mod/a.esp"]);
         let tf = "Mod/\nMod/Plugin.esp\n../evil.esp\n\n".to_string();
         let tvf = "drwxr-xr-x  0 a a 0 Nov 27 14:46 Mod/\n-rw-r--r--  0 a a 4 Nov 27 14:46 Mod/Plugin.esp\n-rw-r--r--  0 a a 4 Nov 27 14:46 ../evil.esp\n".to_string();
         assert_eq!(super::names_bsdtar(&[tf, tvf]).unwrap(), ["Mod/", "Mod/Plugin.esp", "../evil.esp"]);
@@ -3741,5 +4344,299 @@ mod tests {
         assert!(from.join("Plugin.esp").is_file() || from.join("Mod").join("Plugin.esp").is_file(), "{}", from.display());
         discard(&temp);
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A scratch folder of its own for one test.
+    fn scratch(tag: &str) -> PathBuf {
+        let t = std::env::temp_dir().join(format!("nvf-fomod-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        t
+    }
+
+    /// A stored zip of `entries` (name, bytes).
+    fn zip_of(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in entries {
+            z.start_file(*name, o).unwrap();
+            z.write_all(body).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn a_zip_counts_up_to_its_unpacked_size() {
+        let t = scratch("progress-zip");
+        let zip_path = t.join("Mod.zip");
+        let big = vec![7u8; 3 << 20];
+        zip_of(&zip_path, &[("Mod/Mod.esp", b"TES4"), ("Mod/textures/big.dds", &big)]);
+        let progress = Progress::default();
+        with_progress(&progress, || extract_archive(&zip_path, &t.join("out"), u64::MAX)).unwrap();
+        let total = progress.total.load(Ordering::Relaxed);
+        assert_eq!(total, 4 + (3 << 20));
+        assert_eq!(progress.done.load(Ordering::Relaxed), total);
+        assert_eq!(progress.phase.load(Ordering::Relaxed), PHASE_UNPACK);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_tar_counts_up_to_its_file_size() {
+        let t = scratch("progress-tar");
+        let tar_path = t.join("Mod.tar");
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+            let body = vec![1u8; 100_000];
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, "Mod/Mod.esp", &body[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let progress = Progress::default();
+        with_progress(&progress, || extract_archive(&tar_path, &t.join("out"), u64::MAX)).unwrap();
+        let size = std::fs::metadata(&tar_path).unwrap().len();
+        assert_eq!(progress.total.load(Ordering::Relaxed), size);
+        assert_eq!(progress.done.load(Ordering::Relaxed), size);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn stop_ends_an_unpack_and_its_temporary_folder_goes() {
+        let t = scratch("stop-unpack");
+        let zip_path = t.join("Mod.zip");
+        zip_of(&zip_path, &[("Mod/Mod.esp", b"TES4")]);
+        let progress = Progress::default();
+        progress.stop.store(true, Ordering::Relaxed);
+        MADE_HERE.with(|m| m.borrow_mut().clear());
+        let e = with_progress(&progress, || stage(&zip_path, no_facts())).err().unwrap();
+        assert_eq!(e, STOPPED);
+        assert!(is_stopped(&e));
+        // Only this test's own folders: the tests beside it make theirs in the same process
+        // at the same time (#7155).
+        let made = MADE_HERE.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        assert!(!made.is_empty(), "the unpack made no temporary folder");
+        for dir in &made {
+            assert!(!dir.exists(), "a temporary folder was left: {}", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    fn no_facts() -> FactsInput {
+        FactsInput { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() }
+    }
+
+    #[test]
+    fn stop_ends_a_copy_and_leaves_no_mod_folder() {
+        let t = scratch("stop-copy");
+        let from = t.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("Mod.esp"), b"TES4").unwrap();
+        let mods = t.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let progress = Progress::default();
+        progress.stop.store(true, Ordering::Relaxed);
+        let e = with_progress(&progress, || place_tree(&mods, "Mod", &from)).unwrap_err();
+        assert_eq!(e, STOPPED);
+        assert!(!mods.join("Mod").exists());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_copy_counts_every_byte_and_a_big_file_goes_in_pieces() {
+        let t = scratch("progress-copy");
+        let from = t.join("from");
+        std::fs::create_dir_all(from.join("textures")).unwrap();
+        std::fs::write(from.join("Mod.esp"), b"TES4").unwrap();
+        let big = vec![3u8; (PIECEWISE_FROM + 5) as usize];
+        std::fs::write(from.join("textures").join("big.dds"), &big).unwrap();
+        let mods = t.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let progress = Progress::default();
+        with_progress(&progress, || place_tree(&mods, "Mod", &from)).unwrap();
+        let total = 4 + PIECEWISE_FROM + 5;
+        assert_eq!(progress.total.load(Ordering::Relaxed), total);
+        assert_eq!(progress.done.load(Ordering::Relaxed), total);
+        assert_eq!(progress.phase.load(Ordering::Relaxed), PHASE_COPY);
+        assert_eq!(std::fs::read(mods.join("Mod").join("textures").join("big.dds")).unwrap(), big);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// What is in the staging folder besides its lock file.
+    fn staged_left(mods: &Path) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(mods.join(STAGING)) else { return Vec::new() };
+        let mut left: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "lock").collect();
+        left.sort();
+        left
+    }
+
+    #[test]
+    fn a_place_goes_through_staging_and_leaves_nothing_there() {
+        let t = scratch("staged-place");
+        let from = t.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("Mod.esp"), b"TES4").unwrap();
+        let mods = t.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        assert_eq!(place_tree(&mods, "Mod", &from).unwrap(), "Mod");
+        assert!(mods.join("Mod").join("Mod.esp").is_file());
+        assert!(staged_left(&mods).is_empty(), "{:?}", staged_left(&mods));
+        // A folder of that name already there is refused without a recycle folder.
+        assert!(place_tree(&mods, "Mod", &from).is_err());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_refused_place_leaves_no_mod_folder_and_no_staging() {
+        let t = scratch("staged-refused");
+        let from = t.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("readme.txt"), b"no game files").unwrap();
+        let mods = t.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let e = place_tree(&mods, "Mod", &from).unwrap_err();
+        assert!(e.contains("no plugin and no game files"), "{e}");
+        assert!(!mods.join("Mod").exists());
+        assert!(staged_left(&mods).is_empty(), "{:?}", staged_left(&mods));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_replace_moves_the_old_folder_only_after_the_copy() {
+        let t = scratch("staged-replace");
+        let from = t.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("New.esp"), b"TES4").unwrap();
+        let mods = t.join("mods");
+        let recycle = t.join("recycle");
+        std::fs::create_dir_all(mods.join("Mod")).unwrap();
+        std::fs::write(mods.join("Mod").join("Old.esp"), b"old").unwrap();
+        replace_tree(&mods, "Mod", &from, &recycle).unwrap();
+        assert!(mods.join("Mod").join("New.esp").is_file());
+        assert!(!mods.join("Mod").join("Old.esp").exists());
+        let aside: Vec<_> = std::fs::read_dir(&recycle).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert!(aside[0].join("Old.esp").is_file());
+        assert!(staged_left(&mods).is_empty(), "{:?}", staged_left(&mods));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn stop_during_a_replace_leaves_the_old_mod_where_it_was() {
+        let t = scratch("staged-stop-replace");
+        let from = t.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("New.esp"), b"TES4").unwrap();
+        let mods = t.join("mods");
+        let recycle = t.join("recycle");
+        std::fs::create_dir_all(mods.join("Mod")).unwrap();
+        std::fs::write(mods.join("Mod").join("Old.esp"), b"old").unwrap();
+        let progress = Progress::default();
+        progress.stop.store(true, Ordering::Relaxed);
+        let e = with_progress(&progress, || replace_tree(&mods, "Mod", &from, &recycle)).unwrap_err();
+        assert_eq!(e, STOPPED);
+        // The old mod never moved: the copy goes into staging first.
+        assert_eq!(std::fs::read(mods.join("Mod").join("Old.esp")).unwrap(), b"old");
+        assert!(!mods.join("Mod").join("New.esp").exists());
+        assert!(std::fs::read_dir(&recycle).map(|rd| rd.count()).unwrap_or(0) == 0);
+        assert!(staged_left(&mods).is_empty(), "{:?}", staged_left(&mods));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_start_puts_back_a_mod_an_interrupted_swap_left_in_recycle() {
+        let t = scratch("recover");
+        let mods = t.join("mods");
+        let recycle = t.join("recycle");
+        let root = mods.join(STAGING);
+        std::fs::create_dir_all(&root).unwrap();
+        // Ended between the two renames: the old folder in recycle, no mods/Mod.
+        std::fs::create_dir_all(recycle.join("Mod 100")).unwrap();
+        std::fs::write(recycle.join("Mod 100").join("Old.esp"), b"old").unwrap();
+        std::fs::write(root.join("1-0.journal"), "dest=Mod\naside=Mod 100\n").unwrap();
+        // Ended after the swap: mods/Two is in place, only the journal is left.
+        std::fs::create_dir_all(mods.join("Two")).unwrap();
+        std::fs::write(root.join("1-1.journal"), "dest=Two\naside=Two 100\n").unwrap();
+        // The old folder is gone too: nothing to put back, the journal stays.
+        std::fs::write(root.join("1-2.journal"), "dest=Three\naside=Three 100\n").unwrap();
+        let found = recover_installs(&mods, Some(&recycle));
+        assert_eq!(std::fs::read(mods.join("Mod").join("Old.esp")).unwrap(), b"old");
+        assert!(!recycle.join("Mod 100").exists());
+        assert_eq!(found.done.len(), 2, "{:?}", found.done);
+        assert_eq!(found.failed.len(), 1, "{:?}", found.failed);
+        assert!(found.failed[0].contains("Three"), "{:?}", found.failed);
+        assert_eq!(staged_left(&mods), vec!["1-2.journal".to_string()]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_sweep_removes_dead_copies_but_keeps_journals_and_its_own() {
+        let t = scratch("sweep");
+        let mods = t.join("mods");
+        let root = mods.join(STAGING);
+        let mine = format!("{}-7", std::process::id());
+        for dir in ["1-0", "1-1.ready", "1-2.probe", mine.as_str()] {
+            std::fs::create_dir_all(root.join(dir).join("sub")).unwrap();
+        }
+        std::fs::write(root.join("1-3.journal"), "dest=Mod\naside=Mod 1\n").unwrap();
+        sweep_staging(&mods);
+        assert_eq!(staged_left(&mods), vec!["1-3.journal".to_string(), mine.clone()]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_second_install_waits_for_the_lock() {
+        let t = scratch("lock");
+        let mods = t.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let held = lock_mods(&mods, std::time::Duration::ZERO).unwrap();
+        assert!(held.is_some());
+        // Another thread of this process: the gate is held.
+        let other = mods.clone();
+        let waited = std::thread::spawn(move || lock_mods(&other, std::time::Duration::ZERO).unwrap().is_none()).join().unwrap();
+        assert!(waited);
+        // Another process holds the file lock: its own handle cannot take it either.
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(mods.join(STAGING).join("lock")).unwrap();
+        assert!(matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(held);
+        assert!(file.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_failed_restore_says_where_the_old_folder_is() {
+        let t = scratch("restore");
+        let dest = t.join("mods").join("Mod");
+        let aside = t.join("recycle").join("Mod 1");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&aside).unwrap();
+        // `dest` is still there, so the old folder cannot be put back.
+        let e = restore_aside(Some(aside.clone()), &dest).unwrap_err();
+        assert!(e.contains(&aside.display().to_string()), "{e}");
+        std::fs::remove_dir_all(&dest).unwrap();
+        restore_aside(Some(aside.clone()), &dest).unwrap();
+        assert!(dest.is_dir() && !aside.exists());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_kills_an_outside_tool_and_its_errors_are_read() {
+        let (ok, err) = run_stoppable("sh", &["-c".into(), "echo first >&2; echo second >&2; exit 3".into()]).unwrap();
+        assert!(!ok);
+        assert_eq!(err.lines().next(), Some("first"));
+        let progress = Progress::default();
+        let stop = progress.stop.clone();
+        let started = std::time::Instant::now();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+        });
+        // A grandchild (`sleep`) keeps stderr open after the shell is killed: the runner must not wait for it.
+        let result = with_progress(&progress, || run_stoppable("sh", &["-c".into(), "sleep 30 & sleep 30".into()]));
+        stopper.join().unwrap();
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     }
 }

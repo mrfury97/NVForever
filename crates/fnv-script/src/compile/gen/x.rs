@@ -9,7 +9,9 @@
 //! and `&&` binds tighter than `||` [documented; observed in the bytes the GECK with xNVSE
 //! wrote, docs/spec-notes/ext-bytecode.md]; the other binary operators group left to right
 //! and the compound assignments right to left [hypothesis, probes in
-//! tools/capture/ext-probes/expressions].
+//! tools/capture/ext-probes/expressions]. Unary bitwise NOT `~` is parsed as a
+//! right-associative prefix operator at precedence 12 [hypothesis/design: not listed in
+//! the GECK wiki NVSE Expressions table; see docs/spec-notes/ext-syntax.md].
 //!
 //! A function inside an expression takes up to as many arguments as it has parameters. An
 //! argument is an operand: `Player.GetActorValue Health + 50` is `(GetAV Health) + 50`
@@ -122,6 +124,7 @@ fn prefix(t: &XTok) -> Option<(XUnary, u8)> {
         "#" => (XUnary::Numericize, 25),
         "*" => (XUnary::Unbox, 25),
         "&" => (XUnary::Box, 25),
+        "~" => (XUnary::BitNot, 25),
         "!" => (XUnary::Not, 27),
         _ => return None,
     })
@@ -144,7 +147,7 @@ fn starts_operand(t: Option<&XTok>) -> bool {
     match t {
         Some(t) => match t.kind {
             XKind::Word | XKind::Num | XKind::Str | XKind::Open => true,
-            XKind::Op => matches!(t.text.as_str(), "$" | "#" | "!"),
+            XKind::Op => matches!(t.text.as_str(), "$" | "#" | "!" | "~"),
             _ => false,
         },
         None => false,
@@ -270,11 +273,12 @@ impl Gen<'_> {
             XKind::Num => Some(XExpr::Num { value: t.text.parse().unwrap_or(0.0), text: t.text.clone() }),
             XKind::Str => Some(XExpr::Str { s: t.text.clone() }),
             XKind::Open => {
-                // `(float f)` or `(int i = …)`: the type word of a variable declared there
-                // ([`crate::compile::parse::inline_decls`]) is dropped.
+                // `(float f)`, `(int i = …)`, `(Short bDone == 0)`: the type word of a
+                // variable declared there ([`crate::compile::parse::inline_decls`]) is
+                // dropped.
                 if p.peek().is_some_and(|w| w.kind == XKind::Word && DeclType::from_word(&w.text).is_some())
-                    && p.peek2().is_some_and(|n| n.kind == XKind::Word && self.var(&n.text).is_some())
-                    && p.t.get(p.i + 2).is_some_and(|a| a.kind == XKind::Close || a.is(XKind::Op, "=") || a.is(XKind::Op, ":="))
+                    && p.peek2().is_some_and(|n| n.kind == XKind::Word && !n.text.contains('.') && self.var(&n.text).is_some())
+                    && p.t.get(p.i + 2).is_some_and(|a| matches!(a.kind, XKind::Close | XKind::Op | XKind::LBracket))
                 {
                     p.next();
                 }
@@ -471,6 +475,11 @@ impl Gen<'_> {
             Some((_, n)) => (None, n),
             None => (None, w),
         };
+        // A classic `set Quest.var to ...` becomes `Quest.var := ...` here. Only the
+        // first token names the destination when the RHS needs the extender parser.
+        if let Some(h) = head.filter(|_| self.set_line && p.i == 1 && p.peek().is_some_and(|t| t.is(XKind::Op, ":="))) {
+            return self.remote(h, name).map(val_expr);
+        }
         let is_local = head.is_none() && self.var(name).is_some();
         if !is_local {
             if let Some(f) = self.xfunction(name) {
@@ -744,6 +753,22 @@ impl Gen<'_> {
                 }
                 continue;
             }
+            // Source-only string slots accept bare names as text, even when they
+            // spell an axis or a form. Leave variables and expressions to value parsing.
+            if f.opcode.is_some_and(|o| {
+                self.table.param_enc(o, args.len()) == ParamEnc::String
+                    && self.table.get(o).is_some_and(|f| f.native_decode_deferred)
+            }) && !p.peek2().is_some_and(|n| n.kind == XKind::LBracket || n.is(XKind::Op, "->")) {
+                if let Some(t) = p.peek().filter(|t| {
+                    t.kind == XKind::Word && !t.text.contains('.')
+                        && !self.var(&t.text).is_some_and(|v| matches!(&v.ty, crate::unit::VarType::Other(s) if s == "string_var"))
+                        && (self.form(&t.text).is_some() || self.xfunction(&t.text).is_none())
+                }) {
+                    args.push(XExpr::Str { s: t.text.clone() });
+                    p.next();
+                    continue;
+                }
+            }
             // A string variable given by name to an xNVSE function's plain string
             // parameter, on a line that is that call alone, is its name as text [observed: nvse-sixth,
             // `SetStringIniSetting "sLanguage:General" sText` set the text "sText";
@@ -807,6 +832,9 @@ impl Gen<'_> {
                 }
             }
             let enc = match f.opcode {
+                // A source-only signature takes a string expression, including a string variable.
+                Some(o) if self.table.get(o).is_some_and(|f| f.native_decode_deferred)
+                    && self.table.param_enc(o, args.len()) == ParamEnc::String => ParamEnc::Value,
                 Some(o) => self.table.param_enc(o, args.len()),
                 None if self.axis_param(f, args.len()) => ParamEnc::Axis,
                 None if self.anim_group_param(f, args.len())
@@ -875,6 +903,13 @@ impl Gen<'_> {
                 self.runtime_refusal(f, args.len(), &a);
             }
             args.push(a);
+        }
+        if self.runtime && matches!(&f.func, FuncId::Name(name) if name.eq_ignore_ascii_case("GetEligiblePerksEx")) {
+            if args.is_empty() {
+                self.diag("missing_arguments", true, "GetEligiblePerksEx needs integer flags");
+            } else if args.iter().any(|a| matches!(a, XExpr::Ref { .. } | XExpr::Var { form: true, .. } | XExpr::Str { .. })) {
+                self.diag("wrong_parameter_type", true, "GetEligiblePerksEx accepts integers");
+            }
         }
         Some(args)
     }

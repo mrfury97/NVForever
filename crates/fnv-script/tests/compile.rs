@@ -694,6 +694,73 @@ fn array_functions() {
 }
 
 #[test]
+fn ar_find_erase_unique_handle_uninitialized_and_null_arrays() {
+    let h = run(
+        "array_var uninit\n\
+         array_var nul\n\
+         array_var u1\n\
+         array_var u2\n\
+         array_var live\n\
+         array_var dedup\n\
+         float f1\n\
+         float f2\n\
+         float f3\n\
+         float e1\n\
+         float e2\n\
+         float e3\n\
+         float e4\n\
+         float s1\n\
+         float s2\n\
+         float s3\n\
+         begin GameMode\n\
+         let nul := Ar_Null\n\
+         let f1 := Ar_Find 1, uninit\n\
+         let f2 := Ar_Find \"x\", nul\n\
+         let f3 := Ar_Find 1, nul, 0:5\n\
+         let e1 := Ar_Erase uninit\n\
+         let e2 := Ar_Erase uninit, 0\n\
+         let e3 := Ar_Erase nul, 0:999\n\
+         let u1 := Ar_Unique uninit\n\
+         let u2 := Ar_Unique nul\n\
+         let s1 := Ar_Size u1\n\
+         let s2 := Ar_Size u2\n\
+         let live := Ar_List 10, 20, 10, 30\n\
+         let e4 := Ar_Erase live, (Ar_Find 999, live)\n\
+         let dedup := Ar_Unique live\n\
+         let s3 := Ar_Size dedup\n\
+         end",
+    );
+    assert_eq!(h.0[&7], Value::Num(fnv_script::vm::BAD_NUMERIC_INDEX));
+    assert_eq!(h.0[&8], Value::Num(fnv_script::vm::BAD_NUMERIC_INDEX));
+    assert_eq!(h.0[&9], Value::Num(fnv_script::vm::BAD_NUMERIC_INDEX));
+    assert_eq!(h.0[&10], Value::Num(0.0));
+    assert_eq!(h.0[&11], Value::Num(0.0));
+    assert_eq!(h.0[&12], Value::Num(0.0));
+    assert_eq!(h.0[&13], Value::Num(0.0), "Ar_Erase with Ar_BadNumericIndex erases 0");
+    assert_eq!(h.0[&14], Value::Num(-1.0), "Ar_Unique on uninit returns Ar_Null");
+    assert_eq!(h.0[&15], Value::Num(-1.0), "Ar_Unique on Ar_Null returns Ar_Null");
+    assert_eq!(h.0[&16], Value::Num(3.0), "Ar_Unique on [10, 20, 10, 30] keeps 3 unique items");
+}
+
+#[test]
+fn ar_find_erase_unique_reject_non_array_non_zero_values() {
+    let t = table();
+    for src in [
+        "float f\nbegin GameMode\nlet f := Ar_Find 1, \"not_an_array\"\nend",
+        "float f\nbegin GameMode\nlet f := Ar_Find 1, 42\nend",
+        "float f\nbegin GameMode\nlet f := Ar_Erase \"not_an_array\", 0\nend",
+        "float f\nbegin GameMode\nlet f := Ar_Erase 42, 0:5\nend",
+        "array_var a\nbegin GameMode\nlet a := Ar_Unique \"not_an_array\"\nend",
+        "array_var a\nbegin GameMode\nlet a := Ar_Unique 42\nend",
+    ] {
+        let (c, p) = build(src);
+        let mut h = host_for(&c);
+        let r = Vm::new(&t, &mut h, RunOpts { strict: true, ..RunOpts::default() }).run(&p.blocks[0].body);
+        assert!(matches!(r, Err(fnv_script::vm::VmError::Type(_))), "expected VmError::Type for {src}, got {r:?}");
+    }
+}
+
+#[test]
 fn temporary_arrays_are_freed() {
     let h = run("array_var a\nfloat n\nbegin GameMode\nlet n := Ar_Size (Ar_List 1, 2, 3)\nlet a := Ar_List (Ar_List 1), 2\nlet a := Ar_Null\nend");
     assert_eq!(h.0[&2], Value::Num(3.0));
@@ -1151,9 +1218,61 @@ let t := IsPluginInstalled \"ttw_nvse\"
 let u := IsPluginInstalled \"Not A Plugin\"
 end",
     );
-    assert_eq!(h.0[&1], Value::Num(970.0));
+    assert_eq!(h.0[&1], Value::Num(975.0));
     assert_eq!(h.0[&2], Value::Num(1.0));
     assert_eq!(h.0[&3], Value::Num(0.0));
+}
+
+#[test]
+fn lutana_nvse_plugin_alias_reports_installed_case_insensitively() {
+    let h = run(
+        "float lo
+float hi
+float v_lo
+float v_mix
+float ln
+begin GameMode
+let lo := IsPluginInstalled \"lutana_nvse\"
+let hi := IsPluginInstalled \"LUTANA_NVSE\"
+let v_lo := GetPluginVersion \"lutana_nvse\"
+let v_mix := GetPluginVersion \"Lutana_NVSE\"
+let ln := GetLNVersion
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0));
+    assert_eq!(h.0[&2], Value::Num(1.0));
+    assert_eq!(h.0[&3], Value::Num(19.0));
+    assert_eq!(h.0[&4], Value::Num(19.0));
+    assert_eq!(h.0[&5], Value::Num(57.3));
+}
+
+#[test]
+fn plugins_plus_reports_installed_and_unregistered_aliases_stay_absent() {
+    let h = run(
+        "float i_pl
+float i_pl_hi
+float v_pl
+float i_pp
+float i_vp
+float v_pp
+float v_vp
+begin GameMode
+let i_pl := IsPluginInstalled \"Plugins+\"
+let i_pl_hi := IsPluginInstalled \"PLUGINS+\"
+let v_pl := GetPluginVersion \"plugins+\"
+let i_pp := IsPluginInstalled \"ppNVSE\"
+let i_vp := IsPluginInstalled \"VanillaPluginsPlus\"
+let v_pp := GetPluginVersion \"ppNVSE\"
+let v_vp := GetPluginVersion \"VanillaPluginsPlus\"
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0));
+    assert_eq!(h.0[&2], Value::Num(1.0));
+    assert_eq!(h.0[&3], Value::Num(9999.0));
+    assert_eq!(h.0[&4], Value::Num(0.0));
+    assert_eq!(h.0[&5], Value::Num(0.0));
+    assert_eq!(h.0[&6], Value::Num(-1.0));
+    assert_eq!(h.0[&7], Value::Num(-1.0));
 }
 
 #[test]
@@ -2562,4 +2681,469 @@ fn inline_declarations_in_if_testexpr_and_typed_colon_equals() {
     assert!(warnings(&c, "assignment_to_a_value").is_empty(), "{:?}", c.diags);
     assert!(warnings(&c, "unknown_function").is_empty(), "{:?}", c.diags);
     assert!(c.variables.iter().any(|v| v.name == "iElem"), "{:?}", c.variables);
+}
+
+#[test]
+fn computed_goto_variable_and_expression_targets() {
+    // Literal `GoTo n` and bare `GoTo` keep emitting `Stmt::GoTo`, while non-literal
+    // targets emit `Stmt::GoToExpr`.
+    let (_, p) = build(
+        "int dst\nbegin GameMode\nLabel 0\nGoTo\nGoTo 1\nGoTo dst\nLabel 1\nend",
+    );
+    let b = body(&p);
+    assert!(matches!(b[1], Stmt::GoTo { n: 0 }), "{:?}", b[1]);
+    assert!(matches!(b[2], Stmt::GoTo { n: 1 }), "{:?}", b[2]);
+    assert!(matches!(b[3], Stmt::GoToExpr { .. }), "{:?}", b[3]);
+
+    // Computed trampoline jump via a variable target (`goTo iStackPointer`) to visited labels.
+    let src = "int iStackPointer
+int iStack
+int iOut
+int iInit
+begin GameMode
+  if iInit == 0
+    label 10
+    if iInit
+      set iOut to iOut + 10
+      set iStackPointer to 20
+      goTo 1
+    endif
+    label 20
+    if iInit
+      set iOut to iOut + 20
+      set iStackPointer to 0
+      goTo 1
+    endif
+    set iInit to 1
+    set iStackPointer to 10
+  endif
+  label 1
+  if iStackPointer
+    set iStack to iStack + 1
+    goTo iStackPointer
+  endif
+  return
+end";
+    let h = run(src);
+    assert_eq!(h.0[&1], Value::Num(0.0), "iStackPointer");
+    assert_eq!(h.0[&2], Value::Num(2.0), "iStack");
+    assert_eq!(h.0[&3], Value::Num(30.0), "iOut");
+
+    // Arithmetic expression target `GoTo (idx + 1)` with float truncation (`9.9 + 1` -> 10)
+    // jumping back to a visited `Label 10`.
+    let expr_src = "float idx
+int hit
+begin GameMode
+  let idx := 9.9
+  Label 10
+  let hit += 1
+  if hit < 3
+    GoTo (idx + 1)
+  endif
+end";
+    let h = run(expr_src);
+    assert_eq!(h.0[&2], Value::Num(3.0));
+
+    // Unmatched computed target falls through cleanly without aborting
+    // [observed: 2026-12-08, xNVSE 6.4.9, `wave4_nested_if_label_goto.json`].
+    let miss_src = "int dst
+int after
+begin GameMode
+  let dst := -7
+  GoTo dst
+  let after := 1
+end";
+    let h = run(miss_src);
+    assert_eq!(h.0[&2], Value::Num(1.0));
+}
+
+#[test]
+fn runtime_visited_nested_if_label_goto_parity() {
+    // All 10 verbatim FU-2 probes from `tools/capture/nvse/catalogs/wave4_nested_if_label_goto.json`
+    // [observed: 2026-12-08, Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9].
+
+    // 1. gr_00_z_control_depth0 -> FU2|control_depth0|fwd=1009|bwd=3
+    let h = run(
+        "int fwd
+int bwd
+begin GameMode
+set fwd to 0
+set bwd to 0
+goto 5
+set fwd to 999
+label 5
+set fwd to fwd + 10
+
+label 6
+set bwd to bwd + 1
+if bwd < 3
+    goto 6
+endif
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1009.0), "gr_00_z_control_depth0 fwd");
+    assert_eq!(h.0[&2], Value::Num(3.0), "gr_00_z_control_depth0 bwd");
+
+    // 2. gr_01_fu2_forward -> FU2|forward_into_false_if|x=999|after=1
+    let h = run(
+        "int x
+int after
+begin GameMode
+set x to 0
+set after to 0
+goto 10
+set x to x + 999
+if 0
+    label 10
+    set x to x + 100
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(999.0), "gr_01_fu2_forward x");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_01_fu2_forward after");
+
+    // 3. gr_02_fu2_backward -> FU2|backward_into_false_if|x=0|done=2|after=1
+    let h = run(
+        "int x
+int done
+int after
+begin GameMode
+set x to 0
+set done to 0
+set after to 0
+if 0
+    label 20
+    set x to x + 200
+    set done to 1
+endif
+if done == 0
+    set done to 2
+    goto 20
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(0.0), "gr_02_fu2_backward x");
+    assert_eq!(h.0[&2], Value::Num(2.0), "gr_02_fu2_backward done");
+    assert_eq!(h.0[&3], Value::Num(1.0), "gr_02_fu2_backward after");
+
+    // 4. gr_03_fu2_nested -> FU2|nested_depth2_and_depth3|GUARD_EXIT|trace=9000|step=2|guard=11
+    let h = run(
+        "int target
+int step
+int trace
+int guard
+begin GameMode
+set step to 0
+set trace to 0
+set guard to 0
+
+label 1
+set guard to guard + 1
+if guard > 10
+    Return
+endif
+
+if 1
+    if step == 0
+        set step to 1
+        set target to 30
+        goto target
+    elseif step == 1
+        set step to 2
+        set target to 40
+        goto target
+    endif
+endif
+
+if step == 2
+    set trace to trace + 1000
+    goto 99
+endif
+
+if 0
+    if 0
+        label 30
+        set trace to trace + 30
+    endif
+    set trace to trace + 3
+endif
+if step == 1
+    goto 1
+endif
+
+if 0
+    if 0
+        if 0
+            label 40
+            set trace to trace + 400
+        endif
+        set trace to trace + 40
+    endif
+    set trace to trace + 4
+endif
+if step == 2
+    goto 1
+endif
+
+label 99
+end",
+    );
+    assert_eq!(h.0[&2], Value::Num(2.0), "gr_03_fu2_nested step");
+    assert_eq!(h.0[&3], Value::Num(9000.0), "gr_03_fu2_nested trace");
+    assert_eq!(h.0[&4], Value::Num(11.0), "gr_03_fu2_nested guard");
+
+    // 5. gr_04_fu2_if_else -> FU2|jump_into_if_skips_else|a=2|after=1
+    let h = run(
+        "int a
+int after
+begin GameMode
+set a to 0
+set after to 0
+goto 50
+if 0
+    label 50
+    set a to 1
+else
+    set a to 2
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(2.0), "gr_04_fu2_if_else a");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_04_fu2_if_else after");
+
+    // 6. gr_05_fu2_else -> FU2|jump_into_else_branch|b=1|after=1
+    let h = run(
+        "int b
+int after
+begin GameMode
+set b to 0
+set after to 0
+goto 60
+if 1
+    set b to 1
+else
+    label 60
+    set b to 2
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0), "gr_05_fu2_else b");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_05_fu2_else after");
+
+    // 7. gr_06_fu2_elseif -> FU2|jump_into_elseif_branch|c=3|after=1
+    let h = run(
+        "int c
+int after
+begin GameMode
+set c to 0
+set after to 0
+goto 70
+if 0
+    set c to 1
+elseif 0
+    label 70
+    set c to 2
+else
+    set c to 3
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(3.0), "gr_06_fu2_elseif c");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_06_fu2_elseif after");
+
+    // 8. gr_07_fu2_undef -> FU2|goto_undefined_label|before_goto=1 / reached=1
+    let h = run(
+        "int t
+int reached
+begin GameMode
+set t to 999
+set reached to 0
+goto t
+set reached to 1
+end",
+    );
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_07_fu2_undef reached");
+
+    // 9. gr_08_executed_label_in_if -> FU2|executed_label_in_if_reenter|x=200|pass=1|after=1
+    let h = run(
+        "int pass
+int x
+int after
+begin GameMode
+set pass to 0
+set x to 0
+set after to 0
+if pass == 0
+    label 101
+    set x to x + 100
+else
+    set x to x + 999
+endif
+if pass == 0
+    set pass to 1
+    goto 101
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0), "gr_08_executed_label_in_if pass");
+    assert_eq!(h.0[&2], Value::Num(200.0), "gr_08_executed_label_in_if x");
+    assert_eq!(h.0[&3], Value::Num(1.0), "gr_08_executed_label_in_if after");
+
+    // 10. gr_09_executed_nested_var_goto -> FU2|executed_nested_var_goto|trace=710|pass=2|after=1
+    let h = run(
+        "int pass
+int target
+int trace
+int after
+begin GameMode
+set pass to 0
+set trace to 0
+set after to 0
+
+if pass == 0
+    if 1
+        label 201
+        set trace to trace + 20
+    endif
+    set trace to trace + 2
+endif
+
+if pass == 0
+    if 1
+        if 1
+            label 202
+            set trace to trace + 300
+        endif
+        set trace to trace + 30
+    endif
+    set trace to trace + 3
+endif
+
+if pass == 0
+    set pass to 1
+    set target to 201
+    goto target
+elseif pass == 1
+    set pass to 2
+    set target to 202
+    goto target
+endif
+
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(2.0), "gr_09_executed_nested_var_goto pass");
+    assert_eq!(h.0[&3], Value::Num(710.0), "gr_09_executed_nested_var_goto trace");
+    assert_eq!(h.0[&4], Value::Num(1.0), "gr_09_executed_nested_var_goto after");
+}
+
+#[test]
+fn while_and_foreach_nested_if_goto_to_loop_local_label() {
+    // While: GoTo inside a nested `If` must jump back to a visited loop-local `Label`
+    // (both literal and computed GoTo), while an unvisited GoTo falls through cleanly.
+    let h = run(
+        "int outer
+int inner
+int dst
+int fell_through
+begin GameMode
+set outer to 0
+set inner to 0
+set dst to 1
+set fell_through to 0
+while outer < 2
+    set outer to outer + 1
+    int sub = 0
+    label 1
+    set sub to sub + 1
+    set inner to inner + 1
+    if sub == 1
+        goto 99
+        set fell_through to fell_through + 1
+        goto 1
+    elseif sub == 2
+        goto dst
+    endif
+loop
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(2.0), "while outer iterations");
+    assert_eq!(h.0[&2], Value::Num(6.0), "while inner: 3 sub-passes per outer iteration");
+    assert_eq!(h.0[&4], Value::Num(2.0), "unvisited goto 99 fell through cleanly");
+
+    // ForEach: GoTo inside a nested `If` must jump back to a visited loop-local `Label`.
+    let h = run(
+        "array_var a
+array_var e
+int sum
+int dst
+begin GameMode
+let a := Ar_List 10, 20
+set sum to 0
+set dst to 1
+foreach e <- a
+    int sub = 0
+    label 1
+    set sub to sub + 1
+    let sum += *e
+    if sub == 1
+        goto 1
+    elseif sub == 2
+        goto dst
+    endif
+loop
+end",
+    );
+    assert_eq!(h.0[&3], Value::Num(90.0), "foreach: (10 + 20) * 3 passes = 90");
+}
+
+#[test]
+fn multiline_open_paren_before_begin_function_lambda() {
+    let src = "scn TestMultilineLambda
+begin function {}
+\tref rPromptUDF = (
+\t\tbegin function { int iButton }
+\t\t\tif (iButton == 0)
+\t\t\t\treturn
+\t\t\tendif
+\t\tend)
+end
+";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "unexpected compile errors: {:?}", c.diags);
+}
+
+#[test]
+fn get_is_used_item_equip_type_resolves_equip_type_enum() {
+    let src = "scn TestEquipType
+begin GameMode
+\tif player.GetIsUsedItemEquipType UnarmedWeapons != 1
+\t\treturn
+\tendif
+end
+";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "unexpected compile errors: {:?}", c.diags);
+}
+
+#[test]
+fn pipboy_anim_group_names_compile_with_xedit_codes() {
+    // [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum]
+    let t = table();
+    for (group, code) in [("PipBoy", 167u16), ("PipBoyChild", 178u16)] {
+        let play = compile(&format!("begin GameMode\nPlayGroup {group} 1\nend"), &t, &World, None);
+        assert_eq!(play.errors().count(), 0, "{group}: {:?}", play.diags);
+        assert!(warnings(&play, "unknown_enum_name").is_empty(), "{group}: {:?}", play.diags);
+        assert!(play.bytes.windows(8).any(|w| w[..2] == 0x1013u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", play.bytes);
+        let check = compile(&format!("begin GameMode\nif IsAnimPlaying {group}\nendif\nend"), &t, &World, None);
+        assert_eq!(check.errors().count(), 0, "{group}: {:?}", check.diags);
+        assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
+        assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
+    }
 }

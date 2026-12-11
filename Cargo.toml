@@ -31,4 +31,9 @@ debug = 1
 # runs the tests. Profile and measure from `--release`.
 [profile.release-quick]
 inherits = "release"
+opt-level = 1
+debug = 0
 incremental = true
+
+[profile.release-quick.package."*"]
+opt-level = 3

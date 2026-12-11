@@ -70,6 +70,7 @@ observe)**; the compile cases settle it from the compiled order.
 | 12 | `#` | 1 | To number (ToNumber; ext-strings.md). |
 | 12 | `*` | 1 | Unbox: a string map's "value" element, otherwise the first element (ext-arrays.md). |
 | 12 | `&` | 1 | Box: a one-element array holding the value. |
+| 12 | `~` | 1 | Bitwise NOT [hypothesis: xNVSE unary prefix `~` bitwise NOT at precedence 12 with right-associativity (`~~x`) and integer operand demotion; design: VM evaluates via 64-bit signed `i64` truncating complement alongside `&`, `\|`, `<<`, `>>`, mapping non-finite `NaN`/`±Inf` operands to `0 -> ~0 = -1`]. |
 | 13 | `!` | 1 | Logical not. |
 | 14 | `( )` | — | Grouping. |
 | 15 | `[ ]` | 2 | Subscript: an array element by key, or a one-character string; the inside acts as if parenthesised. |
@@ -243,8 +244,29 @@ no DLL or source consulted].
 
 **Label / GoTo** (FOSE1): `Label n` marks a place, `GoTo n` jumps back to it; `n` is
 0–255 (256 labels; other values do not work); the label must come before the GoTo. The
-pages call it outdated next to while/foreach [documented: Label; Goto]. GoTo to a label
-in a different block, or forwards: open.
+pages call it outdated next to while/foreach [documented: Label; Goto]. Forward GoTo to an
+unvisited label falls through cleanly without jumping (observed below); GoTo to a label in
+a different block: open. FOSE/xNVSE `GoTo` also accepts computed variable
+and expression targets (`GoTo var` / `GoTo <expr>`) [hypothesis]; NVForever compiles
+non-literal `GoTo <expr>` targets separately from literal `GoTo n`, evaluates the target
+expression at run time as a number truncated to `i32` (ignoring non-finite or out-of-`i32`
+values), and resolves it with the same label lookup as literal `GoTo n` [design].
+
+- `[observed]` / `[design]` **VM resolution for runtime-visited labels, nested `If`
+  re-entry, `ScriptWait` resume, and loop escape:** Each block invocation records a
+  `Label n` location (including its enclosing `If`/`ElseIf`/`Else` descent path) only
+  when execution actually passes over `Label n`, overwriting any earlier occurrence of
+  the same label number so consecutive loops reusing the same label each jump to their
+  own latest `Label n` and nested UDF calls cannot clobber the caller's labels. On
+  `GoTo n` or `GoTo <expr>`, the VM jumps only if `Label n` has already been visited in
+  this invocation (re-entering nested `If`/`ElseIf`/`Else` branches even when enclosing
+  conditions are now false, skipping sibling `ElseIf`/`Else` branches, and exiting all
+  enclosing `EndIf` blocks cleanly); any `GoTo` to an unvisited or undefined label falls
+  through cleanly to the next statement without aborting the script [observed:
+  2026-12-08, `wave4_nested_if_label_goto.json`]. A `GoTo n` inside `While` or `ForEach`
+  jumps to a same-body visited label or escapes the loop to an outer visited label. On
+  `ScriptWait` resume, the VM seeds only labels linearly preceding the resume point
+  along its `If` chain [design].
 
 ## 7. Blocks
 
@@ -405,3 +427,7 @@ behaves like `>`: open.
 - [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_34_inline_decl_scope_and_outvar_parens` & `w6d5p2_34b_ifcond_split`] Inline declarations are script-scoped past `endif`/`loop` (`if=42,w=15`), parenthesized out-var inline declarations (`Player.GetPosEx (float px) ...`) and nested inline declarations (`ar_Size (array_var aIn = ...)`) compile and run, and `if TestExpr (int iTe = 77)` / `if eval (int iEq = 5) == 5` compile (`77`, `5`) while bare `if (int iEq = 5) == 5` fails compile: `PROBE|w6d5_34_inline_decl_scope_and_outvar_parens|scope(1:[if=42,w=15])|out(1:1)|cond(0:[FAIL])|nest(1:33)`; `PROBE|w6d5p2_34b_ifcond_split|te(1:77)|eq(0:-9)|ev(1:5)`.
 - [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_35_runtime_compiler_refusals_boundaries`] `ar_Init 2.5 1` compiles (`size=2`), `sv_SubString` and plugin `SetBaseKarma` reject float literals (`37.5`, `37.0`) at compile time while accepting a float variable (`fvar=1`), untyped `GetPackageLocation` is rejected for form params (`gfs=0, ifv=0`), and bare hex `f`/`14` resolve to `0000000F`/`00000014`: `PROBE|w6d5_35_runtime_compiler_refusals_boundaries|nvse(init=1:2,sub=0:[FAIL])|plg(frac=0,dot0=0,fvar=1)|untyped(gfs=0,ifv=0:-9)|hex(1:[0000000F/00000014])`.
 - [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_40_eval_let_nested_and_unquoted_bare_word`] `eval 1 && let iA += 5` and `eval 0 && let iB += 5` short-circuit (`a=15,b=10`), `eval (iC = 9)` returns `1` with `c=9`, spaced `let iD : = 11` compiles (`11`), unquoted `(NoSuchWordXYZ)` evaluates to `"NoSuchWordXYZ"`, and bare AV keyword `Player.GetBaseAVAlt Strength` fails compile (`extAv=0`): `PROBE|w6d5_40_eval_let_nested_and_unquoted_bare_word|nestLet(a=15,b=10)|evAsgn(r=1,c=9)|spaced(1:11)|unq(1:[NoSuchWordXYZ])|extAv(0:[FAIL])`.
+
+### Wave 4 observation: dynamic runtime-visited `Label`/`GoTo` into nested `If` blocks
+
+- [observed: 2026-12-08, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitar 528, pure-vanilla `FalloutNV.esm` + vanilla BSAs in an isolated clean-room staging copy (zero third-party mods), strictly read-only probes `gr_00_z_control_depth0`..`gr_09_executed_nested_var_goto` (`tools/capture/nvse/catalogs/wave4_nested_if_label_goto.json`); zero DLL, PDB, or third-party source consulted] `Label n` is dynamically registered at runtime only when execution passes over `Label n` (including inside nested `If`/`ElseIf`/`Else` blocks); any `GoTo` to an unvisited or undefined label (forward at depth 0, or forward/backward into an unentered `if 0`/`elseif 0`/`else`) falls through cleanly to the next statement without aborting the script; once a `Label n` inside a nested `If` (depth 1, 2, or 3) has been executed at runtime, literal or variable `GoTo` re-enters that branch even when the enclosing `If` condition is now false, skips sibling `Else`/`ElseIf` branches cleanly, and exits all enclosing `EndIf` blocks cleanly: `FU2|control_depth0|fwd=1009|bwd=3`; `FU2|forward_into_false_if|x=999|after=1`; `FU2|backward_into_false_if|x=0|done=2|after=1`; `FU2|nested_depth2_and_depth3|GUARD_EXIT|trace=9000|step=2|guard=11`; `FU2|jump_into_if_skips_else|a=2|after=1`; `FU2|jump_into_else_branch|b=1|after=1`; `FU2|jump_into_elseif_branch|c=3|after=1`; `FU2|goto_undefined_label|before_goto=1` / `FU2|goto_undefined_label|reached=1`; `FU2|executed_label_in_if_reenter|x=200|pass=1|after=1`; `FU2|executed_nested_var_goto|trace=710|pass=2|after=1`.

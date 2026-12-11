@@ -286,6 +286,28 @@ fn held_and_queued_transforms_expire_on_direct_player_model_replacement() {
 }
 
 #[test]
+fn a_held_turn_or_place_marks_its_node_while_the_hold_lives() {
+    let (mut app, _files, third, first) = naming_fixture();
+    let (third_bone, first_bone) = (third.1.nodes[1], first.1.nodes[1]);
+    let marked = |app: &App, e: Entity| app.world().get::<ScriptHeldNode>(e).is_some();
+    // A turn held on the third-person model's bone; only a scale on the first-person one's.
+    call(&mut app, "setnifblockrotation", &[XVal::Str("SharedBone".into()), XVal::Num(10.0), XVal::Num(20.0), XVal::Num(30.0), XVal::Num(0.0), XVal::Num(1.0)]);
+    call(&mut app, "setnifblockscale", &[XVal::Str("SharedBone".into()), XVal::Num(2.0), XVal::Num(2.0)]);
+    app.update();
+    assert!(marked(&app, third_bone));
+    assert!(!marked(&app, first_bone), "a scale is neither a turn nor a place");
+    call(&mut app, "setnifblocktranslation", &[XVal::Str("SharedBone".into()), XVal::Num(7.0), XVal::Num(8.0), XVal::Num(9.0), XVal::Num(2.0)]);
+    app.update();
+    assert!(marked(&app, first_bone));
+    // Taken out of its model, the node's hold ends, and its mark with it.
+    let elsewhere = app.world_mut().spawn(Transform::IDENTITY).id();
+    app.world_mut().entity_mut(third_bone).insert(ChildOf(elsewhere));
+    app.update();
+    assert!(!marked(&app, third_bone));
+    assert!(marked(&app, first_bone));
+}
+
+#[test]
 fn disappearance_and_reappearance_never_transfer_first_rig_holds_or_fall_back() {
     let (mut app, _files, third, first) = naming_fixture();
     call(&mut app, "setnifblockscale", &[XVal::Str("SharedBone".into()), XVal::Num(2.0), XVal::Num(2.0)]);
@@ -934,4 +956,119 @@ fn a_scripted_tint_stays_drawn_after_a_swap_to_another_authored_set() {
     assert!(m.base.metallic_roughness_texture.is_some());
     assert_ne!(m.base.metallic_roughness_texture, materials.get(&private).unwrap().base.metallic_roughness_texture, "not the old set's maps");
     assert_eq!(m.base.specular_tint, red, "the scripted colour stays drawn across the new set");
+}
+
+#[test]
+fn pipboy_glow_preserves_script_nif_hidden_change_via_nif_mirror() {
+    use crate::pipboy_arm::{show_screen, PipBoyPart};
+    use nvf_play::pipboy::{Page, Phase, PipBoy, PipBoyScreen};
+
+    let (mut app, _authored_files) = crate::outfits::tests::asset_fixture();
+    let forms = Box::leak(Box::<fnv_sim::FormStore>::default());
+    let refs = Box::leak(Box::<fnv_sim::RefTable>::default());
+    let game = crate::outfits::tests::game(fnv_sim::World::new(forms, refs, Default::default()));
+
+    let third = rig(app.world_mut(), "ThirdRoot", 30.0);
+    let first_root = app.world_mut().spawn((Transform::IDENTITY, Visibility::Inherited)).id();
+    let items_node = app.world_mut().spawn((Name::new("ItemsGlow"), Transform::IDENTITY, NifHidden, Visibility::Hidden, ChildOf(first_root))).id();
+    let data_node = app.world_mut().spawn((Name::new("DataGlow"), Transform::IDENTITY, NifHidden, Visibility::Hidden, ChildOf(first_root))).id();
+    let items_mesh = app.world_mut().spawn((
+        PipBoyPart::Glow(Page::Items),
+        MeshMaterial3d::<NifMaterial>::default(),
+        Transform::IDENTITY,
+        Visibility::Inherited,
+        ChildOf(items_node),
+    )).id();
+    let data_mesh = app.world_mut().spawn((
+        PipBoyPart::Glow(Page::Data),
+        MeshMaterial3d::<NifMaterial>::default(),
+        Transform::IDENTITY,
+        Visibility::Inherited,
+        ChildOf(data_node),
+    )).id();
+
+    let first_skel = nvf_assets::actor::PreparedSkeleton {
+        names: vec![Some("FirstRoot".into()), Some("ItemsGlow".into()), Some("DataGlow".into())],
+        parents: vec![None, Some(0), Some(0)],
+        locals: vec![Transform::IDENTITY, Transform::IDENTITY, Transform::IDENTITY],
+        ..Default::default()
+    };
+    let first = (first_root, ActorRig {
+        reference: FormId::PLAYER_REF.0,
+        base: FormId::PLAYER_BASE.0,
+        body: FormId::PLAYER_BASE.0,
+        skeleton: "authored-first-pipboy.nif".into(),
+        skel: Arc::new(first_skel),
+        nodes: vec![first_root, items_node, data_node],
+        base_scale: 1.0,
+    });
+
+    app.insert_resource(crate::player_body::PlayerBody::synthetic_script_models(third, Some(first)))
+        .insert_resource(TestMemory::default())
+        .insert_resource(TestGame(game))
+        .insert_resource(nvf_play::control::PlayerControl::default())
+        .init_resource::<PipBoy>()
+        .init_resource::<crate::stealth_field::StealthField>()
+        .insert_resource(PipBoyScreen {
+            image: Handle::default(),
+            camera: Entity::PLACEHOLDER,
+            on_model: true,
+            pointer: None,
+            scale: 1.0,
+        })
+        .add_systems(Update, show_screen)
+        .add_systems(PostUpdate, produce);
+
+    // Watch PLAYER_REF so nif_mirror publishes the first-person tree on Frame 1.
+    call(&mut app, "getnifblockflag", &[XVal::Str("ItemsGlow".into()), XVal::Num(0.0), XVal::Num(2.0)]);
+
+    // Frame 1: while lowered, ItemsGlow/DataGlow stay NifHidden + Hidden and nif_mirror publishes the first-person tree.
+    app.update();
+    assert!(app.world().get::<NifHidden>(items_node).is_some());
+    assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Hidden);
+    assert!(app.world().get::<NifHidden>(data_node).is_some());
+
+    // Frame 2: Pip-Boy raises on ITEMS -> show_screen temporarily clears NifHidden on ItemsGlow.
+    app.world_mut().resource_mut::<PipBoy>().phase = Phase::Up;
+    app.world_mut().resource_mut::<PipBoy>().page = Page::Items;
+    app.update();
+    assert!(app.world().get::<NifHidden>(items_node).is_none());
+    assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Inherited);
+    assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Inherited);
+
+    // Frame 3: while Pip-Boy is up, a script explicitly clears NifHidden (bit 0 = 0) on ItemsGlow via nif_mirror (first-person pcModel = 2).
+    call(&mut app, "setnifblockflag", &[XVal::Str("ItemsGlow".into()), XVal::Num(0.0), XVal::Num(0.0), XVal::Num(2.0)]);
+    app.update();
+    assert_eq!(app.world().get::<NifHiddenRevision>(items_node), Some(&NifHiddenRevision(1)));
+    assert!(app.world().get::<NifHidden>(items_node).is_none());
+    assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Inherited);
+
+    // Frame 4: switch to DATA -> ItemsGlow must stay unhidden (script's clear preserved), while DataGlow unhides.
+    app.world_mut().resource_mut::<PipBoy>().page = Page::Data;
+    app.update();
+    assert!(app.world().get::<NifHidden>(items_node).is_none(), "script's clear of NifHidden must survive page switch");
+    assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Inherited, "ItemsGlow must not be forced back to Visibility::Hidden");
+    assert!(app.world().get::<NifHidden>(data_node).is_none());
+    assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Inherited);
+    assert_eq!(*app.world().get::<Visibility>(data_mesh).unwrap(), Visibility::Inherited);
+
+    // Frame 5: lower Pip-Boy -> ItemsGlow STILL stays unhidden, while untouched DataGlow restores NifHidden + Hidden.
+    app.world_mut().resource_mut::<PipBoy>().phase = Phase::Down;
+    app.update();
+    assert!(app.world().get::<NifHidden>(items_node).is_none(), "script's clear of NifHidden must survive lowering");
+    assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Inherited);
+    assert!(app.world().get::<NifHidden>(data_node).is_some(), "untouched DataGlow restores NifHidden on lower");
+    assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Hidden);
+
+    // Frame 6-7: raise on DATA, then script explicitly re-sets NifHidden (bit 0 = 1) and Pip-Boy lowers -> stays hidden.
+    app.world_mut().resource_mut::<PipBoy>().phase = Phase::Up;
+    app.world_mut().resource_mut::<PipBoy>().page = Page::Data;
+    app.update();
+    assert!(app.world().get::<NifHidden>(data_node).is_none());
+    call(&mut app, "setnifblockflag", &[XVal::Str("DataGlow".into()), XVal::Num(0.0), XVal::Num(1.0), XVal::Num(2.0)]);
+    app.world_mut().resource_mut::<PipBoy>().phase = Phase::Down;
+    app.update();
+    assert_eq!(app.world().get::<NifHiddenRevision>(data_node), Some(&NifHiddenRevision(1)));
+    assert!(app.world().get::<NifHidden>(data_node).is_some());
+    assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Hidden);
 }

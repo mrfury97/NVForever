@@ -17,6 +17,9 @@ pub const PLACEHOLDER_SHARE: f64 = 0.25;
 /// See [`PLACEHOLDER_SHARE`].
 pub const PLACEHOLDER_SECONDS: f64 = 0.25;
 
+/// [design] Silent pilot responses persist across several 60 Hz simulation ticks.
+const SILENT_PILOT_SECONDS: f64 = 0.05;
+
 /// Whether a voice file of `sound` seconds is a placeholder for a response of `chars`
 /// characters ([`PLACEHOLDER_SHARE`]).
 pub fn is_placeholder(sound: f64, chars: usize) -> bool {
@@ -85,6 +88,9 @@ impl Game<'_> {
     /// itself is no other actor, and its file (in the record's own voice type) would bring
     /// back the voice the actor does not have (issue #1051).
     pub fn response_seconds_voiced(&self, placed_base: Option<FormId>, voice_base: Option<FormId>, info: FormId, response: usize) -> f64 {
+        if self.cfg.fast_silent_voice {
+            return SILENT_PILOT_SECONDS;
+        }
         let voice = self.voice.as_ref();
         let own = match self.voice_override(voice_base) {
             Some(vt) => voice.and_then(|v| v.response_seconds_in_voice(info, response, vt)),

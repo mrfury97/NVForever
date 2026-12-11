@@ -283,7 +283,8 @@ impl Game<'_> {
         for f in hs {
             let args = if gained { vec![XVal::Ref(perk.0), XVal::Num(f64::from(before)), XVal::Num(f64::from(after))] } else { vec![XVal::Ref(perk.0)] };
             if let Err(error) = self.run_function(&f, None, args, None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar perk handler".into(), error);
+                let kind = if gained { "JohnnyGuitar perk added handler" } else { "JohnnyGuitar perk removed handler" };
+                self.handler_failed(self.handler_unit(kind, &f), error);
             }
         }
     }
@@ -303,7 +304,7 @@ impl Game<'_> {
             }
             let args = vec![XVal::Num(f64::from(code)), XVal::Num(o), XVal::Num(n)];
             if let Err(error) = self.run_function(&f, None, args, None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar actor value handler".into(), error);
+                self.handler_failed(self.handler_unit("JohnnyGuitar actor value handler", &f), error);
             }
         }
         self.gaps.av_telling = was;
@@ -321,7 +322,8 @@ impl Game<'_> {
             .collect();
         for f in hs {
             if let Err(error) = self.run_function(&f, None, vec![XVal::Ref(quest.0)], None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar quest handler".into(), error);
+                let kind = if started { "JohnnyGuitar start quest handler" } else { "JohnnyGuitar stop quest handler" };
+                self.handler_failed(self.handler_unit(kind, &f), error);
             }
         }
     }
@@ -892,10 +894,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             XVal::Num(form(args, 0).map(|f| base(g, f)).and_then(|b| g.destruction(b)).map_or(0, |d| d.stages.len()) as f64)
         }
         // ---- weapons ----
-        // ShowOff's index into DNAM flags1 [observed: gaps4, the 10mm pistol reads 0 on
-        // 0–5 and SetWeaponFlag 5 1 reads back 1; documented: WeaponHasFlag /
-        // SetWeaponFlag aliases GetWeaponHasFlag / SetWeaponHasFlag, calling reference
-        // weaponRefr or optional weapon baseForm].
+        // ShowOff's 32-bit index into WEAP DNAM flags: bits 0–7 are `DNAM/flags1`,
+        // bits 8–31 are `DNAM/flags2` (`k - 8`: e.g. 16 = Don't Use 3rd Person IS
+        // Animations, 20 = Scope has NightVision, 21 = Scope from Mod) [observed: gaps4,
+        // the 10mm pistol reads 0 on 0–5 and SetWeaponFlag 5 1 reads back 1; documented:
+        // WeaponHasFlag / SetWeaponFlag aliases GetWeaponHasFlag / SetWeaponHasFlag,
+        // calling reference weaponRefr or optional weapon baseForm; hypothesis: ShowOff
+        // WeaponHasFlag/SetWeaponFlag indices 8..=31 map consecutively to DNAM/flags2
+        // bits 0..=23; gaps4 live observation covers indices 0..=5].
         "weaponhasflag" | "getweaponhasflag" | "setweaponflag" | "setweaponhasflag" => {
             let set = matches!(name, "setweaponflag" | "setweaponhasflag");
             let resolve_weapon = |g: &Game, f: FormId| -> Option<FormId> {
@@ -912,20 +918,24 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 None => subject.and_then(|r| resolve_weapon(g, r).or_else(|| crate::functions::items::equipped_weapon(g, r))),
             };
             let Some(w) = w else { return Some(Ok(zero)) };
-            let flags = match crate::nvse::record_value(g, w, "DNAM", "flags1") {
-                Some(XVal::Num(x)) => x as u64,
-                _ => 0,
-            };
             let k = num(args, 0, -1.0);
             if !(0.0..32.0).contains(&k) {
                 return Some(Ok(zero));
             }
+            let k = k as u64;
+            let (field_name, bit) = if k < 8 { ("flags1", k) } else { ("flags2", k - 8) };
+            let flags = match crate::nvse::record_value(g, w, "DNAM", field_name) {
+                Some(XVal::Num(x)) => x as u64,
+                _ => 0,
+            };
             if !set {
-                return Some(Ok(yes(flags >> (k as u64) & 1 != 0)));
+                return Some(Ok(yes((flags >> bit) & 1 != 0)));
             }
-            let new = if num(args, 1, 0.0) != 0.0 { flags | 1 << (k as u64) } else { flags & !(1 << (k as u64)) };
-            g.field_overrides.insert((w, "DNAM/flags1".into()), XVal::Num(new as f64));
-            g.playable_overrides.remove(&w);
+            let new = if num(args, 1, 0.0) != 0.0 { flags | (1 << bit) } else { flags & !(1 << bit) };
+            g.field_overrides.insert((w, format!("DNAM/{field_name}")), XVal::Num(new as f64));
+            if k < 8 {
+                g.playable_overrides.remove(&w);
+            }
             zero
         }
         "getweaponsound" | "setweaponsound" => {
@@ -1137,6 +1147,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let (Some(a), Some(item)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
             let n = g.world.item_count(a, item).unwrap_or(0).min(num(args, 1, 1.0).max(1.0) as i32);
             if n > 0 {
+                g.itr_before_weapon_stack_drop(a, item, n, fnv_sim::inventory::Pick::ANY);
                 if let Ok(made) = g.world.drop_item(a, item, n) {
                     g.emit(crate::trace::EventKind::ItemRemoved { from: a, item, count: n, silent: false });
                     for r in made {
@@ -1255,9 +1266,16 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // True for any active combat target of `a`, not only its primary target
         // [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30,
         // w6d8p2_19_combat_multi_target_active: wB=1 wC=1 priB=1 priC=0 tgtSz=2].
+        // For `PLAYER_REF`, require actual combat rather than out-of-combat aiming or
+        // recent-hit reticle state [hypothesis: mirrors `player_in_combat()` for `t`].
         "isincombatwith" => yes(subject.zip(form(args, 0)).is_some_and(|(a, t)| {
-            g.combat_target_of(a) == Some(t)
-                || g.awareness.get(a).is_some_and(|x| x.state.in_combat() && x.targets.contains_key(&t))
+            if a == FormId::PLAYER_REF {
+                g.awareness.get(t).is_some_and(|x| x.hunts(FormId::PLAYER_REF))
+                    && g.present_in_loaded_space(t, g.space_of(FormId::PLAYER_REF))
+            } else {
+                g.combat_target_of(a) == Some(t)
+                    || g.awareness.get(a).is_some_and(|x| x.state.in_combat() && x.targets.contains_key(&t))
+            }
         })),
         "setactorgravitymult" => {
             if let Some(r) = subject {
@@ -1364,6 +1382,19 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
+        // `[ref.]GetRespawn [baseForm]` (5388 / 0x150C, built-in NVSE/xNVSE command):
+        // returns 1 only on a placed actor reference (`ref.GetRespawn`) whose actor base
+        // has the Respawn flag, and 0 for containers (both `CONT` Respawns and after
+        // `SetContainerRespawns 1`), base-form calls (`GetRespawn baseForm`), non-actor
+        // base forms (`MISC`/`WEAP`), or no target [observed: FalloutNV.exe 1.4.0.525,
+        // xNVSE 6.4.9, JIP LN 57.30, JohnnyGuitar 5.28, 2026-12-08, GSDocMitchellHouse,
+        // FalloutNV.esm only, isolated clean-room staging, committed probe
+        // `w4_p6850_get_respawn` in `tools/capture/nvse/catalogs/wave4_get_respawn.json`;
+        // unprobed edge cases: leveled/templated actor refs (`LVLN`/`LVLC`), live
+        // `SetActorBaseFlagsLow` overrides, placed non-actor refs, and `ref.GetRespawn arg`
+        // passed both a calling ref and an argument -> routed via `Game::respawns(subject)`
+        // when `subject` is present [hypothesis / design]].
+        "getrespawn" => yes(subject.is_some_and(|r| g.respawns(r))),
         // On the reference, not its base [observed: gaps8, Doc 0 then 1 then 0, the base
         // 0].
         "getinteractiondisabled" => yes(subject.is_some_and(|r| g.gaps.interaction_disabled.contains(&r))),
@@ -1968,7 +1999,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let thief = subject.unwrap_or(FormId::PLAYER_REF);
             if let (Some(r), true, false) = (form(args, 0), thief == FormId::PLAYER_REF, num(args, 1, 0.0) != 0.0) {
                 let item = base(g, r);
-                g.player_stole(Some(r), None, item, 1);
+                g.send_stealing_alarm(r, item);
             }
             zero
         }
@@ -1980,14 +2011,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 None => XVal::Num(-2048.0),
             }
         }
-        // `[filter] [maxRange]`: the distance along the crosshair to what it meets (the engine's
-        // crosshair ray) [observed: gaps8, 93.84 on the save]; -1 for nothing there
-        // [documented: GetReticleRange, -1 when the point is invalid].
-        "getreticlerange" => {
-            let hit = g.senses.reticle.as_ref().and_then(|r| r.hit);
-            let max = num(args, 1, 0.0);
-            XVal::Num(hit.map_or(-1.0, |h| f64::from(h).min(if max > 0.0 { max } else { f64::MAX })))
-        }
+        // `[filter] [maxRange]`: distance from `PlayerREF`'s base position to the reticle
+        // target point [observed: 2026-12-09, FNV 1.4.0.525 (040020D0) + xNVSE 6.4.9 +
+        // JIP LN 57.30, committed probe `w6_reticle_range_miss_and_filter` in
+        // `tools/capture/nvse/catalogs/wave6_reticle_range.json`]. Omitted `maxRange`
+        // (`args.len() < 2`) returns `-1` on miss; explicit `maxRange` returns
+        // `dist(player_pos, ret.start + ret.dir * maxRange)` on miss/nonpositive
+        // (`0` -> `ret.start`, `-1` -> `ret.start - ret.dir`), and `filter` `8`/`19`
+        // skips actors (`CastKind::CameraClearance`) while `0`/`6` hit actors
+        // (`CastKind::World`). Unprobed filter codes via `CastKind::World` and headless
+        // fallback to `ret.hit` / `ret.start` remain [design].
+        "getreticlerange" => XVal::Num(reticle_range(g, args)),
         // An attack is on the way: the body's attack, follow-through or return action
         // [documented: IsAttacking; observed: gaps4, 0 standing; hypothesis: the actions].
         "isattacking" => {
@@ -2019,8 +2053,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // no such limit, so it answers 1 [design, owner 2026-11-08: TTW's start-up check
         // `GetIsLAA == 0` showed "4GB patch missing" (TTW4GBMissingMessage)].
         "getislaa" => XVal::Num(1.0),
-        // The open menu's code, 0 in game mode [observed: gaps3, 0].
-        "getactivemenumode" => XVal::Num(g.menu.or_else(|| g.menu_open(crate::game::menus::START).then_some(crate::game::menus::START)).map_or(0.0, f64::from)),
+        // The open menu's code, 0 in game mode [observed: gaps3, 0]. Includes open
+        // Dialogue (1009) and the closing menu during OnMenuClose dispatch [design].
+        "getactivemenumode" => XVal::Num(
+            g.menu
+                .or_else(|| g.dialogue.as_ref().map(|_| crate::game::menus::DIALOGUE))
+                .or(g.closing_menu)
+                .or_else(|| g.menu_open(crate::game::menus::START).then_some(crate::game::menus::START))
+                .map_or(0.0, f64::from),
+        ),
         // [observed: gaps3, 1]
         "getglobaltimemultiplier" => XVal::Num(g.ui.time_multiplier.unwrap_or(1.0)),
         // Activation-range object water, through the same effective ACTI/WNAM
@@ -2041,6 +2082,63 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         _ => return None,
     };
     Some(Ok(v))
+}
+
+fn ray_point(start: [f32; 3], dir: [f32; 3], d: f32) -> [f32; 3] {
+    [start[0] + dir[0] * d, start[1] + dir[1] * d, start[2] + dir[2] * d]
+}
+
+/// Evaluates `GetReticleRange [filter] [maxRange]` from `PlayerREF`'s base position
+/// [observed: `w6_reticle_range_miss_and_filter`; `tools/capture/nvse/catalogs/wave6_reticle_range.json`].
+/// Routing `8 | 19` through `CastKind::CameraClearance` and unprobed filter values through
+/// `CastKind::World`, plus headless fallbacks when no physics caster or player position
+/// is present, are [design].
+fn reticle_range(g: &mut Game<'_>, args: &[XVal]) -> f64 {
+    let Some(ret) = g.senses.reticle else {
+        return -1.0;
+    };
+    let origin = g.ref_pos_rot(FormId::PLAYER_REF).map_or(ret.start, |(p, _)| p);
+    let filter = num(args, 0, 0.0) as i64;
+    let kind = match filter {
+        8 | 19 => crate::ray::CastKind::CameraClearance,
+        _ => crate::ray::CastKind::World,
+    };
+    let pt = if args.len() < 2 {
+        if matches!(filter, 8 | 19) && crate::ray::has_caster() {
+            let to = ray_point(ret.start, ret.dir, crate::functions::senses::RETICLE_REACH);
+            match crate::ray::cast_hit(ret.start, to, kind) {
+                Some(h) => h.point,
+                None => return -1.0,
+            }
+        } else {
+            match ret.hit {
+                Some(d) => ray_point(ret.start, ret.dir, d),
+                None => return -1.0,
+            }
+        }
+    } else {
+        let raw_max = num(args, 1, 0.0) as f32;
+        let max = if raw_max.is_finite() { raw_max } else { 0.0 };
+        let to = ray_point(ret.start, ret.dir, max);
+        if crate::ray::has_caster() {
+            if max == 0.0 {
+                ret.start
+            } else {
+                crate::ray::cast_hit(ret.start, to, kind).map_or(to, |h| h.point)
+            }
+        } else if max > 0.0 {
+            match ret.hit.filter(|&d| d <= max) {
+                Some(d) => ray_point(ret.start, ret.dir, d),
+                None => to,
+            }
+        } else {
+            to
+        }
+    };
+    let dx = f64::from(pt[0]) - f64::from(origin[0]);
+    let dy = f64::from(pt[1]) - f64::from(origin[1]);
+    let dz = f64::from(pt[2]) - f64::from(origin[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 /// Actors currently in the loaded cells (`GetActorsByProcessingLevel 0`): placed `ACHR`/`ACRE`

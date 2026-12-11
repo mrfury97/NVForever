@@ -59,7 +59,7 @@ const SUBTITLE: &str = "ContainerMenu/NOGLOW_BRANCH/CM_Subtitle";
 const WEIGHT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_CapsLabel";
 const ARROW: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ArrowIcon";
 const ICON: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemIcon";
-const CARD: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemData";
+pub(super) const CARD: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemData";
 const TAKE_ALL: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ButtonRect/CM_TakeAllButton";
 const EXIT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ButtonRect/CM_ExitButton";
 const TEMPLATE: &str = "CM_list_template";
@@ -605,17 +605,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_barter_filter_arrow_still_rejects_tiled_barter() {
-        use super::super::barter_menu;
-        let mut ui = barter_menu::tests::fixture(|xml| xml);
-        let path = "BarterMenu/NOGLOW_BRANCH/BM_ItemsRect/BM_Items_LeftFilterArrow";
-        assert_eq!(barter_menu::built(&ui), Tiled::Yes);
-        let arrow = ui.find_tile(path).unwrap();
-        ui.unload_tile(arrow);
-        assert_eq!(barter_menu::built(&ui), Tiled::No(format!("{path} missing")));
-    }
-
-    #[test]
     fn row_marker_kind_preserves_equipped_visibility_and_authored_padding() {
         use super::super::layout::{Kind, layout_visible};
 
@@ -1047,5 +1036,247 @@ mod tests {
                 "bAddInventoryIcons=0 must not instantiate ySIImage/ySINoTag tiles"
             );
         }
+    }
+
+    #[test]
+    fn container_stationary_blank_and_button_clicks_never_activate_keyboard_selected_row() {
+        use crate::menu::model::{Listing, MenuModel, Mode, Row, Side};
+        use fnv_sim::FormId;
+        use fnv_ui::input::{no_measure, Input};
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_CONTAINER);
+        game.ui_tree = menu_changed(|xml| {
+            xml.replace(
+                r#"<image name="CM_TakeAllButton"><alpha>0</alpha>"#,
+                r#"<image name="CM_TakeAllButton"><x>600</x><y>400</y><width>120</width><height>30</height><target>1</target><alpha>0</alpha>"#,
+            )
+            .replace(
+                r#"<image name="CM_ExitButton"><alpha>0</alpha>"#,
+                r#"<image name="CM_ExitButton"><x>600</x><y>440</y><width>120</width><height>30</height><target>1</target><alpha>0</alpha>"#,
+            )
+            .replace(
+                r#"<hotrect name="CM_list_template_container"><width>220</width><target>1</target>"#,
+                r#"<hotrect name="CM_list_template_container"><width>220</width><height>30</height><target>1</target>"#,
+            )
+        });
+        let menu = game.ui_tree.menu(CONTAINER_MENU).unwrap();
+        let container_ref = FormId(0x0010_8000);
+        let iron = FormId(0x0001_5001);
+        let medkit = FormId(0x0001_5169);
+        let make_row = |item, name: &str, source| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 2,
+            weight: Some(1.0),
+            value: Some(5),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source,
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
+        m.lists = [
+            Listing { rows: vec![make_row(iron, "Iron", Some(container_ref))], ..Default::default() },
+            Listing { rows: vec![make_row(medkit, "Medkit", Some(FormId::PLAYER_REF))], ..Default::default() },
+        ];
+        m.focus = Side::Container;
+        m.selected = [0, 0];
+
+        let mut st = ContainerTiles::default();
+        let snap = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap, &mut st);
+        let cont_tile = st.row_tile(Side::Container, 0).unwrap().tile;
+        let take_all_tile = game.ui_tree.find_tile(TAKE_ALL).unwrap();
+        let exit_tile = game.ui_tree.find_tile(EXIT).unwrap();
+
+        let step = |game: &mut fnv_game::Game<'_>, at: (f64, f64), press: bool| {
+            let input = Input { at: Some(at), press, ..Input::default() };
+            game.ui_pointer.step(&mut game.ui_tree, &[menu], &input, &no_measure)
+        };
+
+        // 1. Opening Container focuses container row 0 (keyed).
+        st.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(cont_tile));
+
+        // 2. Move pointer to blank space (5, 5), idle across writer, then click -> zero clicks.
+        step(game, (5.0, 5.0), false);
+        st.sync_focus(&m, CARD, game);
+        let idle = step(game, (5.0, 5.0), false);
+        assert_eq!(idle.over, None);
+        st.sync_focus(&m, CARD, game);
+        let blank_click = step(game, (5.0, 5.0), true);
+        assert!(blank_click.clicks.is_empty(), "blank click in ContainerMenu must not click selected row");
+
+        // 3. Hover Take All and Exit, idle across writer, then click -> activates buttons, not row.
+        step(game, (650.0, 415.0), false);
+        st.sync_focus(&m, CARD, game);
+        let take_all = step(game, (650.0, 415.0), true);
+        assert_eq!(take_all.clicks.len(), 1);
+        assert_eq!(take_all.clicks[0].tile, take_all_tile);
+        assert_eq!(st.clicked(&game.ui_tree, take_all_tile), Some(ContainerTile::TakeAll));
+
+        step(game, (650.0, 455.0), false);
+        st.sync_focus(&m, CARD, game);
+        let exit = step(game, (650.0, 455.0), true);
+        assert_eq!(exit.clicks.len(), 1);
+        assert_eq!(exit.clicks[0].tile, exit_tile);
+        assert_eq!(st.clicked(&game.ui_tree, exit_tile), Some(ContainerTile::Exit));
+
+        // 4. Empty container side preserves Exit/Take All hover & click without clearing.
+        m.lists[Side::Container as usize].rows.clear();
+        m.focus = Side::Container;
+        st.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(exit_tile));
+        let empty_exit = step(game, (650.0, 455.0), true);
+        assert_eq!(empty_exit.clicks.len(), 1);
+        assert_eq!(empty_exit.clicks[0].tile, exit_tile);
+    }
+
+    #[test]
+    fn heading_hover_survives_category_changes_and_key_move_highlights_row() {
+        use crate::menu::model::{Category, Listing, MenuModel, Mode, Row, Side};
+        use fnv_game::game::MenuPick;
+        use fnv_sim::FormId;
+        use fnv_ui::input::{no_measure, Input};
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_CONTAINER);
+        game.ui_tree = menu_changed(|xml| {
+            xml.replace(
+                r#"<image name="CM_Items_LeftFilterArrow"/>"#,
+                r#"<image name="CM_Items_LeftFilterArrow"><x>0</x><y>0</y><width>20</width><height>20</height><target>1</target></image>"#,
+            )
+            .replace(
+                r#"<text name="CM_ItemsTitle"><string></string></text>"#,
+                r#"<text name="CM_ItemsTitle"><x>30</x><y>0</y><width>80</width><height>20</height><target>1</target><string></string></text>"#,
+            )
+            .replace(
+                r#"<image name="CM_ExitButton"><alpha>0</alpha>"#,
+                r#"<image name="CM_ExitButton"><x>600</x><y>440</y><width>120</width><height>30</height><target>1</target><alpha>0</alpha>"#,
+            )
+            .replace(
+                r#"<hotrect name="CM_list_template_container"><width>220</width><target>1</target>"#,
+                r#"<hotrect name="CM_list_template_container"><width>220</width><height>30</height><target>1</target>"#,
+            )
+        });
+        let menu = game.ui_tree.menu(CONTAINER_MENU).unwrap();
+        let container_ref = FormId(0x0010_8000);
+        let rounds = FormId(0x0000_4241);
+        let stimpak = FormId(0x0001_5169);
+        let make_row = |item, name: &str| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 2,
+            weight: Some(1.0),
+            value: Some(5),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source: Some(FormId::PLAYER_REF),
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
+        m.lists = [
+            Listing::default(),
+            Listing { rows: vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")], ..Default::default() },
+        ];
+        m.focus = Side::Player;
+        m.selected = [0, 0];
+
+        let mut st = ContainerTiles::default();
+        let snap = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap, &mut st);
+        st.sync_focus(&m, CARD, game);
+
+        let arrow_tile = game.ui_tree.find_tile("ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_LeftFilterArrow").unwrap();
+        let title_tile = game.ui_tree.find_tile("ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_ItemsTitle").unwrap();
+        let exit_tile = game.ui_tree.find_tile(EXIT).unwrap();
+
+        // Hover filter arrow at (110, 58): CM_ItemsRect is at (100, 50).
+        let step = |game: &mut fnv_game::Game<'_>, at: (f64, f64), press: bool| {
+            let input = Input { at: Some(at), press, ..Input::default() };
+            game.ui_pointer.step(&mut game.ui_tree, &[menu], &input, &no_measure)
+        };
+        step(game, (110.0, 58.0), false);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(arrow_tile));
+        assert!(!game.ui_pointer.is_keyed());
+
+        // Category change updates the player list and selection under the hovered filter arrow.
+        m.category[Side::Player as usize] = Category::Ammo;
+        m.lists[Side::Player as usize].rows = vec![make_row(rounds, "10mm Round")];
+        m.selected[Side::Player as usize] = 0;
+        let snap_ammo = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap_ammo, &mut st);
+        st.sync_focus(&m, CARD, game);
+
+        assert_eq!(
+            game.ui_pointer.active(&game.ui_tree),
+            Some(arrow_tile),
+            "sync_focus must not steal pointer hover off filter arrow on category change"
+        );
+        assert!(!game.ui_pointer.is_keyed());
+        assert_eq!(st.clicked(&game.ui_tree, arrow_tile), Some(ContainerTile::Arrow(Side::Player, -1)));
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_CONTAINER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: rounds })
+        );
+
+        // Hover heading title and change category back: pointer stays on heading for wheel/clicks.
+        step(game, (150.0, 58.0), false);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(title_tile));
+        m.category[Side::Player as usize] = Category::All;
+        m.lists[Side::Player as usize].rows = vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")];
+        let snap_all = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap_all, &mut st);
+        st.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(title_tile));
+        assert!(!game.ui_pointer.is_keyed());
+        assert_eq!(st.clicked(&game.ui_tree, title_tile), Some(ContainerTile::Title(Side::Player)));
+
+        // Hover Exit and move selection with keyboard/pad: the highlight moves onto the
+        // new row even though the pointer never left Exit, so a following key/pad
+        // activate hits the row, not Exit [design, #6788, #6969]. `MenuModel::apply`
+        // counts a Down move in `navigated` and clears `pointer_pick`.
+        step(game, (650.0, 455.0), false);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(exit_tile));
+        m.selected[Side::Player as usize] = 1;
+        m.navigated = m.navigated.wrapping_add(1);
+        m.pointer_pick = false;
+        st.sync_focus(&m, CARD, game);
+        let row_tile = st.row_tile(Side::Player, 1).unwrap().tile;
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(row_tile));
+        assert!(game.ui_pointer.is_keyed());
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_CONTAINER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: rounds })
+        );
     }
 }

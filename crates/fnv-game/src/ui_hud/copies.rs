@@ -126,6 +126,18 @@ pub(super) fn find_under(ui: &Ui, parent: TileId, path: &str) -> Option<TileId> 
 /// Uncaptured copy names retain template names [hypothesis: hud.md §14.6];
 /// template identifiers/names [documented: menus/prefabs/hudtemplates.xml].
 pub fn build(ui: &mut Ui) {
+    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, and `ReticleCenter`
+    // when omitted from `hud_main_menu.xml`, so startup scripts
+    // (`SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`) running before the first HUD
+    // write find and override them cleanly [design].
+    if let Some(root) = ui.find_tile("HUDMainMenu") {
+        for name in ["Info", "InfoWrap", "ReticleCenter"] {
+            if let Some(tile) = ui.find_child_path(root, name) {
+                ui.seed_code_trait(tile, "x", Value::Num(0.0));
+                ui.seed_code_trait(tile, "y", Value::Num(0.0));
+            }
+        }
+    }
     // [observed: private jobs hud_jip file_0032, hud_prompt2 p0-p8,
     // hud_enemy2 e5] Last created is *:0; same-name indices also run backwards.
     // [hypothesis] The name copy retains the template name; it was not read by name.
@@ -317,7 +329,7 @@ pub(super) fn radiation_pointer_x(rads: f64) -> f64 {
 fn write_prompt(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
     let prompt = input.prompt.as_ref().filter(|_| shown.info);
     let on = prompt.is_some();
-    if let Some(info) = ui.find_child_path(root, "Info") {
+    if let Some(info) = super::find_info(ui, root) {
         if let Some(prompt) = prompt {
             for (path, text) in [
                 ("justify_right_text:0", prompt.value.as_str()),

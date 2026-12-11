@@ -137,3 +137,18 @@ fn a_new_game_lays_out_the_corpses_without_killing_anyone() {
     // Killing a corpse again does nothing.
     assert!(!g.kill(FormId(reference(NPC_CORPSE)), Some(FormId::PLAYER_REF)));
 }
+
+#[test]
+fn a_death_in_play_is_queued_once_and_a_laid_out_corpse_is_not() {
+    // The host makes the death drop of an actor it does not draw from this queue
+    // (`nvf_play::combat::death_drops`): only actors that died in play are in it.
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    assert!(g.take_deaths().is_empty(), "corpses laid out by the new game are no deaths");
+    let alive = FormId(reference(NPC_ALIVE));
+    assert!(g.kill(alive, Some(FormId::PLAYER_REF)));
+    assert!(!g.kill(alive, None), "already dead");
+    assert_eq!(g.take_deaths(), vec![alive], "once");
+    assert!(g.take_deaths().is_empty(), "taken");
+}

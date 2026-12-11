@@ -688,6 +688,17 @@ impl CellState {
     }
 }
 
+impl DistantState {
+    /// Whether reference `form_id` in cell `grid` is currently drawn as a full model by
+    /// distant objects (`Choice::Full` and visible past half fade), so distant lights do not
+    /// stack a synthetic glow on top of the real glowing model.
+    pub(crate) fn is_full_drawn(&self, grid: Grid, form_id: u32) -> bool {
+        self.cells
+            .get(&grid)
+            .is_some_and(|c| c.level > 0.5 && c.plan.get(&form_id) == Some(&Choice::Full))
+    }
+}
+
 /// A distant cell whose references are being spawned (hidden until all are in).
 struct CellSpawn {
     entity: Entity,

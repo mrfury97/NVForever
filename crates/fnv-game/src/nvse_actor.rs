@@ -93,17 +93,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         "getracehairs" | "getraceeyes" => {
             let r = form(args, 0).unwrap_or(FormId(0));
-            let (sub, code) = if name == "getracehairs" { ("HNAM", 0) } else { ("ENAM", 1) };
-            // GenericAddForm's and the others' changes first (`crate::nvse_lists`).
-            let ids: Vec<XVal> = match g.other.generic.get(&(code, r)) {
-                Some(l) => l.iter().map(|f| XVal::Ref(f.0)).collect(),
-                None => g
-                    .data
-                    .record_field(r, sub, "")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).filter_map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).map(XVal::Ref).collect())
-                    .unwrap_or_default(),
-            };
+            let code = if name == "getracehairs" { 0 } else { 1 };
+            // GenericAddForm's and the others' changes first, then merged/shared or
+            // winning RACE HNAM/ENAM (`Game::generic_list`).
+            let ids: Vec<XVal> = g.generic_list(code, r).unwrap_or_default().into_iter().map(|f| XVal::Ref(f.0)).collect();
             list(g, ids)
         }
         // [documented: GetPerkRank; GetAltPerkRank] the player's rank of a perk, 0 without
@@ -167,11 +160,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // creatures read their template's list, one with none of its own].
         "getbasespelllistspells" => {
             let b = item(g, 0);
-            let src = g.data.actors.get(&g.data.base_template_source(b, |d| d.template_spells));
             // GenericAddForm's and the others' changes first (`crate::nvse_lists`).
             let items = match g.other.generic.get(&(6, b)) {
                 Some(l) => l.iter().map(|s| XVal::Ref(s.0)).collect(),
-                None => src.map(|d| d.spells.iter().map(|s| XVal::Ref(s.0)).collect()).unwrap_or_default(),
+                None => g.base_spell_list(b).into_iter().map(|s| XVal::Ref(s.0)).collect(),
             };
             list(g, items)
         }

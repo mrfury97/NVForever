@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import re
 import unittest
@@ -47,6 +48,61 @@ class StageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nvf-android-ndk-") as name:
             with self.assertRaisesRegex(SystemExit, "compiler not found"):
                 build.build_environment(Path(name), Path(name) / "target", 2)
+
+
+class BuildProfileTests(unittest.TestCase):
+    def test_apk_stages_the_library_from_the_selected_cargo_profile(self):
+        for flags, profile, cargo_flags in (
+            ([], "android-dev", ["--profile", "android-dev"]),
+            (["--release"], "release", ["--release"]),
+        ):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                target = root / "target"
+                ndk = root / "ndk"
+                runtime = ndk / "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib" / build.TARGET / "libc++_shared.so"
+                runtime.parent.mkdir(parents=True)
+                runtime.write_bytes(b"runtime")
+                for candidate in ("android-dev", "release"):
+                    library = target / build.TARGET / candidate / "libnvf_android.so"
+                    library.parent.mkdir(parents=True)
+                    library.write_text(candidate, encoding="utf-8")
+                argv = ["build.py", "--ndk", str(ndk), "--target-dir", str(target), *flags]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(build, "ROOT", root),
+                    patch.object(build.platform, "system", return_value="Linux"),
+                    patch.object(build, "build_environment", return_value={}),
+                    patch.object(build, "stage_assets"),
+                    patch.object(build.subprocess, "run") as run,
+                    patch("builtins.print") as output,
+                ):
+                    build.main()
+
+                output.assert_called_once_with(root / "android/app/build/outputs/apk/debug/app-debug.apk")
+                cargo, gradle = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(cargo, [
+                    "cargo", "build", "--manifest-path", "engine/Cargo.toml", "-p", "nvf-android",
+                    "--lib", "--target", build.TARGET, "--locked", *cargo_flags,
+                ])
+                self.assertEqual(gradle[-2:], [":app:clean", ":app:assembleDebug"])
+                staged = root / "native-libs/arm64-v8a/libnvf_android.so"
+                self.assertEqual(staged.read_text(encoding="utf-8"), profile)
+
+    def test_cross_check_uses_release_only_when_requested(self):
+        for flags in ([], ["--release"]):
+            with (
+                self.subTest(flags=flags),
+                patch.object(sys, "argv", ["build.py", "--ndk", ".", "--check", "--tests", *flags]),
+                patch.object(build, "build_environment", return_value={}),
+                patch.object(build.subprocess, "run") as run,
+            ):
+                build.main()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], [
+                "cargo", "check", "--manifest-path", "engine/Cargo.toml", "-p", "nvforever",
+                "--lib", "--target", build.TARGET, "--locked", "--tests", *flags,
+            ])
 
 
 if __name__ == "__main__":

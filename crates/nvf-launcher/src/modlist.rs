@@ -1,39 +1,96 @@
 //! Mod-list rules that do not draw the window: names, priority,
 //! a profile comparison, archive names, and a pack of the three list files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// A folder sitting in `mods/` that is part of a mod, not a mod itself.
+/// A folder at the top of the mods folder that is not a mod: an asset or installer folder, a
+/// folder the game writes, a separator's (`fnv_install::plugins::not_a_mod_folder`).
 pub fn is_tool_dir(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "meshes" | "textures" | "meta" | "fomod" | "optional" | "docs" | "source" | "__macosx"
-    )
+    fnv_install::plugins::not_a_mod_folder(name)
 }
 
-/// Higher number is lower in the list, and that mod wins a loose-file overwrite.
-pub fn priority(index: usize, len: usize) -> usize {
-    len.saturating_sub(index)
+/// A mod's priority as the Priority column shows it: 0 at the top, one more per mod down the
+/// list. A higher number sits lower and wins a loose-file overwrite (the page's rows are lowest
+/// priority first). [design] To read the same as MO2's column, where the top mod is 0 and the
+/// number grows downward [hypothesis: as MO2's public guides show it; to confirm on a running
+/// MO2].
+pub fn priority(index: usize) -> usize {
+    index
 }
 
-/// What a folder holds, for the line under its name.
+/// Where a new mod goes in a list of `rows` rows: under the row `below`, or at the bottom (the
+/// highest priority) when `below` is `None` or past the end.
+pub fn new_mod_position(rows: usize, below: Option<usize>) -> usize {
+    below.map_or(rows, |i| i.saturating_add(1).min(rows))
+}
+
+/// The folders a mod puts below `Data` whose files the game (or a script extender) reads loose
+/// [design: the installer's list, used for "does this hold game files" and "where is the mod's
+/// root"]. It is wider than the engine's file-system list: `config`, `uio` and `plugins` are
+/// taken to hold files the extenders read [hypothesis].
+pub const DATA_FOLDERS: &[&str] = &[
+    "meshes", "textures", "sound", "music", "video", "menus", "interface", "scripts", "facegen", "shaders", "lodsettings", "trees", "materials", "distantlod", "lsdata", "nvse", "config", "uio", "plugins",
+];
+
+/// `name` is one of [`DATA_FOLDERS`], without regard to case.
+pub fn is_data_folder(name: &str) -> bool {
+    DATA_FOLDERS.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// A plugin or an archive: a file the game loads from the top of `Data`.
+pub fn is_plugin_or_archive(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".bsa") || l.ends_with(".ba2")
+}
+
+/// What a folder holds, for the line under its name. `files` are Data-relative keys
+/// (`mod_file_keys`). A folder holds game files when it has a plugin or an archive, or a file
+/// below one of [`DATA_FOLDERS`]; a sound-only, interface-only or NVSE-only mod is not "no game
+/// files".
 pub fn folder_kind(files: &[String]) -> &'static str {
     if files.is_empty() {
         return "empty";
     }
-    let plugin = files.iter().any(|f| {
-        let n = f.rsplit(['/', '\\']).next().unwrap_or(f);
-        let n = n.to_ascii_lowercase();
-        n.ends_with(".esm") || n.ends_with(".esp")
+    let game = files.iter().any(|f| {
+        let mut parts = f.split(['/', '\\']);
+        let first = parts.next().unwrap_or(f);
+        let last = f.rsplit(['/', '\\']).next().unwrap_or(f);
+        is_plugin_or_archive(last) || (parts.next().is_some() && is_data_folder(first))
     });
-    let mesh = files.iter().any(|f| f.to_ascii_lowercase().contains("meshes/"));
-    let texture = files.iter().any(|f| f.to_ascii_lowercase().contains("textures/"));
-    if !plugin && !mesh && !texture {
-        "no game files"
-    } else {
-        ""
+    if game { "" } else { "no game files" }
+}
+
+/// What a mod's folder holds for the game: `data` for files the game reads below `Data`,
+/// `game-root` for files it reads beside the game's program (a `.dll`, an `.ini`, an `.exe`),
+/// both, or `""` when it holds neither. `files` are the Data-relative keys (`mod_file_keys`),
+/// `roots` the folder's own top-level names. Mod Organizer 2's own `meta.ini` (`is_mo2_meta`:
+/// MO2's record of the mod, not a file for the game) is not a game-root file.
+pub fn folder_type(files: &[String], roots: &[String]) -> &'static str {
+    let root_file = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        !lower.contains(['/', '\\']) && !is_mo2_meta(&lower) && [".exe", ".dll", ".ini", ".bat", ".lnk"].iter().any(|e| lower.ends_with(e))
+    };
+    let data_file = |file: &str| {
+        let lower = file.to_ascii_lowercase();
+        lower.contains(['/', '\\']) || [".esm", ".esp", ".bsa", ".ba2"].iter().any(|e| lower.ends_with(e))
+    };
+    let has_data = roots.iter().any(|r| r.eq_ignore_ascii_case("data")) || files.iter().any(|f| data_file(f));
+    let has_root = roots.iter().any(|r| root_file(r));
+    match (has_data, has_root) {
+        (true, true) => "data+game-root",
+        (true, false) => "data",
+        (false, true) => "game-root",
+        (false, false) => "",
     }
+}
+
+/// Mod Organizer 2's per-mod `meta.ini` at the top of a mod folder [observed: a Mod Organizer 2
+/// instance's `mods` folder read on 2026-12-02, where 1798 of its 1803 mod folders hold one;
+/// the one opened starts with a `[General]` section holding `modid`, `version`,
+/// `installationFile` and `notes`] [design: the game never reads it].
+pub fn is_mo2_meta(name: &str) -> bool {
+    name.eq_ignore_ascii_case("meta.ini")
 }
 
 /// Archive file names in a mod folder. The mod list does not print them.
@@ -112,9 +169,116 @@ pub fn compare_lists(left_name: &str, left_mods: &[(String, bool)], right_name: 
     }
 }
 
-/// True when `master` is ticked and sits below `plugin` in the load order.
-pub fn master_is_lower(plugin_at: usize, master_at: Option<usize>) -> bool {
-    master_at.is_some_and(|at| at > plugin_at)
+/// What is wrong with one master of an enabled plugin. Any of these makes the game leave
+/// the plugin out, and with it every plugin that needs it [documented:
+/// `fnv_esm::loadorder::drop_unloadable`, used by the game's `world::open_plugins`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MasterProblem {
+    /// No file of that name the game opens: not in a mod folder that is on, not loose at
+    /// the top of the mods folder, not in Data.
+    Missing(String),
+    /// The file is there, but the plugin is off (so not in the load order).
+    Off(String),
+    /// On, but it loads after the plugin that needs it.
+    Later(String),
+    /// On and before it, but the game leaves that master out for its own masters.
+    Dropped(String),
+}
+
+impl MasterProblem {
+    pub fn master(&self) -> &str {
+        match self {
+            Self::Missing(m) | Self::Off(m) | Self::Later(m) | Self::Dropped(m) => m,
+        }
+    }
+
+    /// One line for a tooltip.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Missing(m) => format!("{m} is missing: not in a mod folder that is on, the top of the mods folder, or Data."),
+            Self::Off(m) => format!("{m} is off."),
+            Self::Later(m) => format!("{m} loads after this plugin."),
+            Self::Dropped(m) => format!("{m} is left out itself (its own masters)."),
+        }
+    }
+}
+
+/// The master check of one enabled plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MasterCheck {
+    /// The game leaves this plugin out, for these reasons.
+    Problems(Vec<MasterProblem>),
+    /// The header could not be read for masters, so nothing is known.
+    CantCheck(&'static str),
+}
+
+/// The master checks of the enabled plugins, by lowercase name. A plugin whose masters are
+/// all fine has no entry, nor has a plugin with no file (the list marks it missing on its
+/// own; the game leaves it out too, so its dependents are flagged).
+///
+/// `order` is the load order, first loaded first, with each plugin's on/off. `files` holds
+/// the lowercase names that have a file the game opens: a mod folder that is on, the top of
+/// the mods folder, or Data (`fnv_install::plugins::layered_plugin_files`, the game's own
+/// lookup on a start through the launcher).
+/// `masters` holds what each file's header gave (`fnv_install::plugins::read_masters`).
+/// One pass in load order is enough, because a master loads first [documented:
+/// `drop_unloadable`].
+pub fn check_masters(order: &[(String, bool)], files: &HashSet<String>, masters: &HashMap<String, fnv_install::plugins::Masters>) -> HashMap<String, MasterCheck> {
+    use fnv_install::plugins::Masters;
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for (i, (name, on)) in order.iter().enumerate() {
+        if *on {
+            at.entry(name.to_ascii_lowercase()).or_insert(i);
+        }
+    }
+    let mut out = HashMap::new();
+    let mut left_out: HashSet<String> = HashSet::new();
+    for (i, (name, on)) in order.iter().enumerate() {
+        if !on {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if !files.contains(&key) {
+            left_out.insert(key);
+            continue;
+        }
+        let listed = match masters.get(&key) {
+            Some(Masters::Listed(listed)) => listed,
+            Some(Masters::Compressed) => {
+                out.insert(key, MasterCheck::CantCheck("Its header is compressed, so its masters are not read here."));
+                continue;
+            }
+            Some(Masters::Unreadable) | None => {
+                out.insert(key, MasterCheck::CantCheck("Its header could not be read."));
+                continue;
+            }
+        };
+        let mut problems = Vec::new();
+        for master in listed {
+            let mk = master.to_ascii_lowercase();
+            let problem = if !files.contains(&mk) {
+                MasterProblem::Missing(master.clone())
+            } else {
+                match at.get(&mk) {
+                    None => MasterProblem::Off(master.clone()),
+                    Some(&m) if m > i => MasterProblem::Later(master.clone()),
+                    Some(_) if left_out.contains(&mk) => MasterProblem::Dropped(master.clone()),
+                    Some(_) => continue,
+                }
+            };
+            problems.push(problem);
+        }
+        if !problems.is_empty() {
+            left_out.insert(key.clone());
+            out.insert(key, MasterCheck::Problems(problems));
+        }
+    }
+    out
+}
+
+/// How many enabled plugins the game would leave out for their masters.
+pub fn plugins_left_out(checks: &HashMap<String, MasterCheck>) -> usize {
+    checks.values().filter(|c| matches!(c, MasterCheck::Problems(_))).count()
 }
 
 /// Move masters up among the plugins that are not locked. `readable` is false when a header could not be read.
@@ -250,6 +414,121 @@ pub fn append_log(path: &Path, line: &str) -> Result<(), String> {
     writeln!(file, "{line}").map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Each plugin's mod index, in list order: its place among the plugins that load (on, and not
+/// `left_out`: missing, unreadable or left out for its masters), counted from 0, which is the first byte of the form IDs it adds.
+/// `None` for a plugin that does not load, and for one past the 255th: 0xFE is the last index a
+/// plugin can get, since IDs starting FF are the forms made at run time (the mod index is a
+/// loaded form ID's top byte: docs/spec-notes/esm.md "FormIDs and load order",
+/// ext-forms.md §3; loading more than 255 plugins is #1758). `active` and `left_out` are the
+/// same length as the list.
+pub fn load_indices(active: &[bool], left_out: &[bool]) -> Vec<Option<u8>> {
+    let mut next: usize = 0;
+    active
+        .iter()
+        .enumerate()
+        .map(|(i, &on)| {
+            if !on || left_out.get(i).copied().unwrap_or(false) {
+                return None;
+            }
+            let here = next;
+            next += 1;
+            u8::try_from(here).ok().filter(|&b| b <= 0xFE)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod load_index_tests {
+    use super::load_indices;
+
+    #[test]
+    fn only_plugins_that_load_take_an_index() {
+        let active = [true, false, true, true];
+        let left_out = [false, false, true, false];
+        // The off plugin and the one left out for its masters have none; the others count on.
+        assert_eq!(load_indices(&active, &left_out), [Some(0), None, None, Some(1)]);
+    }
+
+    #[test]
+    fn past_the_last_index_there_is_none() {
+        let active = vec![true; 257];
+        let left_out = vec![false; 257];
+        let got = load_indices(&active, &left_out);
+        assert_eq!(got[254], Some(0xFE));
+        assert_eq!(got[255], None);
+        assert_eq!(got[256], None);
+    }
+}
+
+#[cfg(test)]
+mod master_check_tests {
+    use super::{check_masters, plugins_left_out, MasterCheck, MasterProblem};
+    use fnv_install::plugins::Masters;
+    use std::collections::{HashMap, HashSet};
+
+    fn order(rows: &[(&str, bool)]) -> Vec<(String, bool)> {
+        rows.iter().map(|(n, on)| (n.to_string(), *on)).collect()
+    }
+
+    fn files(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_ascii_lowercase()).collect()
+    }
+
+    fn masters(rows: &[(&str, Masters)]) -> HashMap<String, Masters> {
+        rows.iter().map(|(n, m)| (n.to_ascii_lowercase(), m.clone())).collect()
+    }
+
+    fn needs(names: &[&str]) -> Masters {
+        Masters::Listed(names.iter().map(|n| n.to_string()).collect())
+    }
+
+    #[test]
+    fn a_plugin_with_its_masters_on_and_first_is_fine() {
+        let o = order(&[("FalloutNV.esm", true), ("Mod.esp", true)]);
+        let checks = check_masters(&o, &files(&["FalloutNV.esm", "Mod.esp"]), &masters(&[("FalloutNV.esm", needs(&[])), ("mod.esp", needs(&["falloutnv.esm"]))]));
+        assert!(checks.is_empty());
+    }
+
+    #[test]
+    fn missing_off_and_later_masters() {
+        let o = order(&[("FalloutNV.esm", true), ("Mod.esp", true), ("Off.esm", false), ("Late.esm", true)]);
+        let f = files(&["FalloutNV.esm", "Mod.esp", "Off.esm", "Late.esm"]);
+        let m = masters(&[("FalloutNV.esm", needs(&[])), ("Mod.esp", needs(&["FalloutNV.esm", "Gone.esm", "Off.esm", "Late.esm"])), ("Late.esm", needs(&["FalloutNV.esm"]))]);
+        let checks = check_masters(&o, &f, &m);
+        assert_eq!(
+            checks.get("mod.esp"),
+            Some(&MasterCheck::Problems(vec![MasterProblem::Missing("Gone.esm".into()), MasterProblem::Off("Off.esm".into()), MasterProblem::Later("Late.esm".into())]))
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(plugins_left_out(&checks), 1);
+    }
+
+    #[test]
+    fn a_plugin_whose_master_is_left_out_goes_too() {
+        let o = order(&[("FalloutNV.esm", true), ("Base.esm", true), ("Patch.esp", true)]);
+        let f = files(&["FalloutNV.esm", "Base.esm", "Patch.esp"]);
+        let m = masters(&[("FalloutNV.esm", needs(&[])), ("Base.esm", needs(&["Gone.esm"])), ("Patch.esp", needs(&["Base.esm"]))]);
+        let checks = check_masters(&o, &f, &m);
+        assert_eq!(checks.get("patch.esp"), Some(&MasterCheck::Problems(vec![MasterProblem::Dropped("Base.esm".into())])));
+        assert_eq!(plugins_left_out(&checks), 2);
+        // A plugin with no file is left out by the game; one that needs it is flagged.
+        let o = order(&[("Base.esm", true), ("Patch.esp", true)]);
+        let checks = check_masters(&o, &files(&["Patch.esp"]), &masters(&[("Patch.esp", needs(&["Base.esm"]))]));
+        assert_eq!(checks.get("patch.esp"), Some(&MasterCheck::Problems(vec![MasterProblem::Missing("Base.esm".into())])));
+    }
+
+    #[test]
+    fn a_compressed_or_unreadable_header_is_not_checked_and_not_counted() {
+        let o = order(&[("Packed.esp", true), ("Broken.esp", true), ("Off.esp", false)]);
+        let checks = check_masters(&o, &files(&["Packed.esp", "Broken.esp", "Off.esp"]), &masters(&[("Packed.esp", Masters::Compressed), ("Broken.esp", Masters::Unreadable), ("Off.esp", needs(&["Gone.esm"]))]));
+        assert!(matches!(checks.get("packed.esp"), Some(MasterCheck::CantCheck(_))));
+        assert!(matches!(checks.get("broken.esp"), Some(MasterCheck::CantCheck(_))));
+        // A plugin that is off is not checked.
+        assert!(!checks.contains_key("off.esp"));
+        assert_eq!(plugins_left_out(&checks), 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,12 +539,30 @@ mod tests {
         assert!(is_tool_dir("fomod"));
         assert!(is_tool_dir("meta"));
         assert!(!is_tool_dir("A World of Pain"));
+        // Folders the game writes at the top of the mods folder, and a separator's folder.
+        assert!(is_tool_dir("Config"));
+        assert!(is_tool_dir("GameRoot"));
+        assert!(is_tool_dir("NVSE"));
+        assert!(is_tool_dir("Weapons_separator"));
     }
 
     #[test]
     fn the_bottom_mod_has_the_higher_priority() {
-        assert_eq!(priority(0, 3), 3);
-        assert_eq!(priority(2, 3), 1);
+        // The rows are lowest priority first, so the top one (index 0) shows 0 and the bottom
+        // one, which wins, shows the highest number. This test asserted the reverse before
+        // (priority(0, 3) == 3), which put the highest number on the row that loses.
+        assert_eq!(priority(0), 0);
+        assert_eq!(priority(2), 2);
+        assert!(priority(2) > priority(0));
+    }
+
+    #[test]
+    fn a_new_mod_goes_under_its_row_or_to_the_bottom() {
+        assert_eq!(new_mod_position(3, None), 3);
+        assert_eq!(new_mod_position(3, Some(0)), 1);
+        assert_eq!(new_mod_position(3, Some(2)), 3);
+        assert_eq!(new_mod_position(3, Some(9)), 3);
+        assert_eq!(new_mod_position(0, None), 0);
     }
 
     #[test]
@@ -273,6 +570,30 @@ mod tests {
         assert_eq!(folder_kind(&[]), "empty");
         assert_eq!(folder_kind(&["readme.txt".into()]), "no game files");
         assert_eq!(folder_kind(&["meshes/a.nif".into()]), "");
+        // Mods with no plugin, mesh or texture still hold game files.
+        assert_eq!(folder_kind(&["sound/fx/gun.wav".into()]), "");
+        assert_eq!(folder_kind(&["menus/prefabs/a.xml".into()]), "");
+        assert_eq!(folder_kind(&["nvse/plugins/thing.dll".into()]), "");
+        assert_eq!(folder_kind(&["Archive - Main.bsa".into()]), "");
+        // A readme in a folder named like one, or a loose file with such a name, does not.
+        assert_eq!(folder_kind(&["docs/readme.txt".into(), "sound".into()]), "no game files");
+        assert_eq!(folder_kind(&["fomod/moduleconfig.xml".into()]), "no game files");
+    }
+
+    #[test]
+    fn a_folder_says_where_its_files_go() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(folder_type(&[], &[]), "");
+        // A readme is neither: the list shows the "no game files" warning instead.
+        assert_eq!(folder_type(&names(&["readme.txt"]), &names(&["readme.txt"])), "");
+        assert_eq!(folder_type(&names(&["meshes/a.nif", "Textures/a.dds"]), &names(&["meshes", "Textures"])), "data");
+        assert_eq!(folder_type(&names(&["FalloutNV.esm"]), &names(&["FalloutNV.esm"])), "data");
+        // A Data folder keeps its contents' keys Data-relative; the .dll beside it is not in them.
+        assert_eq!(folder_type(&names(&["textures/a.dds"]), &names(&["Data", "d3d9.dll"])), "data+game-root");
+        assert_eq!(folder_type(&names(&["d3d9.dll", "nvse.ini"]), &names(&["d3d9.dll", "nvse.ini"])), "game-root");
+        // MO2's meta.ini beside a mod's Data files is not a game-root file.
+        assert_eq!(folder_type(&names(&["meshes/a.nif", "Mod.esp"]), &names(&["meshes", "Mod.esp", "meta.ini"])), "data");
+        assert_eq!(folder_type(&names(&["Meta.INI"]), &names(&["Meta.INI"])), "");
     }
 
     #[test]
@@ -289,13 +610,6 @@ mod tests {
         assert!(text.contains("A is only in One"));
         assert!(text.contains("C is only in Two"));
         assert!(text.contains("B.esp is only in Two"));
-    }
-
-    #[test]
-    fn a_master_below_its_plugin_is_flagged() {
-        assert!(master_is_lower(1, Some(3)));
-        assert!(!master_is_lower(3, Some(1)));
-        assert!(!master_is_lower(1, None));
     }
 
     #[test]

@@ -66,6 +66,19 @@
 //! [observed 2026-11-19, `pipeline timing:` lines]. This needs wgpu's error scopes per
 //! thread (its `std` feature, vendored bevy_render's Cargo.toml).
 //!
+//! **On Metal** (macOS, 2026-12-03): pipelines compile on the render thread (a compile pool
+//! faulted the GPU there) and there is no list pool, so the list was never built ahead ("0
+//! built from it" at every screen) and each launch made every pipeline again the first time
+//! the game asked for it, during play for those first asked after a screen (a conversation,
+//! the weather, a new area). Metal has no pipeline cache wgpu can hand out (`the device has
+//! none`), but macOS keeps its own compiled-shader cache, so a pipeline made in an earlier
+//! launch of the same build takes about 0.2 ms instead of 50-600 ms. So while a start's or a
+//! travel's screen is up the render thread builds the list itself (vendored bevy_render
+//! `nvf_build_list_inline`, one at a time in what is left of the screen's 50 ms a frame after
+//! the game's own pipelines, `nvf_set_loading_screen`), and the screen waits for it like for
+//! its own pipelines (`pipeline_gate::count`, within `PIPELINE_CAP_SECS`), for at most 3 s of
+//! the render thread's time a screen (`NVF_LIST_SCREEN_BUDGET`); the rest waits for later screens.
+//!
 //! **Which home:** the cache folder of the home this run uses (`EngineHome::cache`). An
 //! unattended run without its own `NVFOREVER_HOME` reads and writes none, as it reads no
 //! INI (`nvf_play::settings::SettingsFile::for_run`). `NVF_PIPELINE_CACHE=0` turns all three
@@ -390,7 +403,7 @@ fn note_screen_end(loading: Option<Res<nvf_play::loading::Loading>>, mut disk: R
     }
     let s = list.stats();
     info!(
-        "pipeline list: {} listed; by the screen's end {} built from it, {} of the {} pipelines asked taken from it ({} built by their own task, {} not in it), {} failed, {} left to build",
+        "pipeline list: {} listed; by the screen's end {} built from it, {} of the {} pipelines asked taken from it ({} built by their own task, {} not in it), {} failed, {} left to build{}",
         s.listed,
         s.replayed,
         s.served,
@@ -398,7 +411,8 @@ fn note_screen_end(loading: Option<Res<nvf_play::loading::Loading>>, mut disk: R
         s.claimed,
         s.fresh,
         s.failed,
-        list.queued()
+        list.queued(),
+        if cfg!(target_os = "macos") { format!("; {:.0} ms building it on the render thread so far", list.inline_ms()) } else { String::new() }
     );
     disk.at_screen_end = Some(s);
 }

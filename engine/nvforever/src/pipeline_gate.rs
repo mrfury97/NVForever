@@ -259,6 +259,14 @@ fn count(gate: Res<PipelineGate>, cache: Res<PipelineCache>, mut failed: Local<H
             }
         }
     }
+    // On Metal the render thread builds the pipeline list while a screen is up
+    // (`pipeline_disk_cache.rs`, "On Metal"); the screen waits for it too, while the list
+    // has time left under this screen (`nvf_list_screen_time_left`).
+    if bevy::render::render_resource::nvf_screen_paced() && bevy::render::render_resource::nvf_list_screen_time_left() {
+        if let Some(list) = cache.pipeline_manifest() {
+            busy += list.left_to_try() as u32;
+        }
+    }
     gate.0.busy.store(busy, Relaxed);
     gate.0.asked.store(retries.len() as u32, Relaxed);
     gate.0.screen_busy.store(screen_busy, Relaxed);

@@ -85,6 +85,14 @@ impl<'a> Game<'a> {
         data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id))
     }
 
+    /// The creature whose own Is Ghost and Invulnerable flags `r` (placed with `base`)
+    /// has, its leveled lists read at its level with its pick seed
+    /// ([`crate::data::GameData::own_flags_source_at_with`]).
+    pub fn own_flags_source(&self, base: FormId, r: FormId) -> Option<(FormId, &'a ActorDef)> {
+        let data: &'a crate::data::GameData = self.data;
+        data.own_flags_source_at_with(base, self.pick_seed(r), self.leveled_at(r), &|id| self.actor_list_override(id))
+    }
+
     /// The actor base whose name `r` (placed with `base`) is shown by, at its level.
     pub fn display_base(&self, base: FormId, r: FormId) -> FormId {
         self.template_source(base, r, |d| d.template_base).map_or(base, |(id, _)| id)

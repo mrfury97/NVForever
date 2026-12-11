@@ -250,7 +250,7 @@ fn take_errand_runs_on_add_for_a_partial_stack() {
         Errand::Take {
             from: CONTAINER,
             item: ITEM,
-            count: 1,
+            collection: false,
             lying: false,
         },
         Some(CONTAINER),
@@ -265,7 +265,7 @@ fn take_errand_ordinary_pickup_still_runs_on_add_only_once() {
         Errand::Take {
             from: PICKUP,
             item: ITEM,
-            count: 1,
+            collection: false,
             lying: true,
         },
         None,

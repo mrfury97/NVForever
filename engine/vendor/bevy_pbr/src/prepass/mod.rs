@@ -874,6 +874,26 @@ pub fn init_prepass_view_bind_group(
     });
 }
 
+// NVForever (#5873): Exact BufferId-keyed cache for prepare_prepass_view_bind_group.
+type PrepassBufferKey = (BufferId, u64, Option<core::num::NonZeroU64>);
+
+/// Per-frame cache key for [`prepare_prepass_view_bind_group`] so steady-state frames
+/// avoid recreating identical view bind groups.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PrepassViewBindGroupCache {
+    no_motion_vectors_key: Option<(BindGroupLayoutId, [PrepassBufferKey; 3])>,
+    motion_vectors_key: Option<(BindGroupLayoutId, [PrepassBufferKey; 4])>,
+}
+
+#[inline]
+fn prepass_buffer_key(buf: &Buffer, resource: &BindingResource<'_>) -> Option<PrepassBufferKey> {
+    let BindingResource::Buffer(bb) = resource else {
+        return None;
+    };
+    Some((buf.id(), bb.offset, bb.size))
+}
+
 pub fn prepare_prepass_view_bind_group(
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
@@ -883,34 +903,92 @@ pub fn prepare_prepass_view_bind_group(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     visibility_ranges: Res<RenderVisibilityRanges>,
     mut prepass_view_bind_group: ResMut<PrepassViewBindGroup>,
+    mut cache: Local<PrepassViewBindGroupCache>,
 ) {
-    if let (Some(view_binding), Some(globals_binding), Some(visibility_ranges_buffer)) = (
+    if let (
+        Some(view_binding),
+        Some(view_buf),
+        Some(globals_binding),
+        Some(globals_buf),
+        Some(visibility_ranges_buffer),
+    ) = (
         view_uniforms.uniforms.binding(),
+        view_uniforms.uniforms.buffer(),
         globals_buffer.buffer.binding(),
+        globals_buffer.buffer.buffer(),
         visibility_ranges.buffer().buffer(),
     ) {
-        prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
-            "prepass_view_no_motion_vectors_bind_group",
-            &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors),
-            &BindGroupEntries::with_indices((
-                (0, view_binding.clone()),
-                (1, globals_binding.clone()),
-                (14, visibility_ranges_buffer.as_entire_binding()),
-            )),
-        ));
-
-        if let Some(previous_view_uniforms_binding) = previous_view_uniforms.uniforms.binding() {
-            prepass_view_bind_group.motion_vectors = Some(render_device.create_bind_group(
-                "prepass_view_motion_vectors_bind_group",
-                &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_motion_vectors),
+        let visibility_binding = visibility_ranges_buffer.as_entire_binding();
+        let no_mv_layout =
+            pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors);
+        let no_mv_key = (|| {
+            Some((
+                no_mv_layout.id(),
+                [
+                    prepass_buffer_key(view_buf, &view_binding)?,
+                    prepass_buffer_key(globals_buf, &globals_binding)?,
+                    prepass_buffer_key(visibility_ranges_buffer, &visibility_binding)?,
+                ],
+            ))
+        })();
+        if prepass_view_bind_group.no_motion_vectors.is_none()
+            || no_mv_key.is_none()
+            || cache.no_motion_vectors_key != no_mv_key
+        {
+            prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
+                "prepass_view_no_motion_vectors_bind_group",
+                &no_mv_layout,
                 &BindGroupEntries::with_indices((
-                    (0, view_binding),
-                    (1, globals_binding),
-                    (2, previous_view_uniforms_binding),
-                    (14, visibility_ranges_buffer.as_entire_binding()),
+                    (0, view_binding.clone()),
+                    (1, globals_binding.clone()),
+                    (14, visibility_binding.clone()),
                 )),
             ));
+            cache.no_motion_vectors_key = no_mv_key;
         }
+
+        if let (Some(previous_view_uniforms_binding), Some(prev_view_buf)) = (
+            previous_view_uniforms.uniforms.binding(),
+            previous_view_uniforms.uniforms.buffer(),
+        ) {
+            let mv_layout =
+                pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_motion_vectors);
+            let mv_key = (|| {
+                Some((
+                    mv_layout.id(),
+                    [
+                        prepass_buffer_key(view_buf, &view_binding)?,
+                        prepass_buffer_key(globals_buf, &globals_binding)?,
+                        prepass_buffer_key(prev_view_buf, &previous_view_uniforms_binding)?,
+                        prepass_buffer_key(visibility_ranges_buffer, &visibility_binding)?,
+                    ],
+                ))
+            })();
+            if prepass_view_bind_group.motion_vectors.is_none()
+                || mv_key.is_none()
+                || cache.motion_vectors_key != mv_key
+            {
+                prepass_view_bind_group.motion_vectors = Some(render_device.create_bind_group(
+                    "prepass_view_motion_vectors_bind_group",
+                    &mv_layout,
+                    &BindGroupEntries::with_indices((
+                        (0, view_binding),
+                        (1, globals_binding),
+                        (2, previous_view_uniforms_binding),
+                        (14, visibility_binding),
+                    )),
+                ));
+                cache.motion_vectors_key = mv_key;
+            }
+        } else {
+            prepass_view_bind_group.motion_vectors = None;
+            cache.motion_vectors_key = None;
+        }
+    } else {
+        prepass_view_bind_group.no_motion_vectors = None;
+        prepass_view_bind_group.motion_vectors = None;
+        cache.no_motion_vectors_key = None;
+        cache.motion_vectors_key = None;
     }
 }
 

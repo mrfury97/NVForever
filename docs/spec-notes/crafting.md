@@ -52,6 +52,11 @@ open `CampfireRecipes`. The original has no way to light a campfire, and
   brackets after it when more than one is made ("Antivenom (2)"). NVForever's campfire
   list starts "Antivenom (2), Atomic Cocktail (4), Battle Brew, Bighorner Steak, Black
   Blood Sausage, Black Coffee", the same as the original's [observed, smoke `crafting`].
+- After a recipe is made NVForever keeps the choice on it while it can still be made.
+  When that was the last of it (NVForever lists the recipes that can be made first, so
+  it drops below them), the choice keeps its place in the list, among the recipes that
+  can be made when there are any: the next one is under it and the list does not jump
+  to the bottom [design, #6523; what the original does here is not observed].
 - The arrows beside the list's title filter the list by subcategory [hypothesis].
 - For the chosen recipe, at the right: where it is made, with its category's name; the
   skill as "<skill> (<player's value>/<level>)"; the ingredients as

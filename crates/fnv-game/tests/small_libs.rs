@@ -878,7 +878,7 @@ fn stewie_pipboy_queries_keep_unbound_fallback_and_follow_current_choices_after_
     };
     g.bind_stewie_stat_settings(&chosen);
     let version = q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")");
-    assert_eq!(version, n(970.0));
+    assert_eq!(version, n(975.0));
     for name in ["StewVal", "StewieGetValue"] {
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bDisableStealthEffectInPipboy:Tweaks\")")), n(0.0));
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bKeepPipboyLightOnCellChange:Tweaks\")")), n(1.0));
@@ -921,7 +921,7 @@ fn stewie_worn_armor_weightless_queries_follow_handoff_and_keep_item_mask_fallba
         ..Default::default()
     };
     g.bind_stewie_stat_settings(&chosen);
-    assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), n(970.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), n(975.0));
     for name in ["StewVal", "StewieGetValue"] {
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bWeightlessWornArmor:Tweaks\")")), n(0.0));
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bWeightlessWornPowerArmor:Tweaks\")")), n(1.0));
@@ -976,7 +976,7 @@ bPreventSwitchWhenEmptyingCategory=9\n";
     // bRestoreLockedDoorSound always true (NVForever already plays DRSLocked on refused locks).
     let defaults = fnv_game::tweaks::Tweaks::default();
     g.bind_stewie_stat_settings(&defaults);
-    assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), n(970.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), n(975.0));
     for name in ["StewVal", "StewieGetValue"] {
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bSynchronizeContainerCategories:Tweaks\")")), n(0.0));
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bPreventSwitchWhenEmptyingCategory:Synchronized Container Categories\")")), n(1.0));
@@ -1493,4 +1493,148 @@ fn knvse_play_animation_path_pre_tick_neg_flt_max_and_frequency_scaled_delta() {
         assert!((off2 - off1_l).abs() < 1e-9, "{path} offset must remain fixed ({off1_l}), got {off2}");
         assert!((last2 - (t1_l + dg)).abs() < 1e-6, "{path} lastTime must remain unscaled ({}), got {last2}", t1_l + dg);
     }
+}
+
+#[test]
+fn nvr_setting_shims_round_trip_without_claiming_nvr_installed() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // NewVegasReloaded must remain uninstalled, and unconfirmed native opcodes remain 0.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (IsPluginInstalled "NewVegasReloaded")"#), n(0.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (GetCommandOpcode "NVRGetSetting")"#), n(0.0));
+
+    // Unset numeric NVR settings default to 0.0.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "SecAlpha" "fParam")"#), n(0.0));
+
+    // NVRSetSetting / NVRGetSetting round-trip case-insensitively.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSetting "SecAlpha" "fParam" 0.75)"#), n(1.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "secalpha" "FPARAM")"#), n(0.75));
+
+    // Non-finite floats on NVRSetSetting return 0 and preserve existing stored values.
+    for bad_val in [XVal::Num(f64::NAN), XVal::Num(f64::INFINITY), XVal::Num(f64::NEG_INFINITY)] {
+        assert_eq!(
+            fnv_game::nvse::call(
+                &mut g,
+                &Default::default(),
+                "nvrsetsetting",
+                None,
+                &[XVal::Str("SecAlpha".into()), XVal::Str("fParam".into()), bad_val],
+            ),
+            Some(Ok(n(0.0)))
+        );
+    }
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "SecAlpha" "fParam")"#), n(0.75));
+
+    // NVRSetSettingS stores string settings without aborting scripts.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSettingS "SecBeta" "sMode" "ModeA")"#), n(1.0));
+    assert_eq!(
+        g.small.nvr_string_settings.get(&("secbeta".to_string(), "smode".to_string())).map(String::as_str),
+        Some("ModeA")
+    );
+
+    // Empty section or key returns 0 cleanly without mutating state.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSetting "" "fParam" 2.0)"#), n(0.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSettingS "SecBeta" "" "Bad")"#), n(0.0));
+
+    // Session-scoped state resets cleanly on a fresh Game.
+    let mut g_reloaded = game(&f);
+    assert_eq!(q(&mut g_reloaded, r#"SetFunctionValue (NVRGetSetting "SecAlpha" "fParam")"#), n(0.0));
+    assert!(g_reloaded.small.nvr_string_settings.is_empty());
+}
+
+#[test]
+fn smooth_ironsights_value_shims_round_trip_and_reset_on_new_session() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Unset indices default to 0.0 (vanilla unchanged) via both full name and alias.
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 3)"), n(0.0));
+
+    // SetSmoothIronsightsValue and SSIV round-trip independently per index.
+    assert_eq!(q(&mut g, "SetFunctionValue (SetSmoothIronsightsValue 0 1.25)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV 1 0.5)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue 0)"), n(1.25));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue 1)"), n(0.5));
+
+    // Guard-and-zero / restore patterns work via GSIV/SSIV with both
+    // `if eval GSIV 0 > 0` and plain `if GSIV 0 > 0`.
+    assert_eq!(
+        q(
+            &mut g,
+            "float fPrev\n\
+             let fPrev := GSIV 0\n\
+             if eval GSIV 0 > 0\n\
+                 SetSmoothIronsightsValue 0 0\n\
+             endif\n\
+             SetFunctionValue fPrev"
+        ),
+        n(1.25)
+    );
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV 0 1.25)"), n(1.0));
+    assert_eq!(
+        q(
+            &mut g,
+            "float fHit\n\
+             if GSIV 0 > 0\n\
+                 let fHit := GSIV 0\n\
+                 SSIV 0 0\n\
+             endif\n\
+             SetFunctionValue fHit"
+        ),
+        n(1.25)
+    );
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV 0 1.25)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+
+    // Invalid indices (negative, out-of-range, non-finite, non-numeric, missing)
+    // neither mutate state nor alias index 0 (which currently holds 1.25).
+    let stored_before = g.small.smooth_ironsights_values.clone();
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue -1)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV -1)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SetSmoothIronsightsValue -1 9.0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV -1 9.0)"), n(0.0));
+    for bad_idx in [
+        XVal::Num(-1.0),
+        XVal::Num(1e20),
+        XVal::Num(f64::NAN),
+        XVal::Num(f64::INFINITY),
+        XVal::Num(f64::NEG_INFINITY),
+        XVal::Str("0".into()),
+    ] {
+        assert_eq!(
+            fnv_game::nvse::call(&mut g, &Default::default(), "getsmoothironsightsvalue", None, std::slice::from_ref(&bad_idx)),
+            Some(Ok(n(0.0)))
+        );
+        assert_eq!(
+            fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[bad_idx, XVal::Num(9.0)]),
+            Some(Ok(n(0.0)))
+        );
+    }
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "getsmoothironsightsvalue", None, &[]), Some(Ok(n(0.0))));
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[]), Some(Ok(n(0.0))));
+    assert_eq!(g.small.smooth_ironsights_values, stored_before);
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+
+    // Missing, non-numeric, and non-finite values on SetSmoothIronsightsValue return 0
+    // and preserve the existing stored value at index 0.
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[XVal::Num(0.0)]), Some(Ok(n(0.0))));
+    for bad_val in [XVal::Str("bad".into()), XVal::Num(f64::NAN), XVal::Num(f64::INFINITY), XVal::Num(f64::NEG_INFINITY)] {
+        assert_eq!(
+            fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[XVal::Num(0.0), bad_val]),
+            Some(Ok(n(0.0)))
+        );
+    }
+    assert_eq!(g.small.smooth_ironsights_values, stored_before);
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+
+    // Session-scoped state resets cleanly on a new Game session / cold load.
+    let mut g_reloaded = game(&f);
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (GetSmoothIronsightsValue 0)"), n(0.0));
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (GSIV 1)"), n(0.0));
 }

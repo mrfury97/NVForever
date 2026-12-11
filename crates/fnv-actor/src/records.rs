@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use fnv_esm::{LoadOrder, Record, Schema};
 use fnv_sim::extract::{self, all, first, global, has_flag, int, local_fid, num, text, Decoded, Issues};
+use fnv_sim::race_merge::{RaceHairEyeData, RaceHairEyeMerge};
 use fnv_sim::FormId;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -272,7 +273,55 @@ pub fn held_world_model(model: Option<&str>, world: Option<&str>) -> Option<Stri
     Some(w.to_string())
 }
 
+/// The model to hold in place of a combination's `MWD` model `mwd` when that is a ground
+/// object (a file named `…go.nif` or `…_go.nif`, as [`held_world_model`] tells them):
+/// the same path without the `GO`, when `exists` finds it (asked its `meshes\` path,
+/// [`crate::resolve::mesh_path`]); `None` for any other model, or when no such file is
+/// shipped (#6040).
+///
+/// [observed: `fnvtool esm decode` of the official masters, `fnvtool bsa list` /
+/// `nif decode` of their archives] 21 `MWD` fields of the masters name a ground object:
+/// the Flamer's `flamerExpandedTanksGO.nif` (also the Gun Runners' Arsenal unique
+/// flamer's), the Minigun's three, the Gatling Laser's three (and its GRA unique's), the
+/// .44 Magnum Revolver's three (Raul's too), the Grenade Machinegun's one, the Cyberdog
+/// Gun's `…_GO.NIF`. Each has the file without `GO` beside it, and every combination of
+/// these weapons in FalloutNV.esm whose `WNM` form has a model names exactly that file
+/// (`1stPersonFlamerExpandedTanks` → `flamerExpandedTanks.nif`). The held files carry the
+/// `Prn` = `Weapon` extra data and the spine-hung `Backpack` node (UPB `Bip01 Spine2`) of
+/// the plain held models (`Flamer.NIF`, `Minigun.NIF`); the ground objects have neither,
+/// the tank fused to the gun, so held they hang the tank from the hand.
+/// [hypothesis: the original holds the file without `GO` in third person, as its own
+/// first-person forms name it; docs/handoff/observer-checks/6040-modded-flamer-tank.md.]
+pub fn held_mod_model(mwd: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    let w = mwd.trim();
+    let stem_len = w.len().checked_sub(4)?;
+    if !w.is_char_boundary(stem_len) || !w[stem_len..].eq_ignore_ascii_case(".nif") {
+        return None;
+    }
+    let stem = &w[..stem_len];
+    let lower = stem.to_ascii_lowercase();
+    let cut = if lower.ends_with("_go") { 3 } else if lower.ends_with("go") { 2 } else { return None };
+    let held = format!("{}{}", &stem[..stem.len() - cut], &w[stem_len..]);
+    exists(&crate::resolve::mesh_path(&held)).then_some(held)
+}
+
 impl Weapon {
+    /// Hold the file without `GO` in third person for each `MWD` model that is a ground
+    /// object ([`held_mod_model`], #6040). Returns each (ground object, held model) put in
+    /// its place. A dropped weapon keeps the record's ground object
+    /// (`nvf_play::dropped::model_path` reads the record itself).
+    pub fn hold_ground_object_mod_models(&mut self, exists: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+        let mut held = Vec::new();
+        for m in self.mod_models.iter_mut() {
+            let Some(go) = m.as_deref() else { continue };
+            if let Some(h) = held_mod_model(go, &exists) {
+                held.push((go.to_string(), h.clone()));
+                *m = Some(h);
+            }
+        }
+        held
+    }
+
     /// The model for the view (`first_person`) with the mods `flags` on: the combination's
     /// own model when the record has one, else the plain one (weapon-mods.md §2).
     pub fn model_for(&self, first_person: bool, flags: u8) -> Option<&str> {
@@ -367,6 +416,9 @@ pub struct ActorForms {
     /// (`fnv_world::alt_textures`, docs/spec-notes/texture-swaps.md). Only lists that
     /// have entries are kept.
     pub alt_textures: HashMap<(FormId, [u8; 4]), Vec<fnv_world::alt_textures::AltTexture>>,
+    /// Precomputed winning & load-order-merged `RACE` `HNAM`/`ENAM` lists and playable
+    /// `HAIR`/`EYES` pools (`fnv_sim::race_merge`), shared with `fnv-game` [design, #6768].
+    pub race_hair_eye: RaceHairEyeData,
 }
 
 const SIGS: &[&[u8; 4]] = &[b"NPC_", b"RACE", b"HAIR", b"EYES", b"HDPT", b"ARMO", b"ARMA", b"WEAP", b"LVLN", b"CREA", b"LVLC"];
@@ -402,6 +454,15 @@ impl ActorForms {
     }
 
     pub fn build(lo: &LoadOrder, schema: &Schema) -> ActorForms {
+        Self::build_with_race_merge(lo, schema, RaceHairEyeMerge::default())
+    }
+
+    /// [`ActorForms::build`] with opt-in multi-plugin `RACE` `HNAM`/`ENAM` union merging
+    /// and/or playable hair/eye sharing (`fnv_sim::race_merge`). When `merge` is default
+    /// (both flags off), `Race::hairs` and `Race::eyes` are identical to the winning
+    /// record's subrecords [design, #6768: opt-in tweak off by default; no third-party DLL
+    /// or source consulted].
+    pub fn build_with_race_merge(lo: &LoadOrder, schema: &Schema, merge: RaceHairEyeMerge) -> ActorForms {
         let mut out = ActorForms::default();
         let mut wanted: Vec<(FormId, usize, &Record)> = Vec::new();
         for (&g, defs) in &lo.index {
@@ -499,7 +560,25 @@ impl ActorForms {
             // The explosion its projectile sets off, for the weapon choice (actors.md §9.3).
             w.explosion_damage = w.projectile.map_or(0.0, |p| fnv_sim::forms::explosion_damage(lo, schema, p));
         }
+        out.race_hair_eye = RaceHairEyeData::build(lo, schema);
+        if merge.is_active() {
+            out.apply_race_merge(merge);
+        }
         out
+    }
+
+    /// Re-apply `merge` to every loaded `Race::hairs` and `Race::eyes` from
+    /// [`Self::race_hair_eye`]. Passing `RaceHairEyeMerge::default()` restores each
+    /// race's winning record lists.
+    pub fn apply_race_merge(&mut self, merge: RaceHairEyeMerge) {
+        for (&id, race) in &mut self.races {
+            if let Some(hairs) = self.race_hair_eye.hairs_for(id, merge) {
+                race.hairs = hairs;
+            }
+            if let Some(eyes) = self.race_hair_eye.eyes_for(id, merge) {
+                race.eyes = eyes;
+            }
+        }
     }
 
     /// [`Weapon::forget_missing_mod_models`] for every weapon: each (weapon, path)
@@ -510,6 +589,16 @@ impl ActorForms {
         gone.sort();
         gone.dedup();
         gone
+    }
+
+    /// [`Weapon::hold_ground_object_mod_models`] for every weapon: each (weapon, ground
+    /// object, held model), in order, once.
+    pub fn hold_ground_object_mod_models(&mut self, exists: impl Fn(&str) -> bool) -> Vec<(FormId, String, String)> {
+        let mut held: Vec<(FormId, String, String)> =
+            self.weapons.iter_mut().flat_map(|(&id, w)| w.hold_ground_object_mod_models(&exists).into_iter().map(move |(g, h)| (id, g, h))).collect();
+        held.sort();
+        held.dedup();
+        held
     }
 
     /// The alternate textures of `form`'s model in `sub` (empty when it has none).
@@ -871,6 +960,30 @@ mod tests {
         assert_eq!(w.model_for(true, 2), Some("1st.nif"));
         // Asked again: nothing more is missing.
         assert_eq!(w.forget_missing_mod_models(|p| p == r"meshes\ext.nif"), Vec::<String>::new());
+    }
+
+    /// #6040: the Flamer's Expanded Fuel Tanks model `MWD1` is a ground object, the tank
+    /// fused to the gun; held, the tank floated beside the player.
+    #[test]
+    fn a_ground_object_mod_model_is_held_as_the_file_without_go() {
+        let shipped = |p: &str| [r"meshes\weapons\2handhandle\flamerexpandedtanks.nif", r"meshes\nvdlc03\weapons\2handhandle\nvdlc03cyberdoggun.nif"].contains(&p);
+        assert_eq!(held_mod_model(r"weapons\2handhandle\flamerExpandedTanksGO.nif", shipped).as_deref(), Some(r"weapons\2handhandle\flamerExpandedTanks.nif"));
+        assert_eq!(held_mod_model(r"NVDLC03\Weapons\2handhandle\NVDLC03CyberdogGun_GO.NIF", shipped).as_deref(), Some(r"NVDLC03\Weapons\2handhandle\NVDLC03CyberdogGun.NIF"));
+        // No file without `GO` shipped: the ground object stays.
+        assert_eq!(held_mod_model(r"weapons\2handhandle\minigunHiSpeedMotorGO.nif", shipped), None);
+        // Not a ground object.
+        assert_eq!(held_mod_model(r"Weapons\2HandRifle\VarmintRifleScp.NIF", |_| true), None);
+        assert_eq!(held_mod_model("go.dds", |_| true), None);
+
+        let mut w = Weapon { edid: None, model: Some(r"Weapons\2HandHandle\Flamer.NIF".into()), anim_type: None, damage: 0, projectile: None, explosion_damage: 0.0, skill: None, embedded: false, non_playable: false, not_for_npcs: false, first_person: None, first_person_model: Some(r"Weapons\2HandHandle\Flamer.NIF".into()), mod_models: Default::default(), mod_first_person: [None; 7], mod_first_person_models: Default::default(), held_world_model: None, grip: None, hide_backpack: false, addons: Vec::new() };
+        w.mod_models[0] = Some(r"weapons\2handhandle\flamerExpandedTanksGO.nif".into());
+        w.mod_models[1] = Some(r"weapons\2handhandle\other.nif".into());
+        let held = w.hold_ground_object_mod_models(shipped);
+        assert_eq!(held, vec![(r"weapons\2handhandle\flamerExpandedTanksGO.nif".to_string(), r"weapons\2handhandle\flamerExpandedTanks.nif".to_string())]);
+        assert_eq!(w.model_for(false, 1), Some(r"weapons\2handhandle\flamerExpandedTanks.nif"));
+        assert_eq!(w.model_for(false, 2), Some(r"weapons\2handhandle\other.nif"));
+        // Asked again: nothing more to change.
+        assert!(w.hold_ground_object_mod_models(shipped).is_empty());
     }
 
     #[test]

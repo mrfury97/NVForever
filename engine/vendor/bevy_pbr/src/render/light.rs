@@ -181,6 +181,8 @@ bitflags::bitflags! {
         const CONTACT_SHADOWS_ENABLED           = 1 << 3;
         // NVForever sun visibility: the light is the outdoor sun ([`NvfOutdoorSun`]).
         const NVF_OUTDOOR_SUN                   = 1 << 4;
+        // NVForever primary key light (#6217): the outdoor sun/moon or interior key light ([`NvfPrimaryKeyLight`]).
+        const NVF_PRIMARY_KEY                   = 1 << 5;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -193,6 +195,15 @@ bitflags::bitflags! {
 /// Bevy inserts none; without it the flags are as upstream's.
 #[derive(Component, Clone, Copy, Default, Debug)]
 pub struct NvfOutdoorSun;
+
+/// NVForever primary key light (#6217, engine/vendor/README.md). On the render-world
+/// entity of a directional light, marks the scene's primary key light (outdoor sun/moon
+/// or interior key light, never `ArmsShade` or auxiliary directional lights):
+/// `prepare_lights` sets `DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT` in its GPU flags
+/// so screen-space contact shadows do not rely on directional light index 0.
+/// Bevy inserts none; without it the flags are as upstream's.
+#[derive(Component, Clone, Copy, Default, Debug)]
+pub struct NvfPrimaryKeyLight;
 
 #[derive(Copy, Clone, ShaderType, Default, Debug)]
 pub struct GpuRectLight {
@@ -1166,7 +1177,7 @@ pub fn prepare_lights(
     ),
     // NVForever held shadow maps: the hold, and the directional shadow texture of the last
     // frame (see where the texture is taken below).
-    (mut hold_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on): (
+    (mut hold_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, nvf_primary_key, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on): (
         Option<ResMut<HoldDirectionalShadowMaps>>,
         Local<Option<TextureId>>,
         // NVForever held shadow maps (#3779): high-water layer count for the current side.
@@ -1175,6 +1186,8 @@ pub fn prepare_lights(
         Local<usize>,
         // NVForever sun visibility: the light marked as the outdoor sun.
         Query<(), With<NvfOutdoorSun>>,
+        // NVForever primary key light (#6217): the outdoor sun/moon or interior key light.
+        Query<(), With<NvfPrimaryKeyLight>>,
         // NVForever held light shadow maps: the hold and the slots, and what each layer was
         // last drawn with.
         Option<Res<HoldLightShadowMaps>>,
@@ -2548,6 +2561,10 @@ pub fn prepare_lights(
             // NVForever sun visibility.
             if nvf_outdoor_sun.contains(*light_entity) {
                 flags |= DirectionalLightFlags::NVF_OUTDOOR_SUN;
+            }
+            // NVForever primary key light (#6217).
+            if nvf_primary_key.contains(*light_entity) {
+                flags |= DirectionalLightFlags::NVF_PRIMARY_KEY;
             }
 
             gpu_directional_lights[index] = GpuDirectionalLight {

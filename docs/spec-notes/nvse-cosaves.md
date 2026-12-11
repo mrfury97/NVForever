@@ -301,8 +301,9 @@ for _ in 0..num_mods:
 *(Note: in `c26_showoff_auxtimer`, both `time_a` and `time_b` held equal values
 (`45.5` for `cv_tmr_priv` and `120.0` for `_cv_tmr_pub`), so distinguishing which of
 `time_a`/`time_b` is initial countdown vs remaining time stays `[hypothesis]`.
-`GameSnapshot` does not yet persist ShowOff aux timers, so `SOAT` is decoded for
-`inspect-fos` and counted in `skipped` during `convert`.)*
+Although `GameSnapshot::aux_timers` now persists NVForever's own ShowOff aux timers,
+`SOAT` stays decoded for `inspect-fos` and counted in `skipped` during `convert` until
+an A/B capture disambiguates `time_a` vs `time_b`.)*
 
 ---
 
@@ -338,5 +339,5 @@ original-game constraints):
    `crates/fnv-game/src/nvse_ttw.rs`.
 6. **Fail-soft handling:** Corrupt/unparseable adjacent `.nvse` files do not abort `.fos`
    conversion (they set `cosave_ignored: true` and emit a warning). Unknown plugin
-   opcodes, unknown chunk tags/versions, `JPGF`, and decoded chunks whose target state
-   is not yet persisted in `GameSnapshot` (`JPLR`, `SOAT`) are counted in `skipped`.
+   opcodes, unknown chunk tags/versions, `JPGF`, `JPLR` (no `GameSnapshot` target), and
+   `SOAT` (`time_a`/`time_b` field order unobserved) are counted in `skipped`.

@@ -381,7 +381,9 @@ base to 32 under the top [engine choice: a floor near the top is on the object];
 triangle takes no part in paths (`NavGraph::usable`). The graph learns the obstacles
 when it is built, enabled as placed; the engine brings them in line with the game's
 enabled state every frame (`fnv_ai::Ai::apply_obstacles`) and actors whose way crosses a
-newly cut triangle plan again, as for a navmesh switched off. Log lines: `nav: N
+newly cut triangle plan again, as for a navmesh switched off; a cutting obstacle
+disabled lets the packages set aside as out of reach be chosen again at once, as a door
+unlocked does (#7051) [hypothesis]. Log lines: `nav: N
 obstacles that can be enabled or disabled stand on the navmesh …` at the start, `nav:
 obstacles switched […]` on a change. Not done: the collision-layer condition (fnv-nav
 reads no models), cutting by the shape rather than the bounds.

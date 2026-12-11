@@ -8,12 +8,25 @@
 //! one group that any member satisfies; a group with anything else in it (an actor value,
 //! a global, a test of Q itself, a negative test) can be met some other way, so it asks
 //! nothing. The guest's own game meets a quest's prerequisites when any way in has all its
-//! groups met. A quest with no such line (a script starts it) asks nothing beyond the
+//! groups met.
+//!
+//! [design] A second kind of way in: another quest's stage whose result script starts Q
+//! the same way (`StartQuest Q`, `SetStage Q <its first stage>`). That way asks that the
+//! other quest has done that stage (its own conditions on the stage entry, read as a
+//! line's are, come with it). A quest that nothing here starts (a trigger, an object's
+//! script, a quest's own script, the start of the game) asks nothing beyond the
 //! continuity rules of [`crate::coop_joint::check`].
+//!
+//! [design] A need holds when the guest's own game as it joined has it done, **or** when the
+//! stage was claimed together with the host in this or an earlier session and waits in the
+//! character's ledger (`crate::coop_joint::ClaimLedger`): the own game replays those claims
+//! on its next load, in the order they were claimed, so the guest's own story reaches the
+//! quest the same way the host's did.
 //!
 //! `fnvtool coop prereqs` prints the table for review.
 
 use crate::cond::{Cmp, Condition, Operand};
+use crate::coop_joint::ClaimLedger;
 use crate::data::GameData;
 use crate::quest::QuestState;
 use fnv_script::ir::{Arg, Expr, Stmt, Token};
@@ -33,11 +46,15 @@ pub enum Need {
 }
 
 impl Need {
-    pub fn holds(&self, own: &BTreeMap<FormId, QuestState>) -> bool {
+    /// Whether the guest's own game `own`, with the stages its `ledger` claimed, has what
+    /// this asks. `completing` is each quest's stages that complete it
+    /// ([`Prereqs::completing`]): a claimed one completes the quest in the own game once
+    /// replayed.
+    pub fn holds(&self, own: &BTreeMap<FormId, QuestState>, ledger: &ClaimLedger, completing: &BTreeMap<FormId, BTreeSet<i32>>) -> bool {
         match self {
-            Need::StageDone { quest, stage } => own.get(quest).is_some_and(|s| s.stages_done.contains(stage)),
-            Need::StageAtLeast { quest, stage } => own.get(quest).is_some_and(|s| s.completed || s.stages_done.iter().any(|d| d >= stage)),
-            Need::Completed { quest } => own.get(quest).is_some_and(|s| s.completed),
+            Need::StageDone { quest, stage } => own.get(quest).is_some_and(|s| s.stages_done.contains(stage)) || ledger.claimed(*quest, *stage),
+            Need::StageAtLeast { quest, stage } => own.get(quest).is_some_and(|s| s.completed || s.stages_done.iter().any(|d| d >= stage)) || ledger.claimed_from(*quest, *stage),
+            Need::Completed { quest } => own.get(quest).is_some_and(|s| s.completed) || completing.get(quest).is_some_and(|c| c.iter().any(|s| ledger.claimed(*quest, *s))),
         }
     }
 }
@@ -51,17 +68,20 @@ pub struct Prereqs {
     pub ways: BTreeMap<FormId, Vec<Way>>,
     /// Quests with a starting line but whose lines ask nothing: met by anyone.
     pub open: BTreeSet<FormId>,
+    /// Each quest's stages that complete it (the stage entry's "Complete Quest" flag).
+    pub completing: BTreeMap<FormId, BTreeSet<i32>>,
 }
 
 impl Prereqs {
-    /// Whether the guest's own game `own` meets `q`'s prerequisites.
-    pub fn met(&self, q: FormId, own: &BTreeMap<FormId, QuestState>) -> bool {
+    /// Whether the guest's own game `own`, with the stages its `ledger` claimed, meets
+    /// `q`'s prerequisites.
+    pub fn met(&self, q: FormId, own: &BTreeMap<FormId, QuestState>, ledger: &ClaimLedger) -> bool {
         if self.open.contains(&q) {
             return true;
         }
         match self.ways.get(&q) {
             None => true,
-            Some(ways) => ways.iter().any(|w| w.iter().all(|g| g.iter().any(|n| n.holds(own)))),
+            Some(ways) => ways.iter().any(|w| w.iter().all(|g| g.iter().any(|n| n.holds(own, ledger, &self.completing)))),
         }
     }
 }
@@ -175,6 +195,13 @@ fn way(data: &GameData, conditions: &[Condition], started: &BTreeSet<FormId>) ->
     out
 }
 
+/// The way in a quest's stage gives: the stage entry's own conditions, then the stage
+/// itself done.
+fn stage_way(quest: FormId, stage: i32, mut conditions: Way) -> Way {
+    conditions.push(vec![Need::StageDone { quest, stage }]);
+    conditions
+}
+
 /// The load order's prerequisites (module notes). Pure: the same data gives the same
 /// table.
 pub fn compute(data: &GameData) -> Prereqs {
@@ -196,6 +223,28 @@ pub fn compute(data: &GameData) -> Prereqs {
                 p.open.insert(*q);
             } else {
                 p.ways.entry(*q).or_default().push(w.clone());
+            }
+        }
+    }
+    // The stages whose result scripts start a quest (module notes).
+    for (x, def) in &data.quests {
+        for (stage, entries) in &def.stages {
+            for e in entries {
+                if e.flags & crate::quest::STAGE_COMPLETE != 0 {
+                    p.completing.entry(*x).or_default().insert(*stage);
+                }
+                let Some(c) = e.unit.and_then(|u| data.units.get(u)) else { continue };
+                started.clear();
+                starts(data, &c.unit, &c.program, &mut started);
+                // A quest's stage that sets a stage of the same quest asks nothing of it.
+                started.remove(x);
+                if started.is_empty() {
+                    continue;
+                }
+                let w = stage_way(*x, *stage, way(data, &e.conditions, &started));
+                for q in &started {
+                    p.ways.entry(*q).or_default().push(w.clone());
+                }
             }
         }
     }
@@ -230,6 +279,7 @@ mod tests {
     #[test]
     fn a_way_in_is_met_when_each_group_has_one_need_met() {
         const Q: FormId = FormId(0x100);
+        let none = ClaimLedger::default();
         let mut p = Prereqs::default();
         // One way: (X completed) and (Y stage 20 done or Z at stage 30+); another: W completed.
         p.ways.insert(
@@ -239,14 +289,65 @@ mod tests {
                 vec![vec![Need::Completed { quest: FormId(0x40) }]],
             ],
         );
-        assert!(!p.met(Q, &own(&[])));
-        assert!(!p.met(Q, &own(&[(0x10, &[], true)])), "the second group is not met");
-        assert!(p.met(Q, &own(&[(0x10, &[], true), (0x30, &[10, 40], false)])));
-        assert!(p.met(Q, &own(&[(0x10, &[], true), (0x20, &[20], false)])));
-        assert!(p.met(Q, &own(&[(0x40, &[], true)])), "any way in will do");
+        assert!(!p.met(Q, &own(&[]), &none));
+        assert!(!p.met(Q, &own(&[(0x10, &[], true)]), &none), "the second group is not met");
+        assert!(p.met(Q, &own(&[(0x10, &[], true), (0x30, &[10, 40], false)]), &none));
+        assert!(p.met(Q, &own(&[(0x10, &[], true), (0x20, &[20], false)]), &none));
+        assert!(p.met(Q, &own(&[(0x40, &[], true)]), &none), "any way in will do");
         // A quest with no way that asks anything, or an open line: met by anyone.
-        assert!(p.met(FormId(0x999), &own(&[])));
+        assert!(p.met(FormId(0x999), &own(&[]), &none));
         p.open.insert(Q);
-        assert!(p.met(Q, &own(&[])));
+        assert!(p.met(Q, &own(&[]), &none));
+    }
+
+    fn claim(l: &mut ClaimLedger, q: u32, stage: i32) {
+        l.stages.entry(FormId(q)).or_default().push(crate::coop_joint::ClaimedStage { stage, line: None });
+    }
+
+    /// The rule (module notes): the solo save holds a claimed quest only when what the quest
+    /// needs is done there too, and what was claimed together counts as done there (it
+    /// is replayed before the quest's own stages).
+    #[test]
+    fn what_was_claimed_together_counts_for_a_later_quests_prerequisite() {
+        const Q: FormId = FormId(0x100);
+        const X: u32 = 0x10;
+        let mut p = Prereqs::default();
+        // Q is started by stage 30 of X's result script, and X's stage 90 completes X.
+        p.ways.insert(Q, vec![stage_way(FormId(X), 30, Vec::new()), vec![vec![Need::Completed { quest: FormId(X) }]]]);
+        p.completing.entry(FormId(X)).or_default().insert(90);
+        let mut ledger = ClaimLedger::default();
+        assert!(!p.met(Q, &own(&[]), &ledger), "neither the own game nor a claim has X's stage 30");
+        // A claim of another stage of X is not stage 30.
+        claim(&mut ledger, X, 10);
+        assert!(!p.met(Q, &own(&[]), &ledger));
+        // Claimed together: stage 30 is done in the own game once replayed.
+        claim(&mut ledger, X, 30);
+        assert!(p.met(Q, &own(&[]), &ledger));
+        // The own game alone does as well.
+        assert!(p.met(Q, &own(&[(X, &[30], false)]), &ClaimLedger::default()));
+        // "X completed" is met by the claim of X's completing stage, and by nothing less.
+        let only_done = Prereqs { ways: [(Q, vec![vec![vec![Need::Completed { quest: FormId(X) }]]])].into(), completing: p.completing.clone(), ..Prereqs::default() };
+        let mut l = ClaimLedger::default();
+        claim(&mut l, X, 80);
+        assert!(!only_done.met(Q, &own(&[]), &l));
+        claim(&mut l, X, 90);
+        assert!(only_done.met(Q, &own(&[]), &l));
+        // "X at stage 40+": a claimed stage past it counts, one before it does not.
+        let late = Prereqs { ways: [(Q, vec![vec![vec![Need::StageAtLeast { quest: FormId(X), stage: 40 }]]])].into(), ..Prereqs::default() };
+        let mut l = ClaimLedger::default();
+        claim(&mut l, X, 30);
+        assert!(!late.met(Q, &own(&[]), &l));
+        claim(&mut l, X, 50);
+        assert!(late.met(Q, &own(&[]), &l));
+        // A stage already replayed (kept in `done`) counts the same.
+        let mut replayed = ClaimLedger::default();
+        replayed.done.entry(FormId(X)).or_default().insert(50);
+        assert!(late.met(Q, &own(&[]), &replayed));
+    }
+
+    #[test]
+    fn a_stage_way_asks_its_entrys_conditions_and_the_stage() {
+        let w = stage_way(FormId(0x10), 30, vec![vec![Need::Completed { quest: FormId(0x20) }]]);
+        assert_eq!(w, vec![vec![Need::Completed { quest: FormId(0x20) }], vec![Need::StageDone { quest: FormId(0x10), stage: 30 }]]);
     }
 }

@@ -70,14 +70,18 @@ drawing in `engine/nvforever/src/decals.rs`; the actor struck travels in
 - **Depth**: the decal shows on surfaces within its depth of the plane through the point,
   along the normal, fading out towards that depth (Bevy's forward decal fades
   linearly) [hypothesis: the GECK's "How far from the point of impact the decal
-  renders"]; at least 4 units [design].
+  renders"]; at least 4 units [design]. On the side the normal faces (a surface standing in
+  front of the plane) a world decal fades out within 3 units, not its depth, so a body that
+  falls onto blood on the ground, or a thing standing on a mark, keeps its own look
+  [design, #6939: the ground blood lay across corpses so they looked see-through].
 - **Turned about the normal at random** [design].
 - **Colour**: the base image × the DODT colour (as sRGB), alpha from the base image.
   Blood splattered on the world from a greyscale texture is the exception: the texture is
-  read as shading about its median grey, which shows the DODT colour itself
+  read as shading up to its brightest opaque grey, which shows the DODT colour itself
   (`FXBloodSplatterDecals01.dds`, grey 38 to 74, median 49 [observed]; with the plain
   multiply `BloodSpoutRedData`'s (170, 0, 4) came out near black and the insects'
-  near-white colours grey) [design, #5447; observer check 5447-blood-decal-colour].
+  near-white colours grey, #5447; with the median showing the colour, a flat bright red,
+  #6939) [design; observer check 5447-blood-decal-colour].
   Normal map `TX01` read as the NIF shapes' (green down). Specular exponent = shininess,
   as a NIF material's glossiness (nif.md §6); with "No Specular Map" no specular,
   otherwise masked by the normal map's alpha as a NIF shape's [hypothesis].

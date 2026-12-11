@@ -168,6 +168,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         variants: HashMap::new(),
         overrides: Arc::default(),
         active_clip: None,
+        pipboy_clip: None,
         head: None,
         eye_local: Vec3::ZERO,
         looking: None,
@@ -179,7 +180,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         weapon_node: None,
         weapon_parent: None,
         holstered_weapon: None,
-        furniture_logged: None,
+        furniture_logged: None, idle_weapon_logged: None,
         attached: None,
         weapon_model: None,
         weapon_emitter: None,
@@ -192,6 +193,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         casing: None,
         casing_entity: None,
         sighting: None,
+        sighting_entity: None,
         scope_eye: None,
         use_lens: false,
         sight_relief: None,
@@ -206,6 +208,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         wound_up: None,
         wound_hit: None,
         sighting2: None,
+        sighting2_entity: None,
         attack_eject: None,
         ejected: false,
         carry: None,
@@ -230,8 +233,10 @@ fn neutral_frame(dt: f32) -> Frame {
         hands_pace: None,
         equip_at: None,
         dt,
+        aim_dt: dt,
         stance: Stance::Stand,
         dirs: None,
+        mirror_left: false,
         fast: false,
         female: false,
         limping: false,
@@ -293,10 +298,24 @@ fn pose_frame_with_pipboy_dt(
     pipboy_dt: f32,
     pipboy: Option<f32>,
 ) {
+    pose_frame_with_pipboy_seek(world, target, samples, frame, sequence_dt, pipboy_dt, pipboy, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pose_frame_with_pipboy_seek(
+    world: &mut World,
+    target: &mut OwnedRig,
+    samples: &[crate::script_sequences::Sample],
+    frame: &Frame,
+    sequence_dt: f32,
+    pipboy_dt: f32,
+    pipboy: Option<f32>,
+    pipboy_seek: Option<(&str, f32)>,
+) {
     let mut state =
-        SystemState::<(ResMut<ActorParts>, ModelCtx, Query<&mut Transform>, Query<&ChildOf>)>::new(world);
+        SystemState::<(ResMut<ActorParts>, ModelCtx, Query<&mut Transform>, Query<&ChildOf>, ScriptEditedQuery)>::new(world);
     {
-        let (mut parts, mut models, mut transforms, parents) = state.get_mut(world).expect("authored fixture resources are installed");
+        let (mut parts, mut models, mut transforms, parents, script_edited) = state.get_mut(world).expect("authored fixture resources are installed");
         let mut ctx = ActorCtx {
             cache: &mut parts,
             models: &mut models,
@@ -316,12 +335,14 @@ fn pose_frame_with_pipboy_dt(
                 sequence_dt,
                 pipboy_dt,
                 pipboy,
+                pipboy_seek,
                 check: None,
                 sway: SwayPose::NONE,
                 sights: None,
+                motion: None,
             },
             &mut ctx,
-            (&mut transforms, &parents),
+            (&mut transforms, &parents, &script_edited),
         );
     }
     state.apply(world);
@@ -417,6 +438,7 @@ fn prepared_public_sequence_reaches_real_pose_and_releases_to_the_underlying_cli
         args.iter().any(|arg| arg == "--exact") && args.iter().any(|arg| arg == SELF_TEST),
         "Roots seam requires this exact fixture alone in its owned process"
     );
+    let _roots_lock = crate::MOD_FILE_ROOTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _availability = Availability::install();
     for (cycle, end_sample) in [(0, 25.0), (1, 35.0), (2, 40.0)] {
         let (mut app, _files) = crate::outfits::tests::asset_fixture();
@@ -544,6 +566,7 @@ fn device_menu_sequence_moves_and_blends_with_holstered_or_drawn_hands_and_a_hel
     }
     let args: Vec<_> = std::env::args().collect();
     assert!(args.iter().any(|arg| arg == "--exact") && args.iter().any(|arg| arg == SELF_TEST));
+    let _roots_lock = crate::MOD_FILE_ROOTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _availability = Availability::install();
     // The prepared-sample seam exercises the real tiered pose and fade consumer.
     // It does not load a weapon model, project a screen or execute installed mods.
@@ -754,4 +777,123 @@ fn script_sequence_weight_and_additive_pose_reach_real_rig_transform() {
     pose(app.world_mut(), &mut first, &[make_sample(2, 0.5, 0.5, add)], 0.0);
     app.update();
     assert_pose(&app, &first, 15.0);
+}
+
+#[test]
+fn pipboy_seek_for_matching_path_clamps_to_clip_bounds_and_keeps_active_clip_on_body() {
+    let make_pipboy_clip = |path: &str, start: f32, stop: f32| {
+        Arc::new(ClipInfo::new(
+            path.into(),
+            Arc::new(Clip {
+                name: "PipBoy".into(),
+                start,
+                stop,
+                frequency: 1.0,
+                cycle_type: 2,
+                tracks: vec![(
+                    "OwnedBone".into(),
+                    Arc::new(TransformTrack {
+                        translation: Channel::Static(Some([30.0, 0.0, 0.0])),
+                        rotation: Channel::Static(None),
+                        euler: None,
+                        scale: Channel::Static(None),
+                        per_cycle: None,
+                    }),
+                )],
+                priorities: vec![98],
+                skipped: 0,
+                accum_root: None,
+                text_keys: vec![],
+                visibility: vec![],
+                emitters: vec![],
+                materials: vec![],
+                free: vec![],
+                free_visibility: vec![],
+                lights: vec![],
+            }),
+            None,
+        ))
+    };
+
+    let (mut app, _files) = crate::outfits::tests::asset_fixture();
+    app.add_plugins(bevy::transform::TransformPlugin);
+    let mut first = authored_rig(app.world_mut(), View::First, 100.0);
+    let pip_path = r"meshes\characters\_1stperson\pipboy.kf";
+    let pip_clip = make_pipboy_clip(pip_path, 0.15, 0.85);
+    first.rig.clips.insert(ClipKey::PipBoy(false), Some(pip_clip));
+
+    let base = neutral_frame(0.0);
+    // In-bounds seek updates TAG_PIPBOY layer time while active_clip stays on the body clip.
+    pose_frame_with_pipboy_seek(
+        app.world_mut(),
+        &mut first,
+        &[],
+        &base,
+        0.0,
+        0.0,
+        Some(0.4),
+        Some((r"characters\_1stperson\pipboy.kf", 0.52)),
+    );
+    let layer = first.rig.animator.layers.iter().find(|l| l.tag == TAG_PIPBOY).expect("TAG_PIPBOY layer");
+    assert!((layer.time - 0.52).abs() < 1e-6, "in-bounds seek applied: {}", layer.time);
+    assert_eq!(first.rig.active_clip.as_ref().map(|(p, _)| p.as_str()), Some("owned-underlying"));
+    assert_eq!(first.rig.pipboy_clip_time().map(|(p, t)| (p, (t * 100.0).round())), Some((pip_path, 52.0)));
+
+    // Below-start seek clamps to clip.start (0.15).
+    pose_frame_with_pipboy_seek(
+        app.world_mut(),
+        &mut first,
+        &[],
+        &base,
+        0.0,
+        0.0,
+        Some(0.4),
+        Some((r"characters\_1stperson\pipboy.kf", -2.0)),
+    );
+    let layer = first.rig.animator.layers.iter().find(|l| l.tag == TAG_PIPBOY).expect("TAG_PIPBOY layer");
+    assert!((layer.time - 0.15).abs() < 1e-6, "below-start seek clamped to start: {}", layer.time);
+
+    // Above-stop seek clamps to clip.stop (0.85).
+    pose_frame_with_pipboy_seek(
+        app.world_mut(),
+        &mut first,
+        &[],
+        &base,
+        0.0,
+        0.0,
+        Some(0.4),
+        Some((r"characters\_1stperson\pipboy.kf", 5.0)),
+    );
+    let layer = first.rig.animator.layers.iter().find(|l| l.tag == TAG_PIPBOY).expect("TAG_PIPBOY layer");
+    assert!((layer.time - 0.85).abs() < 1e-6, "above-stop seek clamped to stop: {}", layer.time);
+    assert_eq!(first.rig.active_clip.as_ref().map(|(p, _)| p.as_str()), Some("owned-underlying"));
+}
+
+#[test]
+fn pipboy_seek_for_different_path_is_ignored() {
+    let (mut app, _files) = crate::outfits::tests::asset_fixture();
+    app.add_plugins(bevy::transform::TransformPlugin);
+    let mut first = authored_rig(app.world_mut(), View::First, 100.0);
+    let pip_clip = Arc::new(ClipInfo::new(
+        r"meshes\characters\_1stperson\pipboy.kf".into(),
+        authored_clip(2, false),
+        None,
+    ));
+    let expected = pipboy_clip_at(&pip_clip.clip, 0.37);
+    first.rig.clips.insert(ClipKey::PipBoy(false), Some(pip_clip));
+
+    let base = neutral_frame(0.0);
+    pose_frame_with_pipboy_seek(
+        app.world_mut(),
+        &mut first,
+        &[],
+        &base,
+        0.0,
+        0.0,
+        Some(0.37),
+        Some((r"characters\_1stperson\other.kf", 0.91)),
+    );
+    let layer = first.rig.animator.layers.iter().find(|l| l.tag == TAG_PIPBOY).expect("TAG_PIPBOY layer");
+    assert!((layer.time - expected).abs() < 1e-6, "mismatched seek path must leave clip time at {expected}, got {}", layer.time);
+    assert_eq!(first.rig.active_clip.as_ref().map(|(p, _)| p.as_str()), Some("owned-underlying"));
 }

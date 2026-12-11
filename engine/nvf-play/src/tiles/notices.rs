@@ -533,7 +533,7 @@ mod tests {
         // and icon at the templates' places, the icon and text in front.
         let text = by("justify_left_text");
         assert_eq!((text.rect.left, text.rect.top), (155.0, 60.0));
-        assert_eq!(text.look, Look::Text { string: "Bomb disarmed.".into(), font: 7, wrap: Some(330.0), alignment: super::super::layout::Alignment::Left });
+        assert_eq!(text.look, Look::Text { string: "Bomb disarmed.".into(), font: 7, wrap: Some(330.0), alignment: super::super::layout::Alignment::Left, scale: 1.0 });
         assert_eq!(by("message_bracket").rect, TileRect { left: 25.0, top: 35.0, width: 470.0, height: 192.0 });
         assert_eq!(by("message_icon").rect, TileRect { left: 25.0, top: 30.0, width: 160.0, height: 160.0 });
         let order: Vec<_> = drawn.iter().map(|p| ui.tile(p.tile).name.clone()).collect();
@@ -550,7 +550,7 @@ mod tests {
         // Nothing before the first notice: QuestReminder's *:0 stays its file's QuestAdded.
         write(&mut ui, &Notices::default(), &lines);
         assert_eq!(ui.tile(ui.find_tile("HUDMainMenu/QuestReminder/*:0").unwrap()).name, "QuestAdded");
-        let banner = Quest::Banner { label: "Quest added".into(), name: "Back in the Saddle".into(), strength: 1.0, discovered: false };
+        let banner = Quest::Banner { label: "Quest added".into(), name: "Dust on the Boots".into(), strength: 1.0, discovered: false };
         write(&mut ui, &Notices { quest: Some(banner), ..Default::default() }, &lines);
         let label = copies(&ui, "QuestReminder", "label")[0];
         let title = copies(&ui, "QuestReminder", "title")[0];
@@ -561,11 +561,11 @@ mod tests {
         }
         assert_eq!((at(&ui, label), at(&ui, title)), ((0.0, 23.0), (-1.5, 81.0)));
         assert_eq!(ui.tile(title).get("font").unwrap().num(), 8.0);
-        assert_eq!(ui.tile(title).get("string").unwrap().text(), "BACK IN THE SADDLE");
+        assert_eq!(ui.tile(title).get("string").unwrap().text(), "DUST ON THE BOOTS");
         assert_eq!(ui.tile(label).get("alpha").unwrap().num(), 255.0);
         // Then the objectives: the banner goes, each objective under the lines before it,
         // with its box; a completed one's box filled.
-        let list = vec![("COMPLETED: Talk to Sunny Smiles in the Prospector Saloon and meet her".to_string(), true), ("Meet Sunny.".to_string(), false)];
+        let list = vec![("COMPLETED: Take my Spare Wrench to the Blackwater Garage and meet her".to_string(), true), ("Meet Wanda.".to_string(), false)];
         write(&mut ui, &Notices { quest: Some(Quest::Objectives { list, strength: 0.5 }), ..Default::default() }, &lines);
         assert_eq!((ui.tile(label).get("alpha").unwrap().num(), ui.tile(title).get("alpha").unwrap().num()), (0.0, 0.0));
         let texts = copies(&ui, "QuestReminder", "objective");
@@ -581,9 +581,9 @@ mod tests {
         assert_eq!(rect(open[0]), [-16.0, 42.0 + 76.0, 26.0, 26.0]);
         assert_eq!(ui.tile(open[0]).get("filename").unwrap().text(), "Interface\\Shared\\Marker\\glow_square_small.dds");
         // One objective later: the second text and its box hidden, not removed.
-        write(&mut ui, &Notices { quest: Some(Quest::Objectives { list: vec![("Meet Sunny.".into(), false)], strength: 1.0 }), ..Default::default() }, &lines);
+        write(&mut ui, &Notices { quest: Some(Quest::Objectives { list: vec![("Meet Wanda.".into(), false)], strength: 1.0 }), ..Default::default() }, &lines);
         assert_eq!(copies(&ui, "QuestReminder", "objective").len(), 2);
-        assert_eq!((ui.tile(texts[0]).get("string").unwrap().text(), ui.tile(texts[1]).get("visible").unwrap().num()), ("Meet Sunny.".into(), 0.0));
+        assert_eq!((ui.tile(texts[0]).get("string").unwrap().text(), ui.tile(texts[1]).get("visible").unwrap().num()), ("Meet Wanda.".into(), 0.0));
         assert_eq!((ui.tile(open[0]).get("visible").unwrap().num(), ui.tile(done[0]).get("visible").unwrap().num()), (1.0, 0.0));
         // Drawn: the objective at QuestReminder's place plus its own, its box before it.
         ui.update();
@@ -604,7 +604,7 @@ mod tests {
     fn a_discovery_is_written_under_region_location_too_and_drawn_once() {
         let mut ui = hud();
         // Another quest notice first: nothing under Region_Location.
-        let added = Quest::Banner { label: "Quest added".into(), name: "Back in the Saddle".into(), strength: 1.0, discovered: false };
+        let added = Quest::Banner { label: "Quest added".into(), name: "Dust on the Boots".into(), strength: 1.0, discovered: false };
         write(&mut ui, &Notices { quest: Some(added.clone()), ..Default::default() }, &lines);
         assert!(copies(&ui, "Region_Location", "label").is_empty());
         write(&mut ui, &discovery("Goodsprings", 0.5), &lines);
@@ -694,7 +694,7 @@ mod tests {
     #[test]
     fn every_text_copy_gets_its_width_from_its_string_font_and_wrap() {
         let mut ui = hud();
-        let list = vec![("x".repeat(69), false), ("Meet Sunny.".to_string(), false)];
+        let list = vec![("x".repeat(69), false), ("Meet Wanda.".to_string(), false)];
         write(&mut ui, &message("Bomb disarmed.", 1.0), &lines);
         write(&mut ui, &Notices { quest: Some(Quest::Objectives { list, strength: 1.0 }), subtitles: vec!["Hi.".into()], ..message("Bomb disarmed.", 1.0) }, &lines);
         // The measure echoes what it was given: ten units a character, held to the wrap,
@@ -768,7 +768,7 @@ mod tests {
             ]
         );
         // Another banner: QuestReminder's line only.
-        let added = Notices { quest: Some(Quest::Banner { label: "Quest added".into(), name: "Back in the Saddle".into(), strength: 1.0, discovered: false }), ..Default::default() };
+        let added = Notices { quest: Some(Quest::Banner { label: "Quest added".into(), name: "Dust on the Boots".into(), strength: 1.0, discovered: false }), ..Default::default() };
         assert_eq!(describe(&added)[2], None);
         assert_eq!(describe(&Notices::default()), [None, None, None, None]);
     }

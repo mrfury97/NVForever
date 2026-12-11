@@ -645,10 +645,15 @@ it acts only with Authored materials on, and changes no picture without a pack.
   component goes on once the first fill is on the GPU. The water mirror, the scope, the
   minigame views and the terminal have none. Under Physical lighting the run's state itself
   is on only where the mount has such a set (`engine/nvforever/src/reflection_sky.rs`
-  `run_switch`), since there the cube takes the world camera's environment map from the
-  sky's image-based light: every surface, authored or not, then takes the flat ambient and
-  authored materials alone the cube's reflection; without a pack the sky's light reaches
-  every surface (`docs/design/graphics-enhanced.md` §3.25, #5131).
+  `run_switch`), since there the cube takes the specular slot of the world camera's
+  environment map from the sky's image-based light, whose diffuse cube stays [design,
+  #5367]: every surface, authored or not, keeps the sky's diffuse light; authored materials
+  alone read the cube's reflection; every other surface (terrain and NIF materials that are
+  not authored, whose weight is 0 as above) takes the sky's linear diffuse cube along its
+  reflection as a blurred stand-in for the sky's specular light, never the cube's (the
+  physical light loop's pairing, `engine/nvforever/src/lights/reflection_gate.rs`
+  `PHYSICAL_PAIR_EDITS`). Without a pack the sky's light, diffuse and specular, reaches every
+  surface (`docs/design/graphics-enhanced.md` §3.25, #5131, #5367).
 - **Metallic.** [design] With the setting on, authored materials are built with metallic 1, so the
   ORM's blue acts, but the NIF fragment holds it at 0 in any view without a cube of its own
   on the GPU: the shader def `ENVIRONMENT_MAP` that Bevy sets from the view, and the view's
@@ -852,6 +857,17 @@ reflection); computed on the CPU from what the renderer already lights the room 
   1/128 or its place or radius past 8. Indoors against outdoors, another interior cell,
   another room marker and a new sky dome profile refill at once, without the quarter-second
   wait. A room fill takes 6,144 level-0 texels x the lamps plus the filter.
+- **How a refill shows** [design, #6954]. A refill of the same place (the eye's 64-unit
+  step, the lamps, the box, the light) blends in from what the cube shows over half a
+  second of real time (smoothstep), the blend written each frame; a first fill, a new
+  camera or cube, indoors against outdoors, another interior cell and a new or lost dome
+  profile are shown at once. A view that pairs the cube under Physical lighting keeps it while a
+  refill is written (the texture shows the previous fill until then). Before, each refill
+  was shown in one frame and the pairing dropped for that frame, so authored surfaces'
+  reflections jumped and flashed the sky's specular as the eye moved [observed: the
+  owner's playtest 2026-12-08, a PBR maps pack, DLSS Performance, Physical lighting:
+  shimmer in motion, gone with Reflections on authored materials off; 25 fills in 90 s,
+  17 for the eye's step and 7 for the lamps].
 - **Where the fill runs** [design, owner 2026-11-22, #3238: the maintainer asked for the
   fill off the main thread, since on the main thread it took up to 4.89 ms (9 lamps, Doc
   Mitchell's house) up to four times a second while walking indoors]. The main thread
@@ -1253,3 +1269,11 @@ such as a model's clips driving a material's alpha. Its counts are per NIF shape
 engine's exit summary ("game height maps: N material builds draw a NIF's own height map")
 counts material builds, one per shape each time a model is built, so the two differ in
 size.
+
+### Mesh-terrain blend diagnostics
+
+[design] The ready summary counts every tracked shape even when per-shape
+diagnostics are disabled. Per-shape census rows and their cap notice are DEBUG
+events. Deduplication and formatting run only when DEBUG is enabled for the
+mesh-terrain blend module. The smoke scenarios that inspect these rows enable
+that module's DEBUG events explicitly.

@@ -51,7 +51,7 @@ impl PerkData {
 }
 
 /// An enchantment (ENCH): its name, whether it is worn apparel's, and its value changes
-/// (actor value, magnitude, detrimental).
+/// (actor value, magnitude, written with a minus: `fnv_game::aid::written_minus`).
 #[derive(Clone, Debug, Default)]
 pub struct Ench {
     pub name: String,
@@ -154,7 +154,7 @@ impl Forms {
                         let magnitude = v.get("magnitude").and_then(|m| m.as_f64()).unwrap_or(0.0);
                         let (modifier, detrimental) = self.effect(b);
                         if let (true, Some(code)) = (modifier, code) {
-                            out.changes.push((code, magnitude, detrimental));
+                            out.changes.push((code, magnitude, fnv_game::aid::written_minus(code, detrimental)));
                         }
                     }
                     _ => {}
@@ -341,6 +341,11 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                     t = Text { name: p.name.clone(), description: p.description.clone(), icon: p.icon.clone(), short: None };
                 }
             }
+            // Skip unnamed helper perks (empty/whitespace FULL) so they never sort to row 0
+            // and trigger a blank-row tile readiness fallback in StatsMenu [design].
+            if t.name.trim().is_empty() {
+                continue;
+            }
             perks.push(Row { key: RowKey::Perk(perk), name: t.name, value: (d.ranks > 1).then(|| rank.to_string()), mark: None, description: t.description, icon: t.icon, badge: None, bold: false });
         }
         perks.sort_by(|a, b| a.name.cmp(&b.name));
@@ -383,7 +388,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                 .filter_map(|x| {
                     let c = x.change?;
                     let (modifier, detrimental) = forms.effect(x.effect.0);
-                    modifier.then(|| Change { value: short(forms, c.code), amount: c.amount.abs(), detrimental })
+                    modifier.then(|| Change { value: short(forms, c.code), amount: c.amount.abs(), detrimental: fnv_game::aid::written_minus(c.code, detrimental) })
                 })
                 .collect();
             if changes.is_empty() {
@@ -414,7 +419,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                     let code = forms.ench_code(e.source.0, x.index)?;
                     // The amount the game applied (potency included, `fnv_game::aid`).
                     let amount = x.change.map_or(x.magnitude as f64, |c| c.amount.abs());
-                    modifier.then(|| Change { value: short(forms, code), amount, detrimental })
+                    modifier.then(|| Change { value: short(forms, code), amount, detrimental: fnv_game::aid::written_minus(code, detrimental) })
                 })
                 .collect();
             // Script effects shown by name (Psycho's "Damage +25%"), after the values (#3119).
@@ -484,7 +489,8 @@ pub fn hint_item(sim: &SimState, hint: usize) -> Option<FormId> {
 fn shown_and_permanent(g: &mut fnv_game::Game<'_>, code: u16) -> Option<(f64, f64)> {
     let [b, m, d] = gf::actor_value_parts(g, FormId::PLAYER_REF, code).ok()?;
     let t = gf::actor_value_temporary(g, FormId::PLAYER_REF, code);
-    Some((b + m + t - d, b + m))
+    let signed_d = if fnv_game::aid::grows(code) { d } else { -d };
+    Some((b + m + t + signed_d, b + m))
 }
 
 /// The worn apparel's enchantments taking effect on the player now, as the game holds

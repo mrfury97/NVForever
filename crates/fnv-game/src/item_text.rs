@@ -27,8 +27,9 @@ pub fn whole(v: f64) -> String {
     format!("{}", v.round() as i64)
 }
 
-/// One change an effect makes: the value's short name, the amount, and whether the base
-/// effect is detrimental (MGEF flag "Detrimental").
+/// One change an effect makes: the value's short name, the amount, and whether it is
+/// written with a minus: the base effect is detrimental (MGEF flag "Detrimental"), or,
+/// for a value that grows, is not ([`crate::aid::written_minus`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
     pub value: String,
@@ -70,7 +71,7 @@ impl Game<'_> {
             .filter_map(|e| {
                 let m = self.magic_effect_def(e.effect)?;
                 let code = (m.archetype == ARCHETYPE_VALUE_MODIFIER).then(|| e.actor_value.or(m.actor_value)).flatten()?;
-                Some(Change { value: self.av_short_name(code), amount: f64::from(e.magnitude), detrimental: m.has(MagicEffectDef::DETRIMENTAL) })
+                Some(Change { value: self.av_short_name(code), amount: f64::from(e.magnitude), detrimental: crate::aid::written_minus(code, m.has(MagicEffectDef::DETRIMENTAL)) })
             })
             .collect()
     }

@@ -135,7 +135,7 @@ impl Check {
 
 /// How far the live Pip-Boy's arm is turned (radians, in the view's frame: yaw about the up axis, pitch about the
 /// right axis) so that its screen faces the eye, whatever the clip's pose: measured from the screen's posed
-/// triangles' normal against the ray to the eye by nvforever `pipboy_arm::follow_pointer`, applied by
+/// triangles' normal against the ray to the eye by nvforever `pipboy_arm::face_eye` (before the body is posed), applied by
 /// `player_body` [design, #5023: the screen angles away from the viewer]. Zero unless the live
 /// Pip-Boy is up.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]

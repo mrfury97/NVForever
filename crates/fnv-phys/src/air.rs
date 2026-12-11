@@ -93,6 +93,17 @@ pub fn release(v: [f32; 2], dt: f32) -> [f32; 2] {
     [v[0] * s, v[1] * s]
 }
 
+/// The landing profile's entry ([`LANDING_SPEEDS`], one per 1/60 s) for a step that
+/// starts `since` seconds after the landing step: the entry whose 1/60 s holds the step's
+/// start, so each entry lasts 1/60 s at any physics rate (two steps of 1/120 s, …). At 60
+/// steps a second it is the step count, as before. (Rounded to the nearest entry, as it
+/// was until #7152, steps of 1/120 s took each entry half a step early, and the
+/// slow-down after a landing, the profile's first two entries, lasted 25 ms instead of
+/// 33.) The thousandth absorbs the error of seconds summed from steps.
+pub fn landing_index(since: f32) -> usize {
+    (since * 60.0 + 1e-3).floor().max(0.0) as usize
+}
+
 /// Velocity on the ground `step` steps of 1/60 s after the landing step, for the keys'
 /// velocity `key` and the horizontal view direction `view` (when known): the landing
 /// profile in the key's direction while it lasts (the backward one when the key points
@@ -129,6 +140,34 @@ mod tests {
         // Two steps of 1/120 s close as much as one of 1/60 s.
         let a = air_step(air_step([0.0, 0.0], [0.0, 100.0], true, dt / 2.0), [0.0, 100.0], true, dt / 2.0);
         assert!((a[1] - 30.0).abs() < 1e-3);
+    }
+
+    /// #7152: each profile entry lasts 1/60 s at every physics rate, so the distance run
+    /// after a landing is the same; at 60 Hz the entry is the step count.
+    #[test]
+    fn the_landing_profile_takes_the_same_time_at_every_rate() {
+        let dist = |hz: f32| {
+            let dt = 1.0 / hz;
+            let (mut t, mut d, mut steps) = (0.0f32, 0.0f32, 0);
+            while landing_index(t) < LANDING_SPEEDS.len() {
+                d += LANDING_SPEEDS[landing_index(t)] * dt;
+                t += dt;
+                steps += 1;
+            }
+            (d, steps)
+        };
+        let (at60, steps60) = dist(60.0);
+        assert_eq!(steps60, LANDING_SPEEDS.len());
+        let want: f32 = LANDING_SPEEDS.iter().sum::<f32>() / 60.0;
+        assert!((at60 - want).abs() < 1e-2, "{at60} {want}");
+        for hz in [120.0, 144.0, 152.0, 160.0] {
+            let (d, _) = dist(hz);
+            // Within one step's run at the fastest entry of the total.
+            assert!((d - want).abs() < 400.0 / hz, "{hz} Hz: {d} against {want}");
+        }
+        // Two steps of 1/120 s per entry.
+        let idx: Vec<usize> = (0..6).map(|j| landing_index(j as f32 / 120.0)).collect();
+        assert_eq!(idx, [0, 0, 1, 1, 2, 2]);
     }
 
     #[test]

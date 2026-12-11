@@ -209,6 +209,12 @@ class CaptureTest(unittest.TestCase):
             r[-1]["seq"] += 1
         self.assertEqual(self.consume(diagnostic)["outcome"], "valid")
 
+    def test_code_mod_frame_accepts_full_timing_map_with_a_bounded_base_record(self):
+        timings = {f"hello-{i:034}": (1 << 64) - 1 for i in range(256)}
+        self.assertEqual(self.consume(lambda r: r[3].update(codemod_ns=timings))["outcome"], "valid")
+        self.assertEqual(self.consume(lambda r: r[3].update(codemod_ns={"hello": -1}))["outcome"], "invalid")
+        self.assertEqual(self.consume(lambda r: r[3].update(codemod_ns={"hello": 1}, extra="x" * 8192))["outcome"], "invalid")
+
     def test_bounds_header_reasons_and_unexpected_nonfinite_fields(self):
         for change in (lambda r: r[0].update(width_px=True), lambda r: r[0].update(build_features=["x", "x"]),
                        lambda r: r[0].update(adapter="x" * 1025), lambda r: r[3].update(extra=float("nan")),

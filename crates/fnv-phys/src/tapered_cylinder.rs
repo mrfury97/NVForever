@@ -3,20 +3,27 @@
 use rapier3d::math::{Pose, Real, Rotation, Vector};
 use rapier3d::parry::bounding_volume::{Aabb, BoundingSphere};
 use rapier3d::parry::query::{PointProjection, PointQuery, Ray, RayCast, RayIntersection};
-use rapier3d::parry::shape::{FeatureId, Shape, ShapeType, SupportMap, TypedShape};
+use rapier3d::parry::shape::{
+    FeatureId, PackedFeatureId, PolygonalFeature, PolygonalFeatureMap, Shape, ShapeType,
+    SupportMap, TypedShape,
+};
 use rapier3d::prelude::{ConvexPolyhedron, MassProperties};
 use std::sync::{Arc, OnceLock};
 
 /// A regular prism with a truncated cone at each end. All four rings share the same
-/// angular grid, so the nearest spoke supports every ring. The old polygon supplies
-/// ray casts, contact features and debug outlines with their original feature IDs.
+/// angular grid, so the nearest spoke supports every ring. Contact features keep the
+/// polygon's vertices, winding and feature IDs.
 #[derive(Debug, Clone)]
 pub(crate) struct TaperedCylinder {
     rim: Vec<[usize; 4]>,
     spokes: Arc<[[usize; 2]]>,
     axial: [usize; 2],
+    face_sectors: FaceSectors,
+    axial_faces: [usize; 2],
+    axial_unique: [bool; 2],
     poly: ConvexPolyhedron,
     aabb: Aabb,
+    ray_aabb: Aabb,
 }
 
 impl TaperedCylinder {
@@ -81,12 +88,25 @@ impl TaperedCylinder {
         let aabb = poly.compute_local_aabb();
         let axial =
             [-Vector::Z, Vector::Z].map(|dir| ranks[&point_key(poly.local_support_point(dir))]);
+        let axial_faces = [-Vector::Z, Vector::Z].map(|dir| best_face(&poly, dir));
+        let axial_unique = [-Vector::Z, Vector::Z].map(|dir| {
+            let best = axial_faces[usize::from(dir.z > 0.0)];
+            let dot = poly.faces()[best].normal.dot(dir);
+            poly.faces().iter().enumerate().all(|(id, face)| {
+                id == best || dot - face.normal.dot(dir) > 4.0 * f32::EPSILON
+            })
+        });
+        let face_sectors = face_sectors(&poly, axial_faces);
         Some(Self {
             rim,
             spokes,
             axial,
+            face_sectors,
+            axial_faces,
+            axial_unique,
             poly,
             aabb,
+            ray_aabb: ray_bounds(aabb),
         })
     }
 }
@@ -134,20 +154,9 @@ impl SupportMap for TaperedCylinder {
         {
             return self.poly.local_support_point(dir);
         }
-        let steep = y > x;
-        let octant = match (dir.x < 0.0, dir.y < 0.0, steep) {
-            (false, false, false) => 0,
-            (false, false, true) => 1,
-            (true, false, true) => 2,
-            (true, false, false) => 3,
-            (true, true, false) => 4,
-            (true, true, true) => 5,
-            (false, true, true) => 6,
-            (false, true, false) => 7,
-        };
         let bins = self.spokes.len() / 8;
-        let bin = ((x.min(y) / x.max(y) * bins as f32) as usize).min(bins - 1);
-        let [first, last] = self.spokes[octant * bins + bin];
+        let sector = direction_sector(dir, bins);
+        let [first, last] = self.spokes[sector];
         let mut best = (points[axial].dot(dir), axial);
         // Compare with the neighboring spoke at a face boundary, where float
         // rounding can select either one. Exact projection ties keep the original
@@ -170,6 +179,153 @@ impl SupportMap for TaperedCylinder {
     }
 }
 
+fn direction_sector(dir: Vector, bins: usize) -> usize {
+    let (x, y) = (dir.x.abs(), dir.y.abs());
+    let octant = match (dir.x < 0.0, dir.y < 0.0, y > x) {
+        (false, false, false) => 0,
+        (false, false, true) => 1,
+        (true, false, true) => 2,
+        (true, false, false) => 3,
+        (true, true, false) => 4,
+        (true, true, true) => 5,
+        (false, true, true) => 6,
+        (false, true, false) => 7,
+    };
+    let bin = ((x.min(y) / x.max(y) * bins as f32) as usize).min(bins - 1);
+    octant * bins + bin
+}
+
+const FACE_BINS: usize = 8;
+const MAX_FACE_SLOPE: f64 = 16.0;
+
+#[derive(Debug, Clone)]
+struct FaceSectors {
+    offsets: Vec<usize>,
+    faces: Vec<usize>,
+}
+
+impl FaceSectors {
+    fn sector(&self, index: usize) -> &[usize] {
+        &self.faces[self.offsets[index]..self.offsets[index + 1]]
+    }
+}
+
+fn best_face(poly: &ConvexPolyhedron, dir: Vector) -> usize {
+    let mut feature = PolygonalFeature::default();
+    poly.local_support_feature(dir, &mut feature);
+    feature.fid.unpack().unwrap_face() as usize
+}
+
+/// Bound which face normals can win in each horizontal slope bin, over all supported
+/// elevations. A face must at least tie every anchor. Each anchor narrows the range
+/// of elevations in which that face can win, using the most favorable horizontal
+/// slope anywhere in the bin. Query-time comparisons use the original f32 normals.
+fn face_sectors(poly: &ConvexPolyhedron, axial: [usize; 2]) -> FaceSectors {
+    let faces = poly.faces();
+    let xy = |octant, t| match octant {
+        0 => (1.0, t),
+        1 => (t, 1.0),
+        2 => (-t, 1.0),
+        3 => (-1.0, t),
+        4 => (-1.0, -t),
+        5 => (-t, -1.0),
+        6 => (t, -1.0),
+        _ => (1.0, -t),
+    };
+    let mut sectors = FaceSectors { offsets: Vec::with_capacity(8 * FACE_BINS + 1), faces: Vec::new() };
+    for sector in 0..8 * FACE_BINS {
+        sectors.offsets.push(sectors.faces.len());
+        let octant = sector / FACE_BINS;
+        let bin = sector % FACE_BINS;
+        let (x0, y0) = xy(octant, bin as f64 / FACE_BINS as f64);
+        let (x1, y1) = xy(octant, (bin + 1) as f64 / FACE_BINS as f64);
+        let (xm, ym) = (((x0 + x1) * 0.5) as f32, ((y0 + y1) * 0.5) as f32);
+        let [bottom, side, top] = [-1.0, 0.0, 1.0].map(|z| best_face(poly, Vector::new(xm, ym, z)));
+        sectors.faces.extend(faces.iter().enumerate().filter_map(|(id, face)| {
+            let [mut lower, mut upper] = [-MAX_FACE_SLOPE, MAX_FACE_SLOPE];
+            for anchor in [axial[0], bottom, side, top, axial[1]] {
+                let other = faces[anchor].normal;
+                let dx = f64::from(face.normal.x) - f64::from(other.x);
+                let dy = f64::from(face.normal.y) - f64::from(other.y);
+                let dz = f64::from(face.normal.z) - f64::from(other.z);
+                // Allow for f32 dot products and bin-edge rounding.
+                let gap = (x0 * dx + y0 * dy).max(x1 * dx + y1 * dy) + 0.00002;
+                if dz > 0.0 {
+                    lower = lower.max(-gap / dz);
+                } else if dz < 0.0 {
+                    upper = upper.min(-gap / dz);
+                } else if gap < 0.0 {
+                    return None;
+                }
+            }
+            (lower <= upper).then_some(id)
+        }));
+    }
+    sectors.offsets.push(sectors.faces.len());
+    sectors
+}
+
+impl PolygonalFeatureMap for TaperedCylinder {
+    fn local_support_feature(&self, dir: Vector, out: &mut PolygonalFeature) {
+        let horizontal = dir.x.abs().max(dir.y.abs());
+        let axial_side = usize::from(dir.z > 0.0);
+        let face_id = if dir.is_finite()
+            && horizontal == 0.0
+            && (1e-20..=1e20).contains(&dir.z.abs())
+            && self.axial_unique[axial_side]
+        {
+            self.axial_faces[axial_side]
+        } else if dir.is_finite()
+            && (1e-20..=1e20).contains(&horizontal)
+            && dir.z.abs() <= (MAX_FACE_SLOPE as f32 * horizontal)
+        {
+            let faces = self.poly.faces();
+            let sector = self.face_sectors.sector(direction_sector(dir, FACE_BINS));
+            let Some((&first, rest)) = sector.split_first() else {
+                self.poly.local_support_feature(dir, out);
+                return;
+            };
+            let mut best = first;
+            let mut best_dot = faces[best].normal.dot(dir);
+            for &id in rest {
+                let dot = faces[id].normal.dot(dir);
+                if dot > best_dot {
+                    best = id;
+                    best_dot = dot;
+                }
+            }
+            best
+        } else {
+            // Degenerate and nearly axial directions may tie entire bands.
+            self.poly.local_support_feature(dir, out);
+            return;
+        };
+        let face = &self.poly.faces()[face_id];
+        let start = face.first_vertex_or_edge as usize;
+        let count = face.num_vertices_or_edges.min(4) as usize;
+        for i in 0..count {
+            let vid = self.poly.vertices_adj_to_face()[start + i];
+            let eid = self.poly.edges_adj_to_face()[start + i];
+            out.vertices[i] = self.poly.points()[vid as usize];
+            out.vids[i] = PackedFeatureId::vertex(vid);
+            out.eids[i] = PackedFeatureId::edge(eid);
+        }
+        out.fid = PackedFeatureId::face(face_id as u32);
+        out.num_vertices = count;
+    }
+
+    fn is_convex_polyhedron(&self) -> bool {
+        true
+    }
+}
+
+/// Keep grazing rays within the GJK ray test's scaled tolerance.
+fn ray_bounds(aabb: Aabb) -> Aabb {
+    let extent = aabb.mins.abs().max(aabb.maxs.abs()).length().max(1.0);
+    let slop = Vector::splat(2.0 * rapier3d::parry::query::gjk::eps_tol() * extent);
+    Aabb::new(aabb.mins - slop, aabb.maxs + slop)
+}
+
 impl RayCast for TaperedCylinder {
     fn cast_local_ray_and_get_normal(
         &self,
@@ -177,6 +333,7 @@ impl RayCast for TaperedCylinder {
         max_time_of_impact: Real,
         solid: bool,
     ) -> Option<RayIntersection> {
+        self.ray_aabb.cast_local_ray(ray, max_time_of_impact, true)?;
         self.poly
             .cast_local_ray_and_get_normal(ray, max_time_of_impact, solid)
     }
@@ -256,8 +413,8 @@ impl Shape for TaperedCylinder {
 
     fn as_polygonal_feature_map(
         &self,
-    ) -> Option<(&dyn rapier3d::parry::shape::PolygonalFeatureMap, Real)> {
-        self.poly.as_polygonal_feature_map()
+    ) -> Option<(&dyn PolygonalFeatureMap, Real)> {
+        Some((self, 0.0))
     }
 
     fn feature_normal_at_point(
@@ -359,6 +516,63 @@ mod tests {
                         actual.normal1.dot(expected.normal1) > 0.99,
                         "{name}, {rings}: {actual:?} vs {expected:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatched_features_match_polygon_faces_and_support_vertices() {
+        let mut seed = 4_u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        for rings in [12, 48] {
+            for tip in [0.0, 2.0] {
+                let shape = TaperedCylinder::new(15.0, tip, 48.0, (15.0 - tip) * 1.46, 0.01, rings).unwrap();
+                let (map, border) = shape.as_polygonal_feature_map().unwrap();
+                assert_eq!(border, 0.0);
+                assert!(map.is_convex_polyhedron());
+                let directions = [Vector::Z, -Vector::Z, Vector::X, Vector::new(0.3, 0.2, 1.0), Vector::new(-0.3, 0.2, -1.0), Vector::new(0.0, f32::EPSILON, -1.0)]
+                    .into_iter()
+                    .chain(shape.poly.faces().iter().map(|f| f.normal))
+                    .chain((0..2048).map(|_| Vector::new(sample(), sample(), sample())));
+                for dir in directions {
+                    let actual = map.local_support_point(dir);
+                    let expected = shape.poly.local_support_point(dir);
+                    assert_eq!(actual, expected, "support point for {dir:?}");
+                    let mut actual = PolygonalFeature::default();
+                    let mut expected = PolygonalFeature::default();
+                    map.local_support_feature(dir, &mut actual);
+                    shape.poly.local_support_feature(dir, &mut expected);
+                    let n = expected.num_vertices;
+                    assert_eq!(actual.num_vertices, n, "direction {dir:?}");
+                    assert_eq!(actual.fid, expected.fid, "direction {dir:?}");
+                    let face_normal = |feature: &PolygonalFeature| shape.poly.faces()[feature.fid.unpack().unwrap_face() as usize].normal;
+                    assert_eq!(face_normal(&actual), face_normal(&expected));
+                    assert_eq!(actual.vertices[..n], expected.vertices[..n]);
+                    assert_eq!(actual.vids[..n], expected.vids[..n]);
+                    assert_eq!(actual.eids[..n], expected.eids[..n]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_reject_ray_misses_without_changing_hits() {
+        let shape = TaperedCylinder::new(15.0, 2.0, 48.0, 18.98, 0.01, 48).unwrap();
+        for ray in [
+            Ray::new(Vector::Z * 2.0, -Vector::Z),
+            Ray::new(Vector::ZERO, Vector::X),
+            Ray::new(Vector::new(1.0, 0.0, 2.0), -Vector::Z),
+            Ray::new(Vector::Z * 2.0, Vector::Z),
+        ] {
+            for solid in [true, false] {
+                for limit in [0.01, 1.0, 4.0] {
+                    let hit = |shape: &dyn RayCast| shape.cast_local_ray_and_get_normal(&ray, limit, solid)
+                        .map(|hit| (hit.time_of_impact, hit.normal, hit.feature));
+                    assert_eq!(hit(&shape), hit(&shape.poly));
                 }
             }
         }

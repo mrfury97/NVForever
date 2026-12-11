@@ -141,7 +141,11 @@ screen's height):
   reference) [observed: Chet's `VendorContainerChet` holds his stock and two vendor caps
   lists of 300; his own inventory holds a few items and pocket change]. The merchant's
   own inventory is not offered [hypothesis]. Without a merchant container, the actor's
-  own inventory is used [design].
+  own inventory is used [design], less what the actor has equipped (the weapon in its
+  hands, the armour it wears; a stack with one unit equipped is left out whole)
+  [design, #6941: the Traveling Merchant `VES09Merchant01REF` near Boulder City has no
+  XMRC and no faction with a vendor container; what the original lists for him is not
+  observed].
 - **Owned items lying at a merchant's stand** are not in its barter list [design: the
   stock is the merchant container's alone]. Open question (#3350, observer check 256):
   Bitter Springs Infirmary Blues (VMS40) sends the player to Blake for two books
@@ -241,7 +245,18 @@ screen's height):
 - `ShowBarterMenu` (fnv-game) opens the menu for scripts (MenuMode 1053) and asks the
   engine to draw it. From a dialogue choice the menu opens over the conversation, which
   waits under it and goes on when it closes [hypothesis: the original returns to the
-  conversation].
+  conversation]. The wait covers the line's follow-up too: a line whose end result script
+  opens a menu (barter, repair, recipe, a container, any other the engine draws) says
+  nothing more, no voice and no lip sync, until the menu is closed, and then goes on with its
+  follow-up or its choices (`Game::finish_line`, `Game::resume_after_menu`) [design; observed in NVForever: in the
+  barter line INFO 0x000F0B23 of topic `VDialogueVegasEast1EFitzTopic000` (speaker
+  `GnGFitz`, NPC_ 0x000F0B31) the end script opens the barter menu, and its follow-up INFO
+  0x001000D9 was spoken in the same frame, in front of the menu; the order in the original
+  game is not documented, so the hold is our choice]. The GECK wiki pages could not be
+  fetched for this note (bot check), so it is not cited as [documented]. Read with
+  `fnvtool dialogue lines --schema schemas/fnv --speaker GnGFitz <Data folder>
+  FalloutNV.esm`. A Goodbye line whose end script opens a menu still ends the conversation
+  at once; only the menu stays up.
 
 Not built: the BarterExit lines merchants say when the menu closes (GECK wiki Service Tab),
 the blur, the mods tile, the "Calculate Buy Price" perk entry point, repair at merchants. The
@@ -274,6 +289,55 @@ menus from their files: §8.
 - [observed: a scan of the ten masters, 2026-11-28] 76 such items lie by 11 merchants.
   Blake has 23, the merchant reference 0x000E6822 has 21 and Genaro (Freeside) 18;
   the other eight have one to four each.
+
+### 5.2 Containers an Allow Sell faction owns, or a script moved (#6167)
+
+- A FACT record's Allow Sell flag (DATA bit 0x200) means "vendors of the faction may
+  sell items the faction owns" [documented: GECK Category:Factions;
+  docs/spec-notes/actor-behaviour.md §3].
+- Gun Runners' Arsenal (GunRunnersArsenal.esm) stocks its vendors only through containers
+  of its own [observed: `fnvtool esm` and `script decompile`, #6167]:
+  - 22 CONT records (`NVDLC05VendorContainerGunrunners` 0x01000981 and others), one
+    persistent reference each. Some are owned by the vendor NPC (`…MickAndRalphREF`
+    by `VFSMick`). Some are owned by a new faction with Allow Sell and no merchant
+    container (`…GunRunnersREF` by `NVDLC05VendortronFaction` 0x0100095E).
+  - Its setup quest adds the Vendortron to that faction and moves each container beside
+    its vendor (MoveTo, SetPos). No vanilla merchant container or vendor leveled list is
+    changed, and the Vendortron's XMRC stays the vanilla chest.
+  - So for its goods to be sold at all, the original's barter must read such containers.
+- Mick's chest [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]:
+  - The CONT `NVDLC05VendorContainerMickAndRalph` has no script; it has a model, five
+    items and the Respawns flag.
+  - Its reference `NVDLC05VendorContainerMickAndRalphREF` 0x010009ED is persistent, owned
+    by `VFSMick` and placed in the holding cell `NVDLC05VendorChestsCell` 0x010009E5,
+    with all 15 of the add-on's vendor containers.
+  - The quest script `NVDLC05MQ00SCRIPT` moves them out. With Mick alive, his chest goes
+    to `SecretSalesMarkerREF` in his shop. With Mick dead, it is given to
+    `NVDLC05VendortronFaction` and moved to the Vendortron.
+  - Mick's own stock is his merchant container 0x00113216, a different container, which
+    the add-on does not change.
+- NVForever adds to the merchant's column the goods of each container reference now in
+  the merchant's cell, enabled and not deleted, apart from its stock, that is
+  (`menu::model::owned_stock`, `fnv_game::Game::allow_sell_factions`):
+  - owned by one of the merchant's factions with Allow Sell (`factions_of`, AddToFaction
+    included) [documented: the flag, above]; or
+  - owned by the merchant (its base or its reference) and in a cell other than the one
+    the plugin places it in, that is, moved there by a script [hypothesis: this is how
+    the original reaches Mick's chest, which no Allow Sell faction owns while he lives].
+    The cell now is the reference's saved state and the placed cell is the plugin's, so
+    this holds after a save and load.
+  - Rows of the same units are one row, with the stock's.
+  - Buying takes the stock's units first, then these containers', then owned loose items.
+  - What the player sells goes into the stock, and the caps are the stock's.
+- A container the merchant owns personally that is still where the plugin placed it is
+  not sold from: taking from it stays a theft [hypothesis: maintainer decision
+  2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
+  answers]. Blake's five stand boxes at the Crimson Caravan Company (owned by him, XOWN
+  0x000F1863) are such containers [observed: smoke run of #6193 before the narrowing,
+  `barter: 0x000F1866 also sells from 5 owned container(s)`]; he no longer sells them.
+- [hypothesis] The reach is the merchant's cell, as for owned loose items (§5.1).
+  Whether a vanilla shop's other owned containers count, and whether one in another cell
+  does, is observer check `docs/handoff/observer-checks/6167-allow-sell-containers.md`.
 
 ## 6. Looking at one
 
@@ -460,7 +524,9 @@ with JIP on a footlocker; interface units; parts a to g, with their shots in the
   Non-tile elements such as nested templates are skipped. The existing
   writer sets the marker's `visible` trait for equipped items and loaded ammo. A rect's
   nested image follows that visibility and the row text uses the authored padding. BarterMenu
-  requires an `image` because it sets the marker's `filename` directly.
+  requires an `image` because it sets the marker's `filename` directly. This describes the
+  historical image-only rule; see [Tiled BarterMenu rect row markers](#tiled-bartermenu-rect-row-markers)
+  for the current `rect` and `image` admission rule.
 
 What the tile path does with these, and where it differs:
 
@@ -917,3 +983,30 @@ unchanged, and physical-phone acceptance remains open.
 ## Wave 6D-9 `SetMerchantContainer` non-persistent handling
 
 - **`SetMerchantContainer` non-persistent refusal is non-aborting** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_35_merchant_container_get_set_persistent_vs_temp`: `PROBE|w6d9_35_merchant_container_get_set_persistent_vs_temp|chet=1,trudy=1,doc=1|npc(0=0,pers=1)|tmp(st=2,keepD=1,nowT=0)`; no DLL, PDB, or third-party source consulted]: passing a dynamically spawned non-persistent container completes the calling script (`st=2`) and leaves the prior persistent merchant container intact (`keepD=1, nowT=0`).
+
+### Synchronous item-menu filter updates on script clicks
+
+**[design, #6422]** When a script invokes `ClickMenuButton` or `ClickMenuTile` on an open `ContainerMenu` (1008) or `BarterMenu` (1053) category heading or filter arrow (`CM_ItemsTitle`, `CM_ContainerTitle`, `BM_ItemsTitle`, `BM_ContainerTitle`, or the corresponding `*FilterArrow` tiles), `fnv-game` synchronously advances that menu's JIP item filter state (honoring `bSynchronizeContainerCategories`), queues one pending model category delta, and records the already-applied script clicks so `tiles::input::follow_item_menu` does not double-advance when `ui_pointer` drains on the next frame. `MenuPlugin` forwards those pending deltas into `MenuInput` on the same frame and publishes `ItemMenuView` / `BarterView` after `apply_input`, so an immediate `GetMenuItemFilter` call in the same click handler and subsequent polls read the updated category filter without lag.
+
+### Code mod barter price hook
+[design] The crate-level barter quote uses `BarterPriceInput { vendor: u32,
+item: u32, buying: bool, base: f64 }`, returning
+`BarterPriceOutput { caps: f64 }` in the inclusive range 0–u32::MAX.
+
+### Tiled BarterMenu without filter arrows
+
+**[design]** Tiled `BarterMenu` admits a tree with any of its four filter arrows
+(`BM_Items_LeftFilterArrow`, `BM_Items_RightFilterArrow`, `BM_Container_LeftFilterArrow`,
+`BM_Container_RightFilterArrow`) absent or unloaded, matching `ContainerMenu`. Authored
+arrows retain their pointer click and category bindings; the titles, list and scroll
+controls, purses, item card, and Accept and Exit buttons remain required.
+
+### Tiled BarterMenu rect row markers
+
+**[design]** Tiled `BarterMenu` accepts an `image` or `rect` as the first direct live child
+named `BM_list_template_ItemMarker`, matching the writer's case-insensitive child lookup
+(non-tile elements such as nested templates are skipped). When the marker is a `rect`
+wrapper, only its `visible` trait is written (`*bartered || shown.equipped`), matching
+`ContainerMenu` (`#5931` / `#5943`) so nested images follow the wrapper's visibility and
+authored row padding stays intact. Stock `<image>` markers retain the existing `visible`
+and `filename` (`square.dds` / `square_filled.dds`) writes.

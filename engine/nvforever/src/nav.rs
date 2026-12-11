@@ -459,12 +459,14 @@ pub const JUMP_STEP: f32 = 512.0;
 
 /// Keep the visual of an actor that a walker moves in step with it: drawn while
 /// `visible` (its space is the one drawn), spawned on demand (`spawned`, and `root` the
-/// body spawned), placed at the walker's feet and heading, its locomotion fed the speed
-/// and turn rate. An error: the actor cannot be drawn.
+/// body spawned) under `place_root`, the world root of the place it is drawn in (the
+/// current place's, or the staged place's behind a seamless door: residents.rs, #5771),
+/// placed at the walker's feet and heading, its locomotion fed the speed and turn rate.
+/// An error: the actor cannot be drawn.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_actor(
     commands: &mut Commands,
-    world_root: Entity,
+    place_root: Entity,
     visible: bool,
     actor_world: Option<&ActorWorld>,
     sim: Option<&fnv_sim::World<'_>>,
@@ -520,9 +522,9 @@ pub(crate) fn show_actor(
         let spawn_span = info_span!("ai::spawn_actor").entered();
         let drawn = crate::readahead::clocked(|| {
             if creature {
-                crate::actors::spawn_creature_body(commands, world_root, rt, reference, base, aw, &mut ctx, stats, false)
+                crate::actors::spawn_creature_body(commands, place_root, rt, reference, base, aw, &mut ctx, stats, false)
             } else {
-                crate::actors::spawn_body(commands, world_root, rt, at, reference, base, aw, sim, &mut ctx, stats, false)
+                crate::actors::spawn_body(commands, place_root, rt, at, reference, base, aw, sim, &mut ctx, stats, false)
             }
         });
         drop(spawn_span);
@@ -540,12 +542,12 @@ pub(crate) fn show_actor(
         return Ok(());
     }
     // Spawned and its root not known (its body was gone, above): the entity of its
-    // reference placed directly under the world root (its parts sit below it).
+    // reference placed directly under the place's root (its parts sit below it).
     let mut found_now = false;
     if root.is_none() {
         crate::profile::ai_count(crate::profile::AiCount::RootScans, 1);
         let _span = info_span!("ai::find_root").entered();
-        let mut found = roots.iter().filter(|(_, v, p)| v.0 == reference && p.parent() == world_root).map(|(e, _, _)| e);
+        let mut found = roots.iter().filter(|(_, v, p)| v.0 == reference && p.parent() == place_root).map(|(e, _, _)| e);
         *root = found.next();
         // More than one body of the reference under the world root: the first is
         // driven, the others stand where they were left (diagnostic for #2461).
@@ -732,6 +734,22 @@ mod tests {
         assert!(super::step_motion(bevy::math::Vec2::new(20.0, 0.0), 0.0, 0.0, 1.0, dt, true, false, true).is_none());
         // The fastest creature in a long frame is still a step.
         assert!(super::step_motion(bevy::math::Vec2::new(0.0, 1400.0 * 0.2), 0.0, 0.0, 1.0, 0.2, true, false, false).is_some());
+    }
+
+    /// A fleeing actor runs away from its attacker (a step towards -y, the attacker at +y).
+    /// Drawn facing the attacker and strafing (the lock a flight to cover kept before), its
+    /// step reads as backward in its own axes: the backward clip. Not locked
+    /// (`npc_combat::runs_off`), it is drawn at its walker's heading, along its way, not
+    /// strafing: forward [observed: the original's fleeing actors run forward along their
+    /// path, 2026-12-10].
+    #[test]
+    fn a_fleeing_step_away_is_forward_unless_it_strafes() {
+        let dt = 1.0 / 60.0;
+        let away = bevy::math::Vec2::new(0.0, -300.0 * dt);
+        let (v, _) = super::step_motion(away, 0.0, 0.0, 1.0, dt, true, true, false).unwrap();
+        assert!(v[1] < -299.0 && v[0].abs() < 0.01, "facing the attacker it backs away: {v:?}");
+        let (v, _) = super::step_motion(away, 0.0, std::f32::consts::PI, 1.0, dt, true, false, false).unwrap();
+        assert!((v[1] - 300.0).abs() < 0.01 && v[0].abs() < 0.01, "facing its way it runs forward: {v:?}");
     }
 
     use super::*;

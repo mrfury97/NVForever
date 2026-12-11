@@ -422,10 +422,13 @@ role; their exact names come from C1.
     is as before: drawn from the eye.
   - Not built: the same for NPCs' shots (NPCs did not shoot yet; they do since CA1,
     combat-ai.md, which this note does not follow); melee is unchanged.
-  - Open (docs/owner-review.md, "Shots leave the barrel"): in third person the view
-    ray starts at the character's head while the camera sits over the shoulder
-    (40 units to the right by default), so the ray runs parallel to the crosshair's
-    line and beside it. That was so before this change and is left alone.
+  - Closed by the bullet above (playtest list 4 item 12): in third person the view ray goes
+    from the character's head to the point on the camera's line, not parallel to it, so a
+    shot lands under the crosshair at any distance and at any shoulder offset (the aiming
+    camera's too); at about 110 units as well, 20 degrees off the camera's line (smoke
+    `third-person-shots-close`). What is left: the ray starts at the head, about 40 units
+    left of the camera's line, so a post or an edge that hides the crosshair's point from
+    the head alone takes the shot [design: kept; no such case has been met in play].
 - **Projectiles by their PROJ type.** The PROJ type picks one of three paths.
   - Missiles are stepped on the physics tick by swept rays (`ray` from the previous
     position to the next), with the PROJ speed and gravity, up to the PROJ range.

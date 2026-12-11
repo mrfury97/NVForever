@@ -9,7 +9,10 @@
 //!   render thread at extraction and the window events, which come between two runs of
 //!   the schedule [design: bevy_render 0.20.1 `pipelined_rendering.rs`, the main app
 //!   hands its world to the render thread after `Last`]; so `main` is what the main
-//!   thread worked, not the frame's time.
+//!   thread worked, not the frame's time. What comes between two runs of the schedule —
+//!   the handoff, the extraction, the window events, and a frame limit's wait where the
+//!   anti-lag plugin moves it to the handoff — is **extract**: it is not work, but with
+//!   `main` it is the main thread's frame.
 //! - **render**: the render world's whole `Render` schedule, from before its first system
 //!   set (`RenderSystems::ExtractCommands`) to after its last (`RenderSystems::PostCleanup`),
 //!   on the render thread (pipelined rendering). It includes the wait for the window's
@@ -144,6 +147,7 @@ struct Stamp {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Means {
     pub main: Option<f32>,
+    pub extract: Option<f32>,
     pub render: Option<f32>,
     pub wait: Option<f32>,
 }
@@ -155,6 +159,10 @@ pub struct Clock {
     /// The showing's generation, bumped each time the row starts to show.
     generation: AtomicU8,
     main: Acc,
+    /// The gap between two runs of the main schedule: the wait for the render thread at
+    /// extraction and the frame's events. It is not work, but it is the part of the main
+    /// thread's frame the split's `main` leaves out.
+    extract: Acc,
     render: Acc,
     wait: Acc,
     /// When the row last started to show (read by the main world only).
@@ -182,7 +190,7 @@ impl Clock {
         // The generation and the empty accumulators first: a span stamped once the row
         // is on is stamped with this showing's.
         let generation = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        for a in [&self.main, &self.render, &self.wait] {
+        for a in [&self.main, &self.extract, &self.render, &self.wait] {
             a.start(generation);
         }
         if let Ok(mut b) = self.began.lock() {
@@ -198,7 +206,12 @@ impl Clock {
 
     /// The means since the last call.
     pub(crate) fn take(&self) -> Means {
-        Means { main: self.main.take_mean_ms(), render: self.render.take_mean_ms(), wait: self.wait.take_mean_ms() }
+        Means {
+            main: self.main.take_mean_ms(),
+            extract: self.extract.take_mean_ms(),
+            render: self.render.take_mean_ms(),
+            wait: self.wait.take_mean_ms(),
+        }
     }
 
     /// The current showing's generation.
@@ -219,6 +232,10 @@ pub struct SplitClock(pub Arc<Clock>);
 /// When this frame's main schedule began, while the row shows.
 #[derive(Resource, Default)]
 struct MainSpan(Option<Stamp>);
+
+/// When the gap after this frame's main schedule began, while the row shows.
+#[derive(Resource, Default)]
+struct ExtractSpan(Option<Stamp>);
 
 /// In the render world: when its schedule began and when the wait for the window's image
 /// did.
@@ -284,12 +301,15 @@ pub fn build_play(app: &mut App, diagnostics: bool, log_start: bool) {
     app.insert_resource(clock.clone())
         .insert_resource(OverlayAddedDiagnostics(added))
         .init_resource::<MainSpan>()
+        .init_resource::<ExtractSpan>()
         .init_resource::<GpuFrames>()
+        .add_systems(First, extract_end.before(main_begin))
         .add_systems(First, main_begin.before(bevy::time::TimeSystems))
-        .add_systems(Last, main_end.before(crate::frame_pace::cap_rate));
+        .add_systems(Last, main_end.before(crate::frame_pace::cap_rate))
+        .add_systems(Last, extract_begin.after(crate::frame_pace::cap_rate));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
-            .insert_resource(clock)
+            .insert_resource(clock.clone())
             .init_resource::<RenderSpan>()
             .add_systems(Render, render_begin.before(RenderSystems::ExtractCommands))
             .add_systems(Render, (wait_begin.before(bevy::render::view::prepare_windows), wait_end.after(bevy::render::view::prepare_windows)).in_set(RenderSystems::PrepareViews))
@@ -397,6 +417,18 @@ fn main_begin(clock: Res<SplitClock>, mut span: ResMut<MainSpan>) {
 fn main_end(clock: Res<SplitClock>, mut span: ResMut<MainSpan>) {
     if let Some(s) = span.0.take() {
         clock.0.main.add(s.generation, s.at.elapsed());
+    }
+}
+
+/// After the frame limit's wait: the handoff to the render thread, the extraction and the
+/// window events before the next frame begins.
+fn extract_begin(clock: Res<SplitClock>, mut span: ResMut<ExtractSpan>) {
+    span.0 = clock.0.stamp();
+}
+
+fn extract_end(clock: Res<SplitClock>, mut span: ResMut<ExtractSpan>) {
+    if let Some(s) = span.0.take() {
+        clock.0.extract.add(s.generation, s.at.elapsed());
     }
 }
 
@@ -536,7 +568,8 @@ impl SplitInputs<'_> {
         passes.sort_by(|a, b| b.1.total_cmp(&a.1));
         passes.truncate(20);
         let split = m.main.map(|main_ms| Split {
-            main_ms,
+            main_ms: main_ms + m.extract.unwrap_or(0.0),
+            extract_ms: m.extract.unwrap_or(0.0),
             render_ms: m.render,
             wait_ms: m.render.and(m.wait),
             gpu_ms,
@@ -666,9 +699,10 @@ mod tests {
         let g = c.stamp().expect("on").generation;
         c.main.add(g, Duration::from_micros(9_000));
         c.main.add(g, Duration::from_micros(11_000));
+        c.extract.add(g, Duration::from_micros(2_000));
         c.render.add(g, Duration::from_micros(6_300));
         c.wait.add(g, Duration::from_micros(4_000));
-        assert_eq!(c.take(), Means { main: Some(10.0), render: Some(6.3), wait: Some(4.0) });
+        assert_eq!(c.take(), Means { main: Some(10.0), extract: Some(2.0), render: Some(6.3), wait: Some(4.0) });
         assert_eq!(c.take(), Means::default(), "each reading starts again");
         // Off and on again: what was added meanwhile is not in the next reading.
         c.main.add(g, Duration::from_micros(50_000));
@@ -729,7 +763,7 @@ mod tests {
         assert!(!c.render.add(old.generation, Duration::from_micros(40_000)), "the old showing's span is dropped");
         assert!(!c.main.add(old.generation, Duration::from_micros(40_000)));
         assert!(c.render.add(new.generation, Duration::from_micros(2_000)));
-        assert_eq!(c.take(), Means { main: None, render: Some(2.0), wait: None });
+        assert_eq!(c.take(), Means { main: None, extract: None, render: Some(2.0), wait: None });
         // Hidden alone (no new showing yet): a span that ends meanwhile is the showing's,
         // and the next showing starts empty.
         let s = c.stamp().expect("on");

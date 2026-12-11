@@ -22,7 +22,9 @@
 //!   folder. This game's window is borderless on its half, owned by player 1's window (they
 //!   move, minimise and stay on top together) and never keeps the focus, so the keyboard
 //!   stays player 1's (Focus, below). It quits when player 1's game has been gone for
-//!   [`P1_GONE`]. It joins the lobby `p1.txt` names (`join=127.0.0.1:<port>#<secret>`,
+//!   [`P1_GONE`] (a load's new run of player 1's game names itself in `p1.txt` from its
+//!   first frames, before its save is in, and the run handing over names it there as it
+//!   starts it: [`name_in_p1_file`]). It joins the lobby `p1.txt` names (`join=127.0.0.1:<port>#<secret>`,
 //!   [`p2_join`]) under the name [`P2_NAME`], as any guest does.
 //! - **Characters**: player 2 plays one of four premades (`fnv_game::split_premade`) or a
 //!   copy of player 1's current character. Player 1's game writes those five saves into
@@ -562,6 +564,8 @@ struct P1 {
     marked: Option<isize>,
     /// This game's window is kept over the taskbar now ([`set_on_top`]).
     on_top: bool,
+    /// The new run a load hands this game over to, named in `p1.txt` ([`name_in_p1_file`]).
+    handed_to: Option<u32>,
 }
 
 impl P1 {
@@ -587,6 +591,7 @@ impl P1 {
             p2_child: None,
             marked: None,
             on_top: false,
+            handed_to: None,
         }
     }
 
@@ -1151,9 +1156,30 @@ fn p1_session(
     (script, play, mut coop): GameParts,
     (mut split, mut save_asks, layout): (ResMut<SplitScreen>, MessageWriter<nvf_play::save::SaveRequest>, Res<SplitLayout>),
     mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
-    reaper: Res<P2Reaper>,
+    (reaper, handoff): (Res<P2Reaper>, Option<Res<crate::handoff::Handoff>>),
 ) {
     let now = time.elapsed_secs();
+    // A load hands this game over to a new run: from the moment it is started, player 2's
+    // game is told the new run's process, so it waits for that one through its whole
+    // load however long its frames take, not for this one, which ends soon (#7090). This
+    // run writes the file no more meanwhile; if the new run fails, this one goes on and
+    // names itself again.
+    if handoff.as_deref().is_some_and(|h| h.leaving()) {
+        if let Some(pid) = handoff.as_deref().and_then(|h| h.new_run()).filter(|&pid| p1.handed_to != Some(pid)) {
+            p1.handed_to = Some(pid);
+            name_in_p1_file(&p1.dir, pid);
+            info!("split: player 2's game is told the new run's process ({pid}) for the load");
+        }
+        p1.file_at = now;
+        return;
+    }
+    // Until player 2's game is running again: a load's new run names itself in the file
+    // the run before wrote (which already names it, but for a run before that one), from
+    // its first frames and while its save loads (#7090).
+    if p1.state != P1State::Running && now - p1.file_at >= FILE_EVERY {
+        p1.file_at = now;
+        name_in_p1_file(&p1.dir, std::process::id());
+    }
     // The settings page's layout, at once: both windows are placed again (player 2's
     // follows the file, written now).
     let want = Layout::of_setting(*layout);
@@ -1366,6 +1392,27 @@ fn write_p1_file(dir: &Path, layout: Layout, (at, size): (IVec2, UVec2), hwnd: O
     let pad = p2pad.map(|p| format!("p2pad={p}\n")).unwrap_or_default();
     let text = format!("pid={}\n{}hwnd={}\nlayout={}\nscreen={},{},{},{}\nsave={}\n{join}{padport}{pad}", std::process::id(), started_line(std::process::id()), hwnd.unwrap_or(0), layout.key(), at.x, at.y, size.x, size.y, save.unwrap_or(""));
     write_file(&dir.join("p1.txt"), &text);
+}
+
+/// `p1.txt` names process `pid`, the rest kept as it is (the lobby, the screen, player 2's
+/// controller): the new run a load starts, named by the run handing over as it starts it
+/// and by the new run itself until it writes the whole file, so player 2's game sees
+/// player 1's running all through the load ([`P1_GONE`] is shorter than a slow machine's
+/// load, #2407). No file, nothing to keep: nothing is written.
+fn name_in_p1_file(dir: &Path, pid: u32) {
+    let path = dir.join("p1.txt");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let named = with_pid(&text, pid, &started_line(pid));
+    if named != text {
+        write_file(&path, &named);
+    }
+}
+
+/// `text` (a `p1.txt`) naming process `pid` (`started`: its [`started_line`]), its other
+/// lines kept in order.
+fn with_pid(text: &str, pid: u32, started: &str) -> String {
+    let rest: String = text.lines().filter(|l| !matches!(l.split_once('=').map(|(k, _)| k.trim()), Some("pid" | "started"))).map(|l| format!("{l}\n")).collect();
+    format!("pid={pid}\n{started}{rest}")
 }
 
 /// Writes through a temporary file, so the other game never reads half of it.
@@ -1884,8 +1931,10 @@ fn p2_give_focus_back(p2: Res<P2>, mut given: Local<u32>, mut logged_at: Local<f
 }
 
 /// Player 2's session: its window on its half, owned by player 1's; its files; quitting
-/// when player 1's game is gone.
-fn p2_session(time: Res<Time>, mut p2: ResMut<P2>, mut windows: Query<(&mut Window, Option<&RawHandleWrapper>), With<PrimaryWindow>>, mut exit: MessageWriter<AppExit>, coop: Option<Res<crate::coop::Coop>>) {
+/// when player 1's game is gone. On the real clock: the game's stands still while the
+/// world is paused (player 1's load pauses it for both), and this game must go on
+/// following player 1's file then, to join the new run's lobby (#7090).
+fn p2_session(time: Res<Time<Real>>, mut p2: ResMut<P2>, mut windows: Query<(&mut Window, Option<&RawHandleWrapper>), With<PrimaryWindow>>, mut exit: MessageWriter<AppExit>, coop: Option<Res<crate::coop::Coop>>) {
     let now = time.elapsed_secs();
     if now - p2.file_at < FILE_EVERY {
         return;
@@ -2932,6 +2981,27 @@ four
         assert_eq!(read_kv(&dir.join("p1.txt"), "padport").as_deref(), Some("51000"));
         write_p1_file(&dir, Layout::TopBottom, (IVec2::ZERO, UVec2::new(2560, 1440)), None, None, None, None, None);
         assert_eq!(p2_join(&dir), None, "not before player 1 has a lobby");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A load's new run names itself in the file the run before wrote, keeping the rest:
+    /// player 2's game sees player 1's running through the load (#7090).
+    #[test]
+    fn a_loads_new_run_names_itself_in_player_1s_file() {
+        let old = "pid=4242\nstarted=99\nhwnd=7\nlayout=topbottom\nscreen=0,0,2560,1440\nsave=Save 1\njoin=127.0.0.1:51234#abc\npadport=51000\n";
+        let named = with_pid(old, 17, "started=123\n");
+        assert_eq!(named, "pid=17\nstarted=123\nhwnd=7\nlayout=topbottom\nscreen=0,0,2560,1440\nsave=Save 1\njoin=127.0.0.1:51234#abc\npadport=51000\n");
+        assert_eq!(with_pid(&named, 17, "started=123\n"), named, "written once, then the same");
+        assert_eq!(with_pid(old, 17, ""), named.replace("started=123\n", ""), "no start time where it cannot be told");
+        let dir = std::env::temp_dir().join(format!("nvf-split-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        name_in_p1_file(&dir, std::process::id());
+        assert!(!dir.join("p1.txt").exists(), "no file before split screen: none made");
+        write_file(&dir.join("p1.txt"), old);
+        name_in_p1_file(&dir, std::process::id());
+        let text = std::fs::read_to_string(dir.join("p1.txt")).unwrap();
+        assert_eq!(live_pid(&text), Some(std::process::id()));
+        assert_eq!(p2_join(&dir), Some((SocketAddr::from(([127, 0, 0, 1], 51_234)), 0xABC)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

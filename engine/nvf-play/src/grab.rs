@@ -17,8 +17,13 @@
 //!   the same distance from the eye ([`hold_distance`]), and physics moves it there
 //!   (`fnv_phys::grab`). Use (attack) throws it along the view ([`throw_speed`]) and does
 //!   not fire. It is let go when the key comes up, when it catches on something more
-//!   than [`MAX_GAP`] from where it is wanted, when play stops (a menu) or the body is
-//!   gone (its cell unloaded).
+//!   than [`MAX_GAP`] from where it is wanted, when play stops (a menu), when the input
+//!   holds are cancelled (a device lost or rebound: its key-up may never come,
+//!   `bindings::cancel_input_holds`) or the body is gone (its cell unloaded). A grip the
+//!   physics world keeps that this state does not know of is let go at once (#6943).
+//! - The player's own shots, the crosshair's pick and the aimed-at name pass the held
+//!   body (`PhysWorld::held_key`): held in front of the eye it would stop them all
+//!   (#6943: a mole rat carcass left at the view that the shots stopped on).
 //! - Weight: a body heavier than `fGrabMaxWeightWalking` is not picked up, and while one
 //!   heavier than `fGrabMaxWeightRunning` is held the player walks [hypothesis: the
 //!   meaning of the two settings, read from their names; neither is in the shipped
@@ -142,6 +147,8 @@ pub struct GrabState {
     weights: Option<(f32, f32)>,
     aid: Vec<AidGrab>,
     aid_now: Option<AidGrab>,
+    /// Let go of what is held at the next frame ([`GrabState::let_go`]).
+    let_go: bool,
 }
 
 impl GrabState {
@@ -154,6 +161,15 @@ impl GrabState {
             return None;
         }
         self.tap.take().and_then(|t| t.target)
+    }
+
+    /// End the grab and any press waiting to become one: what is held is let go at the
+    /// next frame. For input whose key-up may never come (`bindings::cancel_input_holds`).
+    pub fn let_go(&mut self) {
+        self.tap = None;
+        if self.held.is_some() {
+            self.let_go = true;
+        }
     }
 
     /// Whether a press of Activate on `form_id` is to wait for a tap or a hold.
@@ -311,8 +327,17 @@ fn grab(
         }
         g.candidate = None;
         g.tap = None;
+        g.let_go = false;
         return;
     };
+    // A grip nobody here holds (the state reset, or set by something else) would keep a
+    // body flying at the last target: let it go (#6943).
+    if g.held.is_none() {
+        if let Some(gr) = phys.world.release_grip(None) {
+            warn!("grab: let go of {:?}, held by the physics with no grab of the player's", gr.on);
+        }
+        g.let_go = false;
+    }
     let dt = time.delta_secs();
     let playing = *state.get() == PlayState::Playing && seat.is_none_or(|s| s.hold.is_none()) && !vats.is_some_and(|v| v.holds_input());
     if g.weights.is_none() {
@@ -483,8 +508,10 @@ fn grab(
     };
     let throw = (h.by != By::Aid && input.just_pressed(Control::Use)) || aid_throw;
     let gap = point.map(|p| dist(p, want));
-    let why = if point.is_none() || phys.world.holding().is_none() || !sim.present(h.on.form_id()) {
+    let why = if point.is_none() || phys.world.holding().is_none_or(|gr| gr.on != h.on) || !sim.present(h.on.form_id()) {
         Some("it is gone")
+    } else if std::mem::take(&mut g.let_go) {
+        Some("the input holds were cancelled")
     } else if !playing {
         Some("play stopped")
     } else if throw {
@@ -796,14 +823,37 @@ mod tests {
         app.world_mut().resource_mut::<SimState>().world.set_enabled(FormId(OBJ_ID), true).unwrap();
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
 
-        // 6. Physics resource teardown while held -> OnPlayerRelease fires once ("physics gone").
+        // 6. The input holds cancelled while held (a device lost: Z's key-up may never come)
+        //    -> let go with Z still down, OnPlayerRelease fires once (#6943).
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
         step(&mut app);
-        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (5.0, 4.0));
+        assert!(app.world().resource::<GrabState>().held.is_some());
+        assert_eq!(app.world().resource::<PhysState>().world.held_key(), Some(fnv_phys::Key::Ref(OBJ_ID)));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyZ);
+        crate::bindings::cancel_input_holds(app.world_mut());
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!(app.world().resource::<PhysState>().world.held_key(), None);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (5.0, 5.0));
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none(), "Z still down picks nothing up again");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+
+        // 7. A grip the physics keeps that the grab does not know of is let go (#6943).
+        let held = app.world_mut().resource_mut::<PhysState>().world.grab(GripOn::Ref(OBJ_ID), [0.0, 80.0, 120.0], HoldParams::default());
+        assert!(held.is_some());
+        step(&mut app);
+        assert_eq!(app.world().resource::<PhysState>().world.held_key(), None);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (5.0, 5.0));
+
+        // 8. Physics resource teardown while held -> OnPlayerRelease fires once ("physics gone").
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (6.0, 5.0));
         app.world_mut().remove_resource::<PhysState>();
         step(&mut app);
         assert!(app.world().resource::<GrabState>().held.is_none());
-        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels"), stat(&app, "_relRef")), (5.0, 5.0, 5.0));
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels"), stat(&app, "_relRef")), (6.0, 6.0, 6.0));
 
         // Confirm GetPlayerGrabbedRef reads 0 after all releases.
         let grabbed = app

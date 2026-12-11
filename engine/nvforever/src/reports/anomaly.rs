@@ -8,11 +8,11 @@
 //!
 //! | kind | when |
 //! |---|---|
-//! | `fell_out_of_world` | the engine put the player back after falling through the land or out of an interior (nvf-play player.rs) |
+//! | `fell_out_of_world` | the engine put the player back after falling through the land or out of an interior, or from the world origin to where the game put them (nvf-play player.rs) |
 //! | `object_fell_through` | the engine caught a dropped item (nvf-play phys.rs) or a corpse (ragdoll.rs) that sank through the land (#2753) |
 //! | `gpu_error` | a GPU error stopped the game: out of GPU memory, a lost device (crash.rs `render_error`) |
 //! | `path_failure` | an actor cannot reach the place of its package (residents.rs) |
-//! | `script_loop` | one script has errored [`SCRIPT_ERRORS`] times |
+//! | `script_loop` | one script has errored [`SCRIPT_ERRORS`] times; the event says the first `error`, the `last_error` when it differs (each cut to [`SCRIPT_ERROR_CHARS`]) and the `function` the error names, if it names one ([`named_function`], #6809) |
 //! | `missing_asset` | a model, texture, actor file or particles failed to load (nvf-assets guard.rs); a model or actor file a plugin's record names says the `plugin`, and one the base game's own data names and no archive has is not reported (asset_sources.rs, #3045) |
 //! | `save_trouble` | a save failed to write, or a load fell back to the main menu |
 //! | `audio` | no audio output device; a spoken line without its voice file (not a line with no words, such as `...`) |
@@ -47,6 +47,10 @@ pub const STUCK_SECS: f64 = 5.0;
 pub const STUCK_UNITS: f32 = 16.0;
 pub const MEMORY_SHARE: f64 = 0.9;
 pub const SCRIPT_ERRORS: u32 = 100;
+/// [design, #6809] Characters kept of a `script_loop` event's error texts: the reports'
+/// store keeps strings this short when it has to trim an event's detail (NVForever-Data
+/// `shared/anomalies.ts`, 200).
+pub const SCRIPT_ERROR_CHARS: usize = 200;
 pub const RECORDER_SECS: f64 = 60.0;
 const RECORDER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -119,7 +123,77 @@ struct Recorder {
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 /// Anomalies read from log lines, waiting for the next frame to add where they happened.
 static FROM_LOG: Mutex<Vec<(&'static str, Value)>> = Mutex::new(Vec::new());
-static SCRIPT_ERROR_COUNTS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+static SCRIPT_ERROR_COUNTS: Mutex<Option<HashMap<String, ScriptErrors>>> = Mutex::new(None);
+
+/// One script's errors so far this session: how many, and the first one's text.
+#[derive(Default)]
+struct ScriptErrors {
+    n: u32,
+    first: String,
+}
+
+impl ScriptErrors {
+    /// Count one more error; at the [`SCRIPT_ERRORS`]th, the `script_loop` event's detail.
+    fn note(&mut self, unit: &str, error: &str) -> Option<Value> {
+        self.n = self.n.saturating_add(1);
+        if self.n == 1 {
+            self.first = cut_chars(error, SCRIPT_ERROR_CHARS);
+        }
+        if self.n != SCRIPT_ERRORS {
+            return None;
+        }
+        let last = cut_chars(error, SCRIPT_ERROR_CHARS);
+        let function = named_function(error).or_else(|| named_function(&self.first));
+        let mut d = json!({ "script": unit, "errors": SCRIPT_ERRORS, "error": self.first });
+        if last != self.first {
+            d["last_error"] = json!(last);
+        }
+        if let Some(f) = function {
+            d["function"] = json!(cut_chars(&f, SCRIPT_ERROR_CHARS));
+        }
+        Some(d)
+    }
+}
+
+fn cut_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// [design, #6809] The function a script error's text names, if it names one: the
+/// engine's error texts put it in a few known places (fnv-script `VmError`, the
+/// extender functions' own texts, `Game::handler_failed`). `None` for errors of no
+/// function (the step budget, nesting, a type mismatch in an expression).
+pub fn named_function(error: &str) -> Option<String> {
+    let ident = |w: &str| {
+        let w = w.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ':' | '(' | ')'));
+        let ok = w.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        ok.then(|| w.to_string())
+    };
+    // A function named after a phrase that says so.
+    for lead in ["the extender function ", "the JIP LN function "] {
+        if let Some(i) = error.find(lead) {
+            if let Some(f) = error[i + lead.len()..].split_whitespace().next().and_then(ident) {
+                return Some(f);
+            }
+        }
+    }
+    // A function script a handler or `Call` cannot run: the script's name first.
+    for tail in [" is not a function script", " has no Function block"] {
+        if let Some(head) = error.strip_suffix(tail) {
+            return Some(head.rsplit(": ").next().unwrap_or(head).to_string());
+        }
+    }
+    if let Some(op) = error.strip_suffix(" is not in the function table") {
+        return Some(op.to_string());
+    }
+    // "<Function> called on no reference", "<Function> without its argument",
+    // "<Function>: ..." and other texts that start with the function's name: a name in
+    // the scripts' own spelling (a capital after the first letter, or an `ar_`/`sv_`-style
+    // prefix), so that a plain English first word is not taken for one.
+    let f = ident(error.split_whitespace().next()?)?;
+    let named = f.contains('_') || (f.chars().skip(1).any(|c| c.is_ascii_uppercase()) && f.chars().any(|c| c.is_ascii_lowercase()));
+    named.then_some(f)
+}
 
 /// Whose record names each model file (asset_sources.rs), once its thread has listed them.
 static MODEL_SOURCES: std::sync::OnceLock<super::asset_sources::Sources> = std::sync::OnceLock::new();
@@ -194,11 +268,10 @@ pub fn on_log(level: &str, target: &str, msg: &str) {
     }
     let found = match classify(level, msg) {
         Some(Found::Now(kind, detail)) => Some((kind, detail)),
-        Some(Found::ScriptError(unit)) => {
+        Some(Found::ScriptError(unit, error)) => {
             let mut m = SCRIPT_ERROR_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-            let n = m.get_or_insert_with(HashMap::new).entry(unit.clone()).or_default();
-            *n += 1;
-            (*n == SCRIPT_ERRORS).then(|| ("script_loop", json!({ "script": unit, "errors": SCRIPT_ERRORS })))
+            let errors = m.get_or_insert_with(HashMap::new).entry(unit.clone()).or_default();
+            errors.note(&unit, &error).map(|d| ("script_loop", d))
         }
         None => None,
     };
@@ -210,7 +283,8 @@ pub fn on_log(level: &str, target: &str, msg: &str) {
 #[derive(Debug, PartialEq)]
 pub enum Found {
     Now(&'static str, Value),
-    ScriptError(String),
+    /// A script error: the unit and the error's text.
+    ScriptError(String, String),
 }
 
 /// What a log line says went wrong, if it is one the detectors know (module table).
@@ -222,6 +296,10 @@ pub fn classify(level: &str, msg: &str) -> Option<Found> {
     }
     if warn && msg.starts_with("player fell out of interior") {
         return Some(Found::Now("fell_out_of_world", json!({ "space": "interior", "line": cut(msg) })));
+    }
+    // The player found at the world origin, not where the game put them (#6805).
+    if warn && msg.starts_with("player stood at the world origin") {
+        return Some(Found::Now("fell_out_of_world", json!({ "space": "origin", "line": cut(msg) })));
     }
     if warn && msg.starts_with("dropped 0x") && msg.contains(" fell through the world") {
         return Some(Found::Now("object_fell_through", json!({ "what": "dropped item", "line": cut(msg) })));
@@ -242,8 +320,10 @@ pub fn classify(level: &str, msg: &str) -> Option<Found> {
     }
     if warn {
         if let Some(rest) = msg.strip_prefix("script error in ") {
-            let unit = rest.split(':').next().unwrap_or(rest).trim().to_string();
-            return Some(Found::ScriptError(unit));
+            // "script error in <unit>: <error>" (nvf-play script.rs). A unit's key has no
+            // ": " (a compiled file's path may have a drive's colon).
+            let (unit, error) = rest.split_once(": ").unwrap_or((rest, ""));
+            return Some(Found::ScriptError(unit.trim().to_string(), error.to_string()));
         }
         if let Some((what, file)) = msg.split_once(" not loaded: ").filter(|(w, _)| matches!(*w, "model" | "texture" | "actor file" | "particles")) {
             return Some(Found::Now("missing_asset", json!({ "what": what, "file": cut(file) })));
@@ -446,7 +526,7 @@ mod tests {
     fn kind(level: &str, msg: &str) -> Option<&'static str> {
         match classify(level, msg) {
             Some(Found::Now(k, _)) => Some(k),
-            Some(Found::ScriptError(_)) => Some("script_error"),
+            Some(Found::ScriptError(..)) => Some("script_error"),
             None => None,
         }
     }
@@ -455,6 +535,7 @@ mod tests {
     fn the_engines_own_lines_become_anomalies() {
         assert_eq!(kind("WARN", "player fell through at (1, 2, -900), terrain z 100: back on the ground"), Some("fell_out_of_world"));
         assert_eq!(kind("WARN", "player fell out of interior 00106185 at (1, 2, 3), lowest collision z -40: back to where they last stood"), Some("fell_out_of_world"));
+        assert_eq!(kind("WARN", "player stood at the world origin (0, 0, 2), terrain z 7256, not where the game put them: back to (-68375, 4800, 8650.0)"), Some("fell_out_of_world"));
         assert_eq!(kind("INFO", "ai [12.0] Sunny: cannot reach the place of 0012AB34: no path"), Some("path_failure"));
         assert_eq!(kind("WARN", "model not loaded: meshes\\x.nif: broken"), Some("missing_asset"));
         // #3045: whose file a missing model is, and the base game's own dangling names.
@@ -482,13 +563,56 @@ mod tests {
         assert_eq!(classify("WARN", "softlock: controls_held for 30 s: scripts hold the controls (movement)"), Some(Found::Now("softlock", json!({ "what": "controls_held", "line": "for 30 s: scripts hold the controls (movement)" }))));
         assert_eq!(kind("WARN", "load: C:\\s.nvfsave: bad header; starting again on the main menu"), Some("save_trouble"));
         assert_eq!(kind("WARN", "audio output: no device (gone); sound runs silent until one appears"), Some("audio"));
-        assert_eq!(classify("WARN", "script error in GSScript: bad ref"), Some(Found::ScriptError("GSScript".into())));
+        assert_eq!(classify("WARN", "script error in GSScript: bad ref"), Some(Found::ScriptError("GSScript".into(), "bad ref".into())));
+        assert_eq!(
+            classify("WARN", "script error in compiled file 3 (C:\\mods\\x.txt): GetFoo: no such thing"),
+            Some(Found::ScriptError("compiled file 3 (C:\\mods\\x.txt)".into(), "GetFoo: no such thing".into()))
+        );
         assert_eq!(kind("WARN", "dropped 0xFF000179 fell through the world: collision removed, put back where it was dropped"), Some("object_fell_through"));
         assert_eq!(classify("WARN", "ragdoll: actor 001710BB fell through at (-9617, -96521, 10863), terrain z 11015: back above the ground").map(|f| matches!(f, Found::Now(_, ref d) if d["what"] == "corpse")), Some(true));
         assert_eq!(classify("ERROR", "render: OutOfMemory GPU error, the game stops: "), Some(Found::Now("gpu_error", json!({ "error": "OutOfMemory", "line": "render: OutOfMemory GPU error, the game stops: " }))));
         assert_eq!(kind("WARN", "render: GPU validation error 1 of 20 let through (most likely a broken file): x"), None, "a validation error let through is no stop");
         assert_eq!(kind("INFO", "model not loaded: x"), None, "only warnings count");
         assert_eq!(kind("WARN", "something else"), None);
+    }
+
+    #[test]
+    fn script_loop_says_the_errors_and_the_function() {
+        let unit = "DeadMoney.esm|SCPT 0x01006E8E";
+        let mut e = ScriptErrors::default();
+        for _ in 1..SCRIPT_ERRORS {
+            assert_eq!(e.note(unit, "GetArrayValue of an empty array variable"), None);
+        }
+        let d = e.note(unit, "GetArrayValue of an empty array variable").expect("the 100th error fires");
+        assert_eq!(d, json!({ "script": unit, "errors": SCRIPT_ERRORS, "error": "GetArrayValue of an empty array variable", "function": "GetArrayValue" }));
+        assert_eq!(e.note(unit, "x"), None, "once a session");
+        // A last error that differs is said too; both are cut.
+        let mut e = ScriptErrors::default();
+        e.note(unit, &"a".repeat(500));
+        for _ in 2..SCRIPT_ERRORS {
+            e.note(unit, "step budget of 100000 statements exceeded");
+        }
+        let d = e.note(unit, "SetFoo called on no reference").expect("fires");
+        assert_eq!(d["error"].as_str().map(str::len), Some(SCRIPT_ERROR_CHARS));
+        assert_eq!(d["last_error"], "SetFoo called on no reference");
+        assert_eq!(d["function"], "SetFoo");
+    }
+
+    #[test]
+    fn the_function_an_error_names() {
+        let f = named_function;
+        assert_eq!(f("GetFoo called on no reference").as_deref(), Some("GetFoo"));
+        assert_eq!(f("not built yet: the extender function ar_Foo (task D2)").as_deref(), Some("ar_Foo"));
+        assert_eq!(f("not built yet: the JIP LN function SetOnHitEventHandler (tasks J5-J10)").as_deref(), Some("SetOnHitEventHandler"));
+        assert_eq!(f("opcode 0x1234 is not in the function table").as_deref(), Some("opcode 0x1234"));
+        assert_eq!(f("MyFnScript is not a function script").as_deref(), Some("MyFnScript"));
+        assert_eq!(f("ToNumber could not convert \"x\"").as_deref(), Some("ToNumber"));
+        assert_eq!(f("ar_Map without its argument").as_deref(), Some("ar_Map"));
+        assert_eq!(f("step budget of 100000 statements exceeded"), None);
+        assert_eq!(f("nesting deeper than 64"), None);
+        assert_eq!(f("Add of a string and a number (use $ or #)"), None);
+        assert_eq!(f("malformed expression: x"), None);
+        assert_eq!(f(""), None);
     }
 
     #[test]

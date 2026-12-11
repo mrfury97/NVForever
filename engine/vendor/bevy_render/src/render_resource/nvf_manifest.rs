@@ -375,6 +375,9 @@ pub struct PipelineManifest {
     served: AtomicU32,
     claimed: AtomicU32,
     fresh: AtomicU32,
+    /// NVForever (Metal): microseconds the render thread spent building the list's pipelines
+    /// under loading screens (vendored `pipeline_cache.rs` `nvf_build_list_inline`).
+    inline_us: core::sync::atomic::AtomicU64,
 }
 
 impl Default for PipelineManifest {
@@ -400,6 +403,7 @@ impl PipelineManifest {
             served: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
             fresh: AtomicU32::new(0),
+            inline_us: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -483,6 +487,31 @@ impl PipelineManifest {
     /// Whether anything was asked for since the last save.
     pub fn changed(&self) -> bool {
         self.changed.load(Relaxed)
+    }
+
+    /// Milliseconds the render thread spent building the list's pipelines so far.
+    pub fn inline_ms(&self) -> f64 {
+        self.inline_us.load(Relaxed) as f64 / 1000.0
+    }
+
+    pub(crate) fn add_inline_time(&self, d: core::time::Duration) {
+        self.inline_us.fetch_add(d.as_micros() as u64, Relaxed);
+    }
+
+    /// The list's entries left to try: what a loading screen waits for on Metal. Entries
+    /// `next` found waiting for a shader are not counted until the loaded shaders
+    /// change, so one this run never loads cannot hold a screen for good. The count is an upper
+    /// bound: it also holds entries `next` has not looked at yet (their shaders may not be
+    /// loaded), entries moved back from waiting when the shaders changed, and entries the game
+    /// has built meanwhile; each leaves it when `next` reaches it. The overcount is bounded: the
+    /// screen waits for this only while the list has time left under it
+    /// (`NVF_LIST_SCREEN_BUDGET`, 3 s of the render thread's time), and nvf_play's
+    /// `PIPELINE_CAP_SECS` ends a wait on pipelines that stops making progress.
+    pub fn left_to_try(&self) -> usize {
+        if !self.loaded() {
+            return 0;
+        }
+        lock(&self.queue).todo.len()
     }
 
     /// Whether the file was read (or there was none).

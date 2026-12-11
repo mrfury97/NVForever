@@ -105,6 +105,9 @@ pub struct Mark {
     pub part: Option<u8>,
     /// The AP it reserves.
     pub cost: f32,
+    /// Shots this mark fires (1 for single/melee/thrown; up to `shots_per_mark` for a
+    /// burst, clamped to the rounds remaining in the magazine).
+    pub shots: u32,
 }
 
 /// Why a mark was not taken.
@@ -137,22 +140,52 @@ pub struct MarkQueue {
     pub cost: f32,
     /// Rounds one shot takes from the magazine (the weapon's Ammo Use, at least 1).
     pub rounds_per_shot: u32,
+    /// Shots one mark fires when enough rounds remain (1 for single/melee/thrown;
+    /// `AttackStyle::shots_per_mark()` for bursts).
+    pub shots_per_mark: u32,
     /// Rounds in the magazine.
     pub rounds: u32,
 }
 
 impl MarkQueue {
     pub fn new(cost: f32, rounds_per_shot: u32, rounds: u32) -> MarkQueue {
-        MarkQueue { marks: Vec::new(), cost: cost.max(0.0), rounds_per_shot: rounds_per_shot.max(1), rounds }
+        MarkQueue { marks: Vec::new(), cost: cost.max(0.0), rounds_per_shot: rounds_per_shot.max(1), shots_per_mark: 1, rounds }
+    }
+
+    /// A burst weapon's queue: each shot takes `ammo_use` rounds, each mark fires up to
+    /// `shots_per_mark` shots (a partial burst when at least `ammo_use` rounds remain).
+    pub fn bursts(cost: f32, ammo_use: u32, shots_per_mark: u32, rounds: u32) -> MarkQueue {
+        MarkQueue {
+            marks: Vec::new(),
+            cost: cost.max(0.0),
+            rounds_per_shot: ammo_use.max(1),
+            shots_per_mark: shots_per_mark.max(1),
+            rounds,
+        }
+    }
+
+    /// Shots the next mark would fire from the rounds not yet reserved (0 when fewer
+    /// than one shot's rounds remain).
+    pub fn next_shots(&self) -> u32 {
+        let per_shot = self.rounds_per_shot.max(1);
+        let max_shots = self.shots_per_mark.max(1);
+        let avail_shots = self.rounds.saturating_sub(self.rounds_needed()) / per_shot;
+        avail_shots.min(max_shots)
     }
 
     /// Whether one more mark fits with `ap_now` AP (current, nothing spent yet): the AP
     /// is asked first.
     pub fn check(&self, ap_now: f32) -> Result<(), Refusal> {
-        if self.reserved() + self.cost > ap_now + AP_EPSILON {
+        self.check_costing(ap_now, self.cost)
+    }
+
+    /// [`MarkQueue::check`] for a mark of its own cost (e.g. a cheaper special attack).
+    pub fn check_costing(&self, ap_now: f32, cost: f32) -> Result<(), Refusal> {
+        let cost = cost.max(0.0);
+        if self.reserved() + cost > ap_now + AP_EPSILON {
             return Err(Refusal::ActionPoints);
         }
-        if self.rounds_needed() + self.rounds_per_shot > self.rounds {
+        if self.next_shots() == 0 {
             return Err(Refusal::Rounds);
         }
         Ok(())
@@ -166,13 +199,9 @@ impl MarkQueue {
     /// [`MarkQueue::push`] for a mark of its own cost (a special attack's).
     pub fn push_costing(&mut self, target: FormId, part: Option<u8>, ap_now: f32, cost: f32) -> Result<usize, Refusal> {
         let cost = cost.max(0.0);
-        if self.reserved() + cost > ap_now + AP_EPSILON {
-            return Err(Refusal::ActionPoints);
-        }
-        if self.rounds_needed() + self.rounds_per_shot > self.rounds {
-            return Err(Refusal::Rounds);
-        }
-        self.marks.push(Mark { target, part, cost });
+        self.check_costing(ap_now, cost)?;
+        let shots = self.next_shots();
+        self.marks.push(Mark { target, part, cost, shots });
         Ok(self.marks.len())
     }
 
@@ -206,13 +235,21 @@ impl MarkQueue {
 
     /// The rounds the marks need.
     pub fn rounds_needed(&self) -> u32 {
-        self.marks.len() as u32 * self.rounds_per_shot
+        let per_shot = self.rounds_per_shot.max(1);
+        self.marks.iter().map(|m| m.shots.saturating_mul(per_shot)).fold(0u32, u32::saturating_add)
     }
 
     /// The most marks `ap_now` and the rounds allow at all.
     pub fn most(&self, ap_now: f32) -> u32 {
-        let by_rounds = self.rounds / self.rounds_per_shot;
-        let by_ap = if self.cost > 0.0 { ((ap_now + AP_EPSILON) / self.cost).floor().max(0.0) as u32 } else { u32::MAX };
+        self.most_costing(ap_now, self.cost)
+    }
+
+    /// [`MarkQueue::most`] using `cost` per mark (e.g. a cheaper special attack).
+    pub fn most_costing(&self, ap_now: f32, cost: f32) -> u32 {
+        let per_shot = self.rounds_per_shot.max(1);
+        let max_shots = self.shots_per_mark.max(1);
+        let by_rounds = (self.rounds / per_shot).div_ceil(max_shots);
+        let by_ap = if cost > 0.0 { ((ap_now + AP_EPSILON) / cost).floor().max(0.0) as u32 } else { u32::MAX };
         by_rounds.min(by_ap)
     }
 }
@@ -311,6 +348,8 @@ pub struct Volley {
     /// Marks started.
     pub fired: usize,
     rounds: u32,
+    /// Per-mark shot counts when burst lengths vary (e.g. a partial final burst).
+    per_mark: Vec<u32>,
     /// The round of the mark being fired that comes next (0: the next mark's first).
     round: u32,
     interval: f32,
@@ -333,6 +372,7 @@ impl Volley {
             shots: marks,
             fired: 0,
             rounds: rounds.max(1),
+            per_mark: Vec::new(),
             round: 0,
             interval: interval.max(0.0),
             burst_interval: burst_interval.max(0.0),
@@ -340,6 +380,28 @@ impl Volley {
             since: f32::INFINITY,
             done: false,
         }
+    }
+
+    /// Bursts with an explicit shot count per mark (for partial bursts when the magazine
+    /// holds fewer rounds than a full burst).
+    pub fn bursts_per_mark(per_mark: Vec<u32>, interval: f32, burst_interval: f32, after: f32) -> Volley {
+        let per_mark: Vec<u32> = per_mark.into_iter().map(|r| r.max(1)).collect();
+        Volley {
+            shots: per_mark.len(),
+            fired: 0,
+            rounds: 1,
+            per_mark,
+            round: 0,
+            interval: interval.max(0.0),
+            burst_interval: burst_interval.max(0.0),
+            after: after.max(0.0),
+            since: f32::INFINITY,
+            done: false,
+        }
+    }
+
+    fn mark_rounds(&self, mark: usize) -> u32 {
+        self.per_mark.get(mark).copied().unwrap_or(self.rounds).max(1)
     }
 
     pub fn step(&mut self, dt: f32) -> Option<VolleyEvent> {
@@ -356,8 +418,10 @@ impl Volley {
             if self.round == 0 {
                 self.fired += 1;
             }
-            let e = VolleyEvent::Shot { mark: self.fired - 1, round: self.round };
-            self.round = (self.round + 1) % self.rounds;
+            let mark = self.fired - 1;
+            let e = VolleyEvent::Shot { mark, round: self.round };
+            let rounds = self.mark_rounds(mark);
+            self.round = (self.round + 1) % rounds;
             return Some(e);
         }
         if self.since >= self.after || self.shots == 0 {
@@ -877,7 +941,7 @@ mod tests {
         q.push(FormId(1), Some(2), 50.0).unwrap();
         q.push(FormId(2), Some(0), 50.0).unwrap();
         assert_eq!(q.push(FormId(3), None, 50.0), Err(Refusal::ActionPoints));
-        assert_eq!(q.pop(), Some(Mark { target: FormId(2), part: Some(0), cost: 20.0 }));
+        assert_eq!(q.pop(), Some(Mark { target: FormId(2), part: Some(0), cost: 20.0, shots: 1 }));
         assert_eq!(q.reserved(), 20.0);
         assert_eq!(q.push(FormId(3), None, 50.0), Ok(2));
         assert_eq!(q.marks().iter().map(|m| m.target).collect::<Vec<_>>(), vec![FormId(1), FormId(3)]);
@@ -979,19 +1043,68 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_mark_reserves_one_attack_and_a_whole_burst_of_rounds() {
-        // The assault carbine: 20 AP a burst of 5, 24 loaded, 92 AP: 4 bursts by both.
-        let mut q = MarkQueue::new(20.0, 5, 24);
+    fn a_burst_mark_reserves_one_attack_and_allows_a_short_last_burst() {
+        // The assault carbine: 20 AP a burst of 5, 24 loaded: 4 full bursts of 5 plus a
+        // short 5th burst of 4 when AP covers it (with 92 AP, AP caps at 4).
+        let mut q = MarkQueue::bursts(20.0, 1, 5, 24);
         for k in 1..=4 {
             assert_eq!(q.push(FormId(0x10), None, 92.0), Ok(k));
         }
         assert_eq!(q.reserved(), 80.0);
         assert_eq!(q.rounds_needed(), 20);
-        // 4 rounds left: no whole burst, and 12 AP left: no attack either; the AP is told.
+        // 4 rounds left and 12 AP left: AP refuses at 92 AP; with enough AP, the 5th mark
+        // takes the remaining 4 rounds as a short burst, and a 6th refuses on rounds.
         assert_eq!(q.push(FormId(0x10), None, 92.0), Err(Refusal::ActionPoints));
+        assert_eq!(q.push(FormId(0x10), None, 1000.0), Ok(5));
+        assert_eq!(q.marks()[4].shots, 4);
+        assert_eq!(q.rounds_needed(), 24);
         assert_eq!(q.push(FormId(0x10), None, 1000.0), Err(Refusal::Rounds));
         // The minigun: 30 AP a burst of 8 from 240: three marks by the AP.
-        assert_eq!(MarkQueue::new(30.0, 8, 240).most(92.0), 3);
+        assert_eq!(MarkQueue::bursts(30.0, 1, 8, 240).most(92.0), 3);
+    }
+
+    #[test]
+    fn a_partial_burst_magazine_allows_entry_queuing_and_short_volley() {
+        // 4 rounds loaded in a 5-round burst weapon (ammo_use 1): entry and 1 partial burst.
+        let mut q = MarkQueue::bursts(20.0, 1, 5, 4);
+        assert_eq!(q.check(20.0), Ok(()));
+        assert_eq!(q.most(100.0), 1);
+        assert_eq!(q.push(FormId(0x10), None, 100.0), Ok(1));
+        assert_eq!(q.marks()[0].shots, 4);
+        assert_eq!(q.rounds_needed(), 4);
+        assert_eq!(q.push(FormId(0x10), None, 100.0), Err(Refusal::Rounds));
+
+        // 24 rounds in a 5-round burst weapon: 4 full bursts of 5 + 1 partial burst of 4.
+        let mut q = MarkQueue::bursts(20.0, 1, 5, 24);
+        assert_eq!(q.most(1000.0), 5);
+        for k in 1..=5 {
+            assert_eq!(q.push(FormId(0x10), None, 1000.0), Ok(k));
+        }
+        assert_eq!(q.marks().iter().map(|m| m.shots).collect::<Vec<_>>(), vec![5, 5, 5, 5, 4]);
+        assert_eq!(q.rounds_needed(), 24);
+        assert_eq!(q.push(FormId(0x10), None, 1000.0), Err(Refusal::Rounds));
+
+        // Multi-round ammo_use (2 rounds per shot, 5 shots per burst, 5 rounds loaded):
+        // 2 shots (4 rounds), leaving 1 round (< ammo_use) so no second mark fits.
+        let mut q = MarkQueue::bursts(20.0, 2, 5, 5);
+        assert_eq!(q.push(FormId(0x10), None, 100.0), Ok(1));
+        assert_eq!(q.marks()[0].shots, 2);
+        assert_eq!(q.rounds_needed(), 4);
+        assert_eq!(q.push(FormId(0x10), None, 100.0), Err(Refusal::Rounds));
+
+        // Volley::bursts_per_mark fires 5 rounds for mark 0 and 4 for mark 1, then ends.
+        let mut v = Volley::bursts_per_mark(vec![5, 4], 0.2, 0.05, 0.3);
+        let mut shots = Vec::new();
+        while !v.done() {
+            if let Some(e) = v.step(0.05) {
+                match e {
+                    VolleyEvent::Shot { mark, round } => shots.push((mark, round)),
+                    VolleyEvent::Done => break,
+                }
+            }
+        }
+        assert_eq!(shots, vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 0), (1, 1), (1, 2), (1, 3)]);
+        assert!(v.all_fired() && v.done());
     }
 
     #[test]

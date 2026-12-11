@@ -181,7 +181,7 @@ pub(super) fn update(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::save::{SaveBody, SaveQueue, SaveRequest, BODY_FORMAT, ENGINE_FORMAT};
+    use crate::save::{SaveBody, SaveQueue, SaveRequest, ENGINE_FORMAT};
     use fnv_save::{SaveHeader, SaveKind};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -233,7 +233,7 @@ mod tests {
     }
 
     fn body(app: &App) -> SaveBody {
-        SaveBody { format: BODY_FORMAT.into(), game: app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.snapshot(), engine: crate::save::EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() } }
+        SaveBody::new(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.snapshot(), crate::save::EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() })
     }
 
     fn save(app: &App, dir: &Path, name: &str, time: u64, kind: SaveKind, body: &SaveBody) -> PathBuf {

@@ -320,7 +320,8 @@ Playthrough blockers row 18 (docs/outstanding.md §1).
   as the scripts left them, the others as the load order has them) whenever the switches
   change or a game is loaded, and every actor whose way crosses a navmesh disabled now
   takes up its package afresh, planning a way round or setting the package aside
-  [design]. The engine applies them before the residents think (`residents.rs`, log
+  [design]; a navmesh enabled lets the packages set aside as out of reach be chosen again
+  at once (`Game::unblock_packages`, #7051) [hypothesis]. The engine applies them before the residents think (`residents.rs`, log
   `nav: navmeshes switched by scripts: …`). The shipped calls [observed: decompiled
   scripts]: Red Rock Canyon's bridge (`RCExBridge1SCRIPT`, SCPT 0x00072021) enables four
   navmeshes once its "forward" animation has played; the Lonesome Road elevator

@@ -548,6 +548,9 @@ impl Graphics {
         if self.fsr().is_some() {
             on.retain(|n| !matches!(*n, "FXAA" | "SMAA" | "temporal anti-aliasing"));
             on.push("FSR 3.1 upscaling");
+        } else if self.upscaler.metalfx().is_some() {
+            on.retain(|n| !matches!(*n, "FXAA" | "SMAA" | "temporal anti-aliasing"));
+            on.push("MetalFX upscaling");
         } else if self.upscaler.is_dlss() {
             on.retain(|n| !matches!(*n, "FXAA" | "SMAA" | "temporal anti-aliasing"));
             on.push("DLSS upscaling");
@@ -1137,7 +1140,8 @@ fn apply(
         return;
     }
     let upscaler = crate::upscaler::effective_temporal(g.upscaler, fsr_support.0, status.as_deref());
-    let (fsr, dlss, sgsr2) = (upscaler.fsr(), upscaler.dlss(), upscaler.sgsr2());
+    // FSR's preparation and pass draw FSR and MetalFX alike (`metalfx` picks the reconstruction).
+    let (fsr, dlss, sgsr2, metalfx) = (upscaler.fsr_pipeline(), upscaler.dlss(), upscaler.sgsr2(), upscaler.metalfx().is_some());
     let temporal = upscaler != UpscalerChoice::Off;
     // Blended shapes that draw the same as cut-outs (the corn rows) are cut-outs for a
     // temporal upscaler, which needs their depth and motion (nif_material::BlendedCutouts).
@@ -1146,7 +1150,7 @@ fn apply(
     }
     let want_msaa = if g.screen_aa == ScreenAa::Off && !temporal { msaa.0 } else { Msaa::Off };
     let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, taa, fxaa, smaa)| {
-        *actual_msaa == want_msaa && actual_fsr.map(|f| f.quality) == fsr && actual_dlss.map(|d| d.quality) == dlss
+        *actual_msaa == want_msaa && actual_fsr.map(|f| (f.quality, f.metalfx)) == fsr.map(|q| (q, metalfx)) && actual_dlss.map(|d| d.quality) == dlss
             && actual_sgsr2.map(|s| s.0) == sgsr2
             && taa == (g.screen_aa == ScreenAa::Taa && !temporal)
             && fxaa == (g.screen_aa == ScreenAa::Fxaa && !temporal)
@@ -1168,7 +1172,7 @@ fn apply(
         previous_effective != want_msaa || *saved != msaa.0
     });
     let sgsr2_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.sgsr2() != sgsr2);
-    let fsr_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.fsr() != fsr);
+    let fsr_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.fsr_pipeline() != fsr);
     let dlss_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.dlss() != dlss);
     *done = Some((*g, msaa.0, fsr_support.0, upscaler, entities, air, hdr));
     if let Some(mut work) = work {
@@ -1181,9 +1185,12 @@ fn apply(
         } else {
             e.remove::<AmbientOcclusion>();
         }
-        // FSR already runs its own RCAS sharpening; do not sharpen the picture twice.
-        if g.bloom || (g.sharpen && fsr.is_none()) {
-            let fx = PostEffects::new_with_hdr_glow(g.bloom, g.sharpen && fsr.is_none(), nvf_assets::authored::physical_pbr() && g.glow);
+        // FSR already runs its own RCAS sharpening; do not sharpen the picture twice. MetalFX
+        // has no sharpening of its own here, so the separate pass runs for it as it does natively
+        // [design].
+        let post_sharpen = g.sharpen && upscaler.fsr().is_none();
+        if g.bloom || post_sharpen {
+            let fx = PostEffects::new_with_hdr_glow(g.bloom, post_sharpen, nvf_assets::authored::physical_pbr() && g.glow);
             e.insert((fx, crate::post::PostEffectsBase(fx.params)));
         } else {
             e.remove::<(PostEffects, crate::post::PostEffectsBase)>();
@@ -1231,7 +1238,7 @@ fn apply(
         }
         if let Some(quality) = fsr {
             e.insert((
-                FsrUpscaling { quality, sharpness: if g.sharpen { 0.2 } else { 0.0 } },
+                FsrUpscaling { quality, sharpness: if g.sharpen && !metalfx { 0.2 } else { 0.0 }, metalfx },
                 bevy::core_pipeline::prepass::DepthPrepass,
                 bevy::core_pipeline::prepass::MotionVectorPrepass,
                 TemporalJitter::default(),
@@ -1322,6 +1329,9 @@ fn apply(
 mod tests {
     use super::*;
 
+    /// `apply` reads the process-wide HDR flag (`crate::hdr::on`), so every test built on this
+    /// app holds `crate::hdr::test_lock()`: another test flipping the flag mid-test would
+    /// make `apply` run in full again and move change ticks (#6814).
     fn aa_app(screen_aa: ScreenAa, supported: bool) -> (App, Entity) {
         let mut app = App::new();
         let mut graphics = Graphics::preset(Preset::Vanilla);
@@ -1353,6 +1363,7 @@ mod tests {
 
     #[test]
     fn fsr_exclusively_owns_aa_and_off_restores_the_saved_native_choice() {
+        let _hdr = crate::hdr::test_lock();
         for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
             for quality in FSR_CHOICES.into_iter().filter_map(|(_, m)| m.quality()) {
                 let (mut app, camera) = aa_app(selected, true);
@@ -1381,8 +1392,9 @@ mod tests {
 
     #[test]
     fn dlss_owns_aa_like_fsr_without_fsr_components_and_off_restores_the_saved_native_choice() {
+        let _hdr = crate::hdr::test_lock();
         use crate::upscaler::{DlssState, Session, UpscaleQuality};
-        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None };
+        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
         for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
             let (mut app, camera) = aa_app(selected, true);
             app.update();
@@ -1434,9 +1446,10 @@ mod tests {
     /// frame generation's question stays yes) until the restart.
     #[test]
     fn fsr_keeps_drawing_while_dlss_waits_for_a_restart() {
+        let _hdr = crate::hdr::test_lock();
         use crate::upscaler::{DlssState, Session, UpscaleQuality};
         let (mut app, camera) = aa_app(ScreenAa::Smaa, true);
-        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None };
+        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(stock);
         status.update(UpscalerChoice::Fsr(UpscaleQuality::Balanced));
         app.insert_resource(status);
@@ -1461,6 +1474,7 @@ mod tests {
     /// pass gives up (`EvaluateFailed`) the camera draws natively, not with FSR.
     #[test]
     fn a_dlss_camera_from_the_setting_gets_dlsss_policy_and_no_fsr_and_draws_natively_once_dlss_fails() {
+        let _hdr = crate::hdr::test_lock();
         use crate::upscaler::prep::{self, UpscaleSettings};
         use crate::upscaler::{DlssState, Session, Unavailable};
         let (mut app, camera) = aa_app(ScreenAa::Fxaa, true);
@@ -1470,7 +1484,7 @@ mod tests {
             g.sharpen = true;
             g.upscaler = requested;
         }
-        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None };
+        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(ready);
         status.update(requested);
         app.insert_resource(status);
@@ -1506,6 +1520,7 @@ mod tests {
 
     #[test]
     fn fsr_aa_is_applied_without_a_sun_to_replacement_cameras_and_repairs_conflicting_components() {
+        let _hdr = crate::hdr::test_lock();
         let (mut app, old) = aa_app(ScreenAa::Off, true);
         let suns: Vec<Entity> = app.world_mut().query_filtered::<Entity, With<Sun>>().iter(app.world()).collect();
         for sun in suns { app.world_mut().despawn(sun); }
@@ -1539,6 +1554,7 @@ mod tests {
 
     #[test]
     fn unsupported_fsr_keeps_native_aa_active() {
+        let _hdr = crate::hdr::test_lock();
         for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
             let (mut app, camera) = aa_app(selected, false);
             app.world_mut().resource_mut::<Graphics>().set_fsr(Some(FsrQuality::Quality));

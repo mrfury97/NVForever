@@ -47,6 +47,70 @@ pub struct PlayerTold {
 }
 
 
+/// A running ShowOff aux timer's state.
+#[derive(Debug, Clone, Copy)]
+pub struct AuxTimer {
+    /// Countdown remaining at `started_at` (seconds when `in_frames` is false, frames when true).
+    pub remaining: f64,
+    /// Original countdown given to `AuxTimerStart`, never changed by pause or resume, so elapsed
+    /// time survives a pause [design].
+    pub countdown: f64,
+    /// Clock anchor when `remaining` was recorded (`Game::time` or `Jip2State::aux_timer_frames`).
+    pub started_at: f64,
+    /// Whether `AuxTimerPaused` is active.
+    pub paused: bool,
+    /// Whether this timer counts frames (`flags & 4 == 0`) instead of seconds (`flags & 4 != 0`).
+    pub in_frames: bool,
+}
+
+fn default_aux_timer_flags() -> u32 {
+    7
+}
+
+/// Whether a ShowOff aux timer name is save-persistent (savebaked): plain private
+/// (`"name"`) and `_`-prefixed public (`"_name"`) timers are saved with the game, while
+/// `*`-prefixed temporary timers (`"*name"`, `"*_name"`) are not saved [documented: GECK
+/// Wiki `AuxTimerStart` (ShowOff 1.55, <https://geckwiki.com/index.php?title=AuxTimerStart>)
+/// and `Auxiliary Variables` (<https://geckwiki.com/index.php?title=Auxiliary_Variables>),
+/// where `*`-prefixed temporary names do not save with the game; no ShowOff DLL or source
+/// consulted].
+pub fn is_persistent_aux_timer(name: &str) -> bool {
+    !name.starts_with('*')
+}
+
+/// Snapshot of one persistent ShowOff aux timer for `GameSnapshot::aux_timers`,
+/// re-anchored to the restored game clock (`Game::time`) or frame counter
+/// (`Jip2State::aux_timer_frames`) on load [design].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedAuxTimer {
+    pub owner: FormId,
+    pub name: String,
+    /// Remaining countdown (seconds if `flags & 4 != 0`, frames if `flags & 4 == 0`) at save time.
+    pub remaining: f64,
+    /// Original countdown passed to `AuxTimerStart`.
+    pub countdown: f64,
+    /// Original flags passed to `AuxTimerStart` (default `7`: bit `4` selects seconds vs frames).
+    #[serde(default = "default_aux_timer_flags")]
+    pub flags: u32,
+    /// Whether `AuxTimerPaused` was active at save time.
+    #[serde(default)]
+    pub paused: bool,
+    /// Originating plugin (lower case) for `ClearShowoffSavedData`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin: String,
+}
+
+impl AuxTimer {
+    /// Remaining countdown (seconds or frames) at clock value `now`.
+    pub fn left(&self, now: f64) -> f64 {
+        if self.paused {
+            self.remaining
+        } else {
+            (self.remaining - (now - self.started_at)).max(0.0)
+        }
+    }
+}
+
 /// This batch's session state.
 #[derive(Debug, Default)]
 pub struct Jip2State {
@@ -63,8 +127,11 @@ pub struct Jip2State {
     /// Actors GetActorVelocity follows: last position and the velocity from it.
     pub velocity: HashMap<FormId, ([f32; 3], [f32; 3])>,
     pub velocity_time: f64,
-    /// ShowOff's aux timers: (owner, name lower case) -> (seconds left, started at, paused).
-    pub timers: HashMap<(FormId, String), (f64, f64, bool)>,
+    /// Monotonic frame counter advanced once per `Game::expire_aux_timers` tick for
+    /// frame-counting aux timers (`flags & 4 == 0`) [design].
+    pub aux_timer_frames: u64,
+    /// ShowOff's aux timers: (owner, name lower case) -> timer state.
+    pub timers: HashMap<(FormId, String), AuxTimer>,
     /// JohnnyGuitar's extra misc stats.
     pub misc_stats: HashMap<String, f64>,
 }
@@ -172,25 +239,119 @@ impl Game<'_> {
         true
     }
 
-    fn aux_timer_now(&self) -> f64 {
-        self.time
+    fn aux_timer_now(&self, in_frames: bool) -> f64 {
+        if in_frames {
+            self.jip2.aux_timer_frames as f64
+        } else {
+            self.time
+        }
     }
 
-    /// Each frame (`Game::tick`): a running aux timer whose time is up stops, is erased and
-    /// fires its stop handlers [observed: showoff1, a 0.1 s timer reads time left -1 and
-    /// its handler had run 30 frames later].
+    /// Each frame (`Game::tick`): advances the monotonic aux-timer frame counter, fires
+    /// `OnAuxTimerUpdate` handlers, and stops/erases any unpaused timer whose seconds or
+    /// frame countdown has elapsed, firing its stop handlers [observed: showoff1, a 0.1 s
+    /// timer reads time left -1 and its handler had run 30 frames later; documented:
+    /// AuxTimerStart flag 4 selects seconds vs frames].
     pub(crate) fn expire_aux_timers(&mut self) {
+        self.jip2.aux_timer_frames += 1;
         self.aux_timer_updates();
         if self.jip2.timers.is_empty() {
             return;
         }
-        let now = self.aux_timer_now();
-        let mut done: Vec<(FormId, String)> = self.jip2.timers.iter().filter(|(_, t)| !t.2 && now - t.1 >= t.0).map(|(k, _)| k.clone()).collect();
+        let time_now = self.time;
+        let frame_now = self.jip2.aux_timer_frames as f64;
+        let mut done: Vec<(FormId, String)> = self
+            .jip2
+            .timers
+            .iter()
+            .filter(|(_, t)| {
+                let now = if t.in_frames { frame_now } else { time_now };
+                !t.paused && now - t.started_at >= t.remaining
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
         done.sort();
         for k in done {
             self.jip2.timers.remove(&k);
             self.showoff.countdowns.remove(&k);
+            self.showoff.timer_mods.remove(&k);
             self.aux_timer_stopped(k.0, &k.1);
+        }
+    }
+
+    /// Snapshot all live, save-persistent ShowOff aux timers (`!name.starts_with('*')`)
+    /// with positive remaining time/frames, sorted deterministically by `(owner, name)`
+    /// [documented: GECK wiki `AuxTimerStart` / `Auxiliary Variables`; design: remaining
+    /// countdown is evaluated against the live clock at snapshot time and expired timers
+    /// (`left <= 0`) are omitted].
+    pub(crate) fn saved_aux_timers(&self) -> Vec<SavedAuxTimer> {
+        let time_now = self.time;
+        let frame_now = self.jip2.aux_timer_frames as f64;
+        let mut out: Vec<SavedAuxTimer> = self
+            .jip2
+            .timers
+            .iter()
+            .filter_map(|(k, t)| {
+                if !is_persistent_aux_timer(&k.1) {
+                    return None;
+                }
+                let now = if t.in_frames { frame_now } else { time_now };
+                let remaining = t.left(now);
+                if !remaining.is_finite() || remaining <= 0.0 {
+                    return None;
+                }
+                let countdown = if t.countdown.is_finite() { t.countdown.max(remaining) } else { remaining };
+                let default_flags = if t.in_frames { 0 } else { default_aux_timer_flags() };
+                let flags = self.showoff.countdowns.get(k).map_or(default_flags, |c| c.1);
+                let plugin = self.showoff.timer_mods.get(k).cloned().unwrap_or_default();
+                Some(SavedAuxTimer {
+                    owner: k.0,
+                    name: k.1.clone(),
+                    remaining,
+                    countdown,
+                    flags,
+                    paused: t.paused,
+                    plugin,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (a.owner, &a.name).cmp(&(b.owner, &b.name)));
+        out
+    }
+
+    /// Restore saved ShowOff aux timers from `GameSnapshot::aux_timers`, clearing any
+    /// prior in-memory timers and re-anchoring each restored timer to `self.time` (seconds)
+    /// or `self.jip2.aux_timer_frames` (frames) [design].
+    pub(crate) fn restore_aux_timers(&mut self, saved: &[SavedAuxTimer]) {
+        self.jip2.timers.clear();
+        self.showoff.countdowns.clear();
+        self.showoff.timer_mods.clear();
+        let time_now = self.time;
+        let frame_now = self.jip2.aux_timer_frames as f64;
+        for s in saved {
+            let name = s.name.to_ascii_lowercase();
+            if !is_persistent_aux_timer(&name) || !s.remaining.is_finite() || s.remaining <= 0.0 {
+                continue;
+            }
+            let in_frames = s.flags & 4 == 0;
+            let countdown = if s.countdown.is_finite() { s.countdown.max(s.remaining) } else { s.remaining };
+            let key = (s.owner, name);
+            self.jip2.timers.insert(
+                key.clone(),
+                AuxTimer {
+                    remaining: s.remaining,
+                    countdown,
+                    started_at: if in_frames { frame_now } else { time_now },
+                    paused: s.paused,
+                    in_frames,
+                },
+            );
+            self.showoff.countdowns.insert(key.clone(), (countdown, s.flags));
+            if !s.plugin.is_empty() {
+                self.showoff.timer_mods.insert(key, s.plugin.to_ascii_lowercase());
+            } else {
+                self.showoff.timer_mods.remove(&key);
+            }
         }
     }
 }
@@ -260,11 +421,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // ---- the player's state (sweep ranking) ----
         "getautomove" => yes(g.jip2.told.auto_move),
-        // Aiming with a gun whose record has a scope model (MOD3) is the scope, without
-        // one the iron sights [hypothesis].
+        // Aiming with a weapon whose effective scope is active (`DNAM/flags1` "Has Scope",
+        // zoom mod attached when `DNAM/flags2` "Scope from Mod" is set, and non-empty
+        // effective `MOD3` scope model path, honoring runtime session overrides) is the
+        // scope; otherwise iron sights [design].
         "getpcusingscope" | "getpcusingironsights" => {
             let w = crate::functions::items::equipped_weapon(g, FormId::PLAYER_REF);
-            let scoped = w.is_some_and(|w| matches!(crate::nvse::record_value(g, w, "MOD3", ""), Some(XVal::Str(s)) if !s.is_empty()));
+            let scoped = w.is_some_and(|w| equipped_weapon_has_active_scope(g, FormId::PLAYER_REF, w));
             let aiming = g.jip2.told.aiming && w.is_some();
             yes(aiming && (scoped == (name == "getpcusingscope")))
         }
@@ -307,7 +470,12 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         "isidleplayingex" => {
             let a = subject.unwrap_or(FormId(0));
-            yes(form(args, 0).is_some_and(|i| g.idle_playing(a) == Some(i)))
+            yes(form(args, 0).is_some_and(|i| {
+                g.pending_idle_request(a)
+                    .or_else(|| g.waiting_script_idle(a))
+                    .or_else(|| g.idle_playing(a))
+                    == Some(i)
+            }))
         }
         "getcurrentweather" => XVal::Ref(g.weather.request.map(|r| r.weather).or(g.weather.shown).map_or(0, |w| w.0)),
         // ---- N7: actors and the game ----
@@ -521,12 +689,22 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let rot = if num(args, 0, 0.0) != 0.0 { p.rot } else { g.ref_pos_rot(r).map_or(p.rot, |x| x.1) };
             yes(g.place_ref(r, p.cell, p.pos, rot))
         }
-        // `cell x y z` [observed: GetParentCell is the cell the next frame].
+        // `cellOrWorld x y z` [observed: GetParentCell is the cell the next frame;
+        // documented: GECK Wiki MoveToCell <https://geckwiki.com/index.php?title=MoveToCell>].
         "movetocell" => {
-            let (Some(r), Some(c)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
-            let rot = g.ref_pos_rot(r).map_or([0.0; 3], |x| x.1);
+            let (Some(r), Some(destination)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
             let pos = [num(args, 1, 0.0) as f32, num(args, 2, 0.0) as f32, num(args, 3, 0.0) as f32];
-            yes(g.place_ref(r, Some(c), pos, rot))
+            let cell = if g.data.sig(destination) == Some(*b"WRLD") {
+                // A worldspace destination supplies the grid; resolve to the exterior
+                // cell at the coordinates so normal streaming can draw it, returning 0
+                // when no grid cell exists at those coordinates [hypothesis].
+                let Some(cell) = g.world.placed.world_cell_at(destination, pos) else { return Some(Ok(zero)) };
+                cell
+            } else {
+                destination
+            };
+            let rot = g.ref_pos_rot(r).map_or([0.0; 3], |x| x.1);
+            yes(g.place_ref(r, Some(cell), pos, rot))
         }
         // ---- N9: JohnnyGuitar, ShowOff ----
         // Not clamped [observed: t 1.5 gives 15 between 0 and 10].
@@ -553,19 +731,40 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // ModExtraMiscStat and InitExtraMiscStat: `crate::nvse_ttw`.
         "setcamerashakenohudshudder" => zero,
         // Aux timers: per owner (the player when none), counting down in game seconds
-        // [observed: plugin-odds].
+        // (`flags & 4 != 0`) or frames (`flags & 4 == 0`) [documented: AuxTimerStart;
+        // observed: plugin-odds].
         "auxtimerstart" | "auxtimerstop" | "auxtimertimeleft" | "auxtimertimeelapsed" | "auxtimerpaused" => {
             let owner = subject.unwrap_or(FormId::PLAYER_REF);
             let key = (owner, text(args, 0).to_ascii_lowercase());
-            let now = g.aux_timer_now();
-            let left = |t: &(f64, f64, bool)| if t.2 { t.0 } else { (t.0 - (now - t.1)).max(0.0) };
+            let time_now = g.time;
+            let frame_now = g.jip2.aux_timer_frames as f64;
+            let clock = |in_frames: bool| if in_frames { frame_now } else { time_now };
+            let left = |t: &AuxTimer| t.left(clock(t.in_frames));
             match name {
                 "auxtimerstart" => {
-                    g.jip2.timers.insert(key.clone(), (num(args, 1, 0.0), now, false));
+                    // A NaN countdown is taken as 0, so the timer expires on the next tick instead of
+                    // never [design].
+                    let countdown = match num(args, 1, 0.0) {
+                        c if c.is_nan() => 0.0,
+                        c => c,
+                    };
+                    let flags = num(args, 2, 7.0) as i64 as u32;
+                    let in_frames = flags & 4 == 0;
+                    let now = g.aux_timer_now(in_frames);
+                    g.jip2.timers.insert(
+                        key.clone(),
+                        AuxTimer {
+                            remaining: countdown,
+                            countdown,
+                            started_at: now,
+                            paused: false,
+                            in_frames,
+                        },
+                    );
                     // The countdown and flags (default 1 + 2 + 4) for
                     // AuxTimerTimeToCountdown and the update handlers, then the start
                     // handlers [documented: AuxTimerStart; SetOnAuxTimerStartHandler].
-                    g.showoff.countdowns.insert(key.clone(), (num(args, 1, 0.0), num(args, 2, 7.0) as i64 as u32));
+                    g.showoff.countdowns.insert(key.clone(), (countdown, flags));
                     g.showoff.timer_mods.insert(key.clone(), g.other.plugin.to_ascii_lowercase());
                     g.aux_timer_started(key.0, &key.1);
                     XVal::Num(1.0)
@@ -573,25 +772,30 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 // [documented: AuxTimerStop fires the stop event only with fireEvent non-0]
                 "auxtimerstop" => {
                     let had = g.jip2.timers.remove(&key).is_some();
+                    if had {
+                        g.showoff.countdowns.remove(&key);
+                        g.showoff.timer_mods.remove(&key);
+                    }
                     if had && num(args, 1, 0.0) != 0.0 {
                         g.aux_timer_stopped(key.0, &key.1);
                     }
                     yes(had)
                 }
                 "auxtimertimeleft" => XVal::Num(g.jip2.timers.get(&key).map_or(-1.0, left)),
-                "auxtimertimeelapsed" => XVal::Num(g.jip2.timers.get(&key).map_or(-1.0, |t| t.0 - left(t))),
+                "auxtimertimeelapsed" => XVal::Num(g.jip2.timers.get(&key).map_or(-1.0, |t| (t.countdown - left(t)).max(0.0))),
                 _ => {
                     // Gives whether it was paused before; a value pauses or resumes.
                     let Some(t) = g.jip2.timers.get_mut(&key) else { return Some(Ok(XVal::Num(-1.0))) };
-                    let before = t.2;
+                    let before = t.paused;
                     if let Some(XVal::Num(p)) = args.get(1) {
                         let want = *p != 0.0;
-                        if want && !t.2 {
-                            t.0 = (t.0 - (now - t.1)).max(0.0);
-                        } else if !want && t.2 {
-                            t.1 = now;
+                        let now = clock(t.in_frames);
+                        if want && !t.paused {
+                            t.remaining = (t.remaining - (now - t.started_at)).max(0.0);
+                        } else if !want && t.paused {
+                            t.started_at = now;
                         }
-                        t.2 = want;
+                        t.paused = want;
                     }
                     yes(before)
                 }
@@ -604,4 +808,34 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
     };
     let _ = (ArrayKind::List, XKey::Num(0.0));
     Some(Ok(v))
+}
+
+/// Whether `weapon` equipped on `actor` currently has an active scope: `DNAM/flags1`
+/// "Has Scope" set, an "Increase Zoom" mod attached when `DNAM/flags2` "Scope from Mod"
+/// is set, and a non-empty effective `MOD3` scope model path (honoring runtime session
+/// overrides from `SetWeaponFlag`, `SetScopeModelPath`, and `RemoveScopeModelPath`,
+/// matching `nvf_play::combat::Combat::player_scope`) [design].
+fn equipped_weapon_has_active_scope(g: &Game, actor: FormId, weapon: FormId) -> bool {
+    let has_scope = matches!(
+        crate::nvse::record_value(g, weapon, "DNAM", "flags1"),
+        Some(XVal::Num(f)) if (f as u64) & (1 << 2) != 0
+    );
+    if !has_scope {
+        return false;
+    }
+    let scope_from_mod = matches!(
+        crate::nvse::record_value(g, weapon, "DNAM", "flags2"),
+        Some(XVal::Num(f)) if (f as u64) & (1 << 13) != 0
+    );
+    if scope_from_mod {
+        let mods = g.world.peek(actor).and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.equipped_mods(weapon));
+        let zoom_mod_on = (1..=3u8).any(|slot| {
+            mods & (1 << (slot - 1)) != 0
+                && crate::nvse_jip11::mod_effect(g, weapon, slot).as_deref() == Some("Increase Zoom")
+        });
+        if !zoom_mod_on {
+            return false;
+        }
+    }
+    matches!(crate::nvse::record_value(g, weapon, "MOD3", ""), Some(XVal::Str(s)) if !s.is_empty())
 }

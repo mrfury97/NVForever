@@ -51,6 +51,13 @@ pub struct SoftlockWatch {
     pub found: u32,
 }
 
+impl SoftlockWatch {
+    pub(crate) fn reset(&mut self) {
+        self.dog = Watchdog::new(self.dog.limits);
+        self.found = 0;
+    }
+}
+
 /// Whether the game's menu (`Game::menu`) has a screen the player can answer: any menu
 /// while playing, a script's own menu (a message box) or a menu the engine has open
 /// (`engine_open`: barter over a conversation) in a conversation.

@@ -185,7 +185,7 @@ impl Projection<'_, '_> {
         let hit = phys.ray(from, dir, v.weapon.as_ref()?.reach, shot_filter(phys))?;
         match hit.owner {
             Owner::Actor { form_id, part, .. } if phys.world.actor_volume(form_id).is_some_and(|b| !b.dead)
-                && (v.style == VatsStyle::DeadEye || v.classic.targets.iter().any(|t| t.actor == form_id)) =>
+                && (v.style == VatsStyle::DeadEye || v.classic.targets.iter().any(|t| t.target == classic::ClassicTarget::Actor(form_id))) =>
                 Some(Body { actor: form_id, part: (part != fnv_phys::actors::WHOLE).then_some(part) }),
             _ => None,
         }

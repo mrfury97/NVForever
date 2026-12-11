@@ -73,6 +73,7 @@ impl Plugin for FrameTelemetryPlugin {
                 // Observe only: order telemetry after the engine's systems, never reorder theirs.
                 TelemetrySystems::Producers
                     .after(nvf_play::PlaySet::Sync)
+                    .after(nvf_play::save::SaveSnapshotSystems)
                     .after(crate::frame_pace::ApplyFramePace)
                     .after(crate::window_mode::ApplyWindowMode)
                     .after(crate::world::loading_gate)
@@ -213,6 +214,7 @@ struct Inputs<'w, 's> {
     streamer: Option<Res<'w, crate::world::Streamer>>,
     loading: Option<Res<'w, nvf_play::loading::Loading>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
+    scripts: Option<Res<'w, nvf_play::script::ScriptState>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -362,7 +364,10 @@ fn collect(mut telemetry: ResMut<Telemetry>, inputs: Inputs) {
         }
         session.phase = Some(phase);
     }
-    capture.frame_at(t_ns, inputs.frame.0, duration_ns, phase);
+    let codemod_ns = inputs.scripts.as_deref().map_or_else(Default::default, |scripts| {
+        nvf_play::codemods::frame_times(scripts, inputs.frame.0)
+    });
+    capture.frame_at(t_ns, inputs.frame.0, duration_ns, phase, codemod_ns);
     if session.config.gpu && capture.stop_reason().is_none() {
         if let Some(store) = inputs.diagnostics.as_deref() {
             let mut watermark = session.cursors.watermark;

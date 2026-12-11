@@ -30,10 +30,10 @@ only; the corner messages keep messages, items and default activations' lines.
 - **Four screenshots from the owner**, 2026-10-11 (kept privately; the first two in
   `C:\fnv-private\references\quest_messages\`): "Quest completed / RING-A-DING-DING!"
   at 768 x 431 (a web capture), "Quest added / COME FLY WITH ME" at 1280 x 720 during a
-  conversation, one objective shown ("Track down the source of the Sierra Madre
-  invitation.") at 1280 x 720, and one completed objective with a new one under it
-  ("COMPLETED: Talk to Sunny Smiles in the Prospector Saloon." / "Meet Sunny Smiles
-  behind the Prospector Saloon.") at 1280 x 720. Every "[observed: screenshot]" is
+  conversation, one objective shown (the first objective of Dead Money's opening
+  quest, one sentence of 52 characters) at 1280 x 720, and one completed objective
+  with a new one under it (VCG02's objective 3, completed, over its objective 5) at
+  1280 x 720. Every "[observed: screenshot]" is
   measured on them; the two objective screenshots reached the session only as pictures
   in the conversation, so their numbers are read by eye (to about a pixel).
 - **The game's interface files** in `Fallout - Misc.bsa`: `menus\main\hud_main_menu.xml`
@@ -93,9 +93,9 @@ holds the words "Quest added" or "Quest completed" (the record list has none nam
   follows straight on. The text starts at about 51; a wrapped line starts there too.
   The square's lit part is about 12 units, from 32 to 44 across and 245 to 257 down,
   the same size for the filled and the empty one.
-- **Where a line breaks.** "Meet Sunny Smiles behind the Prospector" (about 557 units)
-  stays on one line, and "Track down the source of the Sierra Madre" (about 590) does
-  not. So the break comes between 557 and 590; NVForever uses 570 [hypothesis].
+- **Where a line breaks.** The first six words of VCG02's objective 5 (39 characters,
+  about 557 units) stay on one line, and the first eight words of the Dead Money
+  objective (41 characters, about 590) do not. So the break comes between 557 and 590; NVForever uses 570 [hypothesis].
 - **During a conversation** the lines are shown (the "Quest added" screenshot is in the
   dialogue view).
 
@@ -151,11 +151,13 @@ of the second objective screenshot break at the same words.
   `NVF_PLAY_TEST_SCRIPT_MENUS=0.3 NVF_PLAY_TEST_SCRIPT=3:objective:VCG02:3,9:objective_done:VCG02:3,9.1:objective:VCG02:5`
   `nvforever --data <Data> --cell GSHouseInterior03 --play --no-voice --no-overlay --size 1280x720 --run-seconds 45`
   with `NVF_PLAY_TEST_SHOTS=4.2:<a.png>,8:<b.png>,15:<c.png>`. The log has, in this order,
-  `quest message on screen: Quest added: BACK IN THE SADDLE`,
-  `quest message on screen: Talk to Sunny Smiles in the Prospector Saloon.` and
-  `quest message on screen: COMPLETED: Talk to Sunny Smiles in the Prospector Saloon. | Meet Sunny Smiles behind the Prospector Saloon.`
-  (the add-on packs' quests are added before, between or after them, each quest's lines
-  together), and the sound summary counts their sounds.
+  `quest message on screen: Quest added: ` with VCG02's name, then a
+  `quest message on screen: ` line whose one objective ends
+  `[quest 0010A214, objective 3]`, then one listing objective 3 with `COMPLETED: ` and
+  objective 5 (`[quest 0010A214, objective 5]`) after ` | ` (the add-on packs' quests
+  are added before, between or after them, each quest's lines together), and the sound
+  summary counts their sounds. Each objective in a `quest message` line is followed by
+  its quest's FormID and its index in brackets (`quest_messages::describe`).
 
 ## Wave 6D-9 Live Observations (2026-11-25)
 

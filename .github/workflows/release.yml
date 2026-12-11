@@ -17,7 +17,7 @@ on:
         required: true
 
 # Read only for every job; the publish job alone may write (it creates the release and
-# uploads its files). The build job runs every dependency's build script, so it holds no
+# uploads its files). The build jobs run every dependency's build script, so they hold no
 # token that can push or change a release (#1999). Third-party actions are pinned to
 # commit SHAs, their tag in a comment (Dependabot moves tag pins; rust-toolchain's follows
 # its `stable` branch, which may need a hand update). tools/release/check_workflows.py
@@ -30,7 +30,14 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  build:
+  # The two Cargo workspaces build at the same time, each on a runner of its own (#6927):
+  # `tools` (fnvtool, the launcher) and `engine` (nvforever, nvf-viewer) hand their
+  # programs to `package` as one-day artifacts. One job building both in turn took 56
+  # minutes on Windows for v0.9.2: 12 for the root workspace, 41 for the engine
+  # [observed 2026-12-06]. The three jobs repeat one matrix; keep them the same.
+  # No rust-cache here: a cache saved by a tag's run can be restored by that tag alone,
+  # so every release found none and then spent up to 1m44s saving one [observed, same run].
+  tools:
     strategy:
       fail-fast: false
       matrix:
@@ -54,17 +61,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            . -> target
-            engine -> target
-      - name: Linux system libraries for Bevy
+      # The same libraries as the engine job: the launcher's window (eframe) links some.
+      - name: Linux system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
-
+        run: bash .github/scripts/linux-libs.sh
       - name: Build fnvtool and the launcher
         run: cargo build --release --locked -p fnvtool -p nvf-launcher
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-tools-${{ matrix.target }}
+          path: |
+            target/release/fnvtool${{ matrix.exe }}
+            target/release/nvforever-launcher${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 1
+
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+          # Pinned for its glibc: see the tools job.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Linux system libraries for Bevy
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/linux-libs.sh
       - name: Build nvforever and nvf-viewer
         run: cargo build --release --locked -p nvforever -p nvf-viewer
         working-directory: engine
@@ -75,6 +109,51 @@ jobs:
           # What the build tells the co-op service it came from (#4939): this repository,
           # or a fork's own name when a fork runs this workflow. Self-reported, a label only.
           NVF_BUILD_ORIGIN: ${{ github.repository }}
+      # The notices of every third-party package the programs are built from, both
+      # workspaces. Written here, where cargo and most of the packages already are, so
+      # the package job needs no Rust; it travels with the programs.
+      - name: Third-party notices
+        shell: bash
+        run: python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "engine/target/release/THIRD-PARTY-LICENSES.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-engine-${{ matrix.target }}
+          path: |
+            engine/target/release/nvforever${{ matrix.exe }}
+            engine/target/release/nvf-viewer${{ matrix.exe }}
+            engine/target/release/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # Puts the two jobs' programs back where they were built (target/release,
+  # engine/target/release) and packs the archive. An artifact drops the executable bit;
+  # the Package step sets it again on Linux.
+  package:
+    needs: [tools, engine]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+          # Pinned for its glibc: see the tools job.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-tools-${{ matrix.target }}
+          path: target/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-engine-${{ matrix.target }}
+          path: engine/target/release
 
       # The newest glibc any shipped binary asks for must not pass the floor: on an older
       # system the loader refuses the program with no window and no log. Weak references
@@ -107,8 +186,8 @@ jobs:
           cp -r schemas "dist/$name/schemas"
           cp -r lang "dist/$name/lang"
           cp README.md LICENSE LEGAL.md tools/release/README-release.md "dist/$name/"
-          # The notices of every third-party package the programs are built from.
-          python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "dist/$name/THIRD-PARTY-LICENSES.txt"
+          # The notices of every third-party package the programs are built from (engine job).
+          cp engine/target/release/THIRD-PARTY-LICENSES.txt "dist/$name/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp tools/release/nvforever.cmd tools/release/nvf-viewer.cmd "dist/$name/"
             (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
@@ -119,11 +198,12 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: archive-${{ matrix.target }}
           path: dist/*.${{ matrix.archive }}
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: package
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -131,6 +211,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
+          # The archives only, not the build jobs' loose programs.
+          pattern: archive-*
           path: dist
           merge-multiple: true
       - name: Checksums

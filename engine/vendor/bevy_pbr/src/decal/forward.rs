@@ -93,6 +93,11 @@ pub struct ForwardDecalMaterialExt {
     /// Units are in meters.
     /// This has no effect if alpha mode is `Opaque`.
     pub depth_fade_factor: f32,
+    /// NVForever decal front fade: how far in front of the decal's plane (on the side its
+    /// normal faces) a surface may stand and still show the decal, which fades out towards
+    /// it. `None`: `depth_fade_factor`, as upstream (both sides alike). A body lying over a
+    /// ground decal stands in front of its plane, so a small value keeps the decal off it.
+    pub front_fade_factor: Option<f32>,
     /// Include this decal in the scene color behind refractive surfaces.
     pub before_transmission: bool,
 }
@@ -100,6 +105,8 @@ pub struct ForwardDecalMaterialExt {
 #[derive(Clone, Default, ShaderType)]
 pub struct ForwardDecalMaterialExtUniform {
     pub inv_depth_fade_factor: f32,
+    /// NVForever decal front fade ([`ForwardDecalMaterialExt::front_fade_factor`]).
+    pub inv_front_fade_factor: f32,
 }
 
 impl AsBindGroupShaderType<ForwardDecalMaterialExtUniform> for ForwardDecalMaterialExt {
@@ -109,6 +116,11 @@ impl AsBindGroupShaderType<ForwardDecalMaterialExtUniform> for ForwardDecalMater
     ) -> ForwardDecalMaterialExtUniform {
         ForwardDecalMaterialExtUniform {
             inv_depth_fade_factor: 1.0 / self.depth_fade_factor.max(0.001),
+            inv_front_fade_factor: 1.0
+                / self
+                    .front_fade_factor
+                    .unwrap_or(self.depth_fade_factor)
+                    .max(0.001),
         }
     }
 }
@@ -197,6 +209,7 @@ impl Default for ForwardDecalMaterialExt {
     fn default() -> Self {
         Self {
             depth_fade_factor: 8.0,
+            front_fade_factor: None,
             before_transmission: false,
         }
     }

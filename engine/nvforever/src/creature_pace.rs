@@ -402,6 +402,10 @@ fn give_speeds(
         let mut given = Vec::new();
         for (e, rig, mut lo, global) in &mut actors {
             let (id, base) = (FormId(rig.reference), FormId(rig.base));
+            // A corpse drawn again walks nowhere: paced if it comes back to life (#6602).
+            if game.is_dead(id) {
+                continue;
+            }
             let scale = global.affine().transform_vector3(Vec3::Z).length().max(0.01);
             let (paced, s) = first_pace(game, base, id, &rig.skeleton, scale, have_sim.then_some(world), &mut lo, default, &mut stats);
             if matches!(paced.kind, PaceKind::Creature { .. }) {

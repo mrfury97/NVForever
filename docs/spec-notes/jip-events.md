@@ -39,10 +39,13 @@ page below].
 - SetOnQuestStageEventHandler returns success 0/1. The others return nothing
   [documented: their pages].
 - **Lifetime.** SetOnRagdollEventHandler's registrations are flushed on every game
-  load, so they must be made again after a load [documented: SetOnRagdollEventHandler].
-  For the other events the pages say nothing [hypothesis: the same, as JIP keeps them in
-  memory only; NVForever clears every JIP registration on load and on return to the main
-  menu, matching the one documented case].
+  load, so they must be made again after a load [documented: GECK Wiki
+  SetOnRagdollEventHandler]. Registrations are not written to saves; for the other JIP
+  `SetOn*EventHandler` events, loaded-`SCPT` registrations carry across same-session
+  loads [hypothesis: mods commonly register JIP event handlers inside `GetGameRestarted`
+  blocks that run once per process session, so flushing them on a same-session load drops
+  active mod handlers; design: excludes lambdas, `CompileScript` handles, array filters,
+  and dynamic `0xFF` ref filters].
 
 ## 2. The events
 

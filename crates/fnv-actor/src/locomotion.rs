@@ -429,16 +429,23 @@ pub struct Choice {
 /// Choose a move from the velocity in the actor's axes (units/s) and the turn rate
 /// (radians/s, positive = left), among the moves `info` knows (actors.md §8.3).
 pub fn choose(info: impl Fn(Move) -> Option<ClipInfo>, v: [f32; 2], turn: f32) -> Choice {
-    let speed = v[0].hypot(v[1]);
+    choose_with_speed(info, v, v[0].hypot(v[1]), turn).0
+}
+
+/// Choose using the caller's `v[0].hypot(v[1])` and return the moving branch's direction
+/// so gait hysteresis can reuse it.
+pub fn choose_with_speed(
+    info: impl Fn(Move) -> Option<ClipInfo>, v: [f32; 2], speed: f32, turn: f32,
+) -> (Choice, Option<Dir>) {
     let stand = Choice { mv: Move::Idle, rate: 1.0 };
     if speed < STAND_SPEED {
         if turn.abs() > TURN_RATE {
             let mv = if turn > 0.0 { Move::TurnLeft } else { Move::TurnRight };
             if info(mv).is_some() {
-                return Choice { mv, rate: 1.0 };
+                return (Choice { mv, rate: 1.0 }, None);
             }
         }
-        return stand;
+        return (stand, None);
     }
     let dir = direction(v);
     let (walk, run) = (info(Move::moving(dir, false)), info(Move::moving(dir, true)));
@@ -448,9 +455,9 @@ pub fn choose(info: impl Fn(Move) -> Option<ClipInfo>, v: [f32; 2], turn: f32) -
         _ => false,
     };
     let mv = Move::moving(dir, fast);
-    let Some(c) = info(mv) else { return stand };
+    let Some(c) = info(mv) else { return (stand, Some(dir)) };
     let rate = if c.speed > 0.0 { (speed / c.speed).clamp(RATE_MIN, RATE_MAX) } else { 1.0 };
-    Choice { mv, rate }
+    (Choice { mv, rate }, Some(dir))
 }
 
 /// One clip in a [`Blend`]: its move, phase (0–1 of its cycle) and playback rate.
@@ -870,6 +877,48 @@ mod tests {
         assert_eq!(choose(only_walk, [0.0, 0.0], 1.0).mv, Move::Idle);
         assert_eq!(choose(only_walk, [0.0, 300.0], 0.0).mv, Move::Forward);
         assert_eq!(choose(only_walk, [0.0, -300.0], 0.0).mv, Move::Idle);
+    }
+
+    #[test]
+    fn precomputed_choice_keeps_direction_rate_bits_and_lookup_order() {
+        use std::cell::RefCell;
+
+        let v_cases = [
+            [0.0, -0.0], [-0.0, 0.0], [0.0, STAND_SPEED.next_down()], [0.0, STAND_SPEED],
+            [1.0, 1.0], [60.0, 60.0], [60.01, 60.0], [-60.01, 60.0],
+            [60.0, -60.0], [60.01, -60.0], [-60.0, -60.0], [-60.01, -60.0],
+            [f32::INFINITY, 0.0], [f32::NAN, 0.0],
+        ];
+        for v in v_cases {
+            for turn in [0.0, TURN_RATE, TURN_RATE.next_up(), -TURN_RATE.next_up(), f32::NAN] {
+                for missing in [false, true] {
+                    let speed = v[0].hypot(v[1]);
+                    let calls = RefCell::new(Vec::new());
+                    let lookup = |mv| {
+                        calls.borrow_mut().push(mv);
+                        if missing { None } else { info(mv) }
+                    };
+                    let (choice, dir) = choose_with_speed(lookup, v, speed, turn);
+                    let first = calls.take();
+                    let wrapped = choose(lookup, v, turn);
+                    assert_eq!(choice.mv, wrapped.mv);
+                    assert_eq!(choice.rate.to_bits(), wrapped.rate.to_bits());
+                    assert_eq!(first, calls.take());
+                    if speed < STAND_SPEED {
+                        assert_eq!(dir, None);
+                        let expected = (turn.abs() > TURN_RATE)
+                            .then_some(if turn > 0.0 { Move::TurnLeft } else { Move::TurnRight });
+                        assert!(first.into_iter().eq(expected));
+                    } else {
+                        let dir = dir.unwrap();
+                        assert_eq!(dir, direction(v));
+                        let (walk, run) = (Move::moving(dir, false), Move::moving(dir, true));
+                        assert_eq!(&first[..2], &[walk, run]);
+                        assert_eq!(first[2], if missing || speed.is_nan() || choice.mv == walk { walk } else { run });
+                    }
+                }
+            }
+        }
     }
 
     #[test]

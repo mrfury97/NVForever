@@ -279,7 +279,8 @@ impl Game<'_> {
     /// when it names nobody to shoot.
     pub fn package_weapon_use(&self, actor: FormId, package: FormId) -> Option<WeaponUse> {
         let def = self.package_def(&package).filter(|d| d.ty == PackageType::UseWeapon)?;
-        let linked = || self.world.placed.get(actor).and_then(|r| r.linked);
+        // SetLinkedReference's link first, as for the package's other targets (#7058).
+        let linked = || self.linked_ref(actor);
         let target = match def.target2.map(|t| t.kind) {
             Some(TargetKind::Reference(Some(r))) => r,
             Some(TargetKind::LinkedReference) => linked()?,
@@ -345,6 +346,14 @@ impl Game<'_> {
         }
     }
 
+    /// The actor is no longer where its weapon use wants it (put elsewhere, it walks to
+    /// its stand again, #7057): it holds its shots until it is there.
+    pub fn weapon_use_out_of_place(&mut self, actor: FormId) {
+        if let Some(w) = self.weapon_uses.get_mut(&actor) {
+            w.in_place = false;
+        }
+    }
+
     /// The fight took `actor`'s weapon use over this frame ([`WeaponUse::taken`]).
     pub fn weapon_use_taken(&mut self, actor: FormId) {
         if let Some(w) = self.weapon_uses.get_mut(&actor) {
@@ -402,6 +411,7 @@ pub fn use_weapon(g: &mut Game, ctx: &crate::functions::Ctx, a: &crate::function
     // The weapon in hand, when it carries one.
     let inventory = |g: &mut Game| g.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).map(|i| (weapon.is_some_and(|w| i.count(w) > 0), weapon.is_some_and(|w| i.equipped().contains(&w))));
     if let (Some(w), Some((true, false))) = (weapon, inventory(g)) {
+        g.itr_before_weapon_equip(actor, w, fnv_sim::inventory::Pick::ANY, false);
         let _ = g.world.equip(actor, w);
     }
     let use_ = WeaponUse::of_script(weapon, stand, target, shots, flag(4, true), flag(5, true), flag(6, false), flag(7, false), target_here);

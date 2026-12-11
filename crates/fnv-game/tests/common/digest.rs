@@ -51,7 +51,7 @@ pub fn data_lines(d: &GameData) -> Vec<String> {
         form_lists, repair_lists, menu_icons, actors, combat_styles, leveled_actors, form_script, edids, edid_of, form_flags, item_order, object_bounds, full_names,
         sigs, reputations, reputation_names, challenges, challenge_thresholds, challenge_defs, regions, magic_effects, effect_items, ingestibles, spell_types,
         spell_flags, race_spells, voices_without_default, armor_enchantments, enchantment_types, child_races, race_older, race_younger, faction_reactions,
-        faction_flags, faction_reputations, cells, owner_ranks, destructibles, weapon_skills, weapon_anim_types, furniture, idle_markers, idles, idle_children,
+        faction_flags, faction_reputations, cells, owner_ranks, destructibles, weapon_skills, weapon_anim_types, weapon_crit_effects, furniture, idle_markers, idles, idle_children,
         image_modifiers, station_flags, perks, actor_value_infos, recipes, camera_paths, camera_shots, recipe_categories, casinos, caravan_cards, caravan_decks,
         need_stages, water_effects, drink_waters, water_damage, radiation_markers, class_services, unit_by_key,
     );

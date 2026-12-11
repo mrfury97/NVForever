@@ -109,10 +109,14 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// 9.42–9.45 changelog features and Casino Rewards Fix 1.1 consumers were verified
 /// (#3179), promoted to 960 once the 9.50–9.60 changelog features, live
 /// `StewVal`/`StewieGetValue` settings, live `GetPipBoyMode`, and menu search-bar tile
-/// publication were verified (#3183), and promoted to 970 once the 9.65–9.70 changelog
+/// publication were verified (#3183), promoted to 970 once the 9.65–9.70 changelog
 /// features, `bPreventSwitchWhenEmptyingCategory`, and Barter Categories Icons' menu-open,
-/// menu-click, and key/button event paths were verified (#3184, ext-version.md §5.1);
-/// ttw_nvse stays at 1, as TTW only asks whether it is there. Higher versions (#3193)
+/// menu-click, and key/button event paths were verified (#3184), and promoted to 975 once
+/// the 9.71–9.75 features (`bRadiationCausesRadioStatic`, `bShowModNameInPerkDescriptions`
+/// live `StewVal`/`StewieGetValue` bindings, `bRememberWeaponAmmos`, `bRunningCostsAP`,
+/// `bBarterCheckActorBuySellFlags`, and modular `Tweaks\INIs`/`Tweaks\GameSettings` with
+/// explicit `NVForever.ini` override precedence) were verified (#3193, ext-version.md §5.1);
+/// ttw_nvse stays at 1, as TTW only asks whether it is there. Higher versions (980–1005)
 /// remain unpromoted until a gated feature requires and verifies them.
 ///
 /// The same holds for every other plugin whose functions the engine builds: a mod that
@@ -142,14 +146,24 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// functions are built, its menus are not, and a mod that finds it goes on to read its
 /// tiles), and the plugins whose registered name no page gives (ITR, One111, ppNVSE,
 /// vheyes-nvse and the smaller ones): ext-version.md §6.
-pub const PLUGINS: [(&str, f64); 19] = [
+pub const PLUGINS: [(&str, f64); 21] = [
     ("JIP NVSE Plugin", JIP_VERSION),
     ("JIP LN NVSE", JIP_VERSION),
+    // Legacy Lutana NVSE alias: Lutana NVSE was merged into JIP LN NVSE in v40.00
+    // (2017-03-21) [documented: JIP LN NVSE Nexus mod 58277 changelog, v40.00].
+    // [observed: JIP Selective-Fire.esm v1.21 (Nexus mod 49478), QUST JIPSFMain
+    // (0x01000ADE) stage 0 result script, read with fnvtool esm decode] checks
+    // `IsPluginInstalled "lutana_nvse"` before checking `GetLNVersion > 12`. What
+    // original FNV with standalone JIP LN NVSE and no `lutana_nvse.dll` returns is
+    // unobserved here [hypothesis]; reporting `1` / `19.0` alongside JIP LN is an
+    // explicit compatibility choice [design: any version above 12 passes the JIP
+    // Selective-Fire gate; 19 is NVForever's pick].
+    ("lutana_nvse", 19.0),
     ("ShowOffNVSE Plugin", 184.0),
     ("kNVSE", 37.0),
     ("JohnnyGuitarNVSE", 528.0),
     ("MCM Extensions", 1.0),
-    ("lStewieAl's Tweaks", 970.0),
+    ("lStewieAl's Tweaks", 975.0),
     ("ttw_nvse", 1.0),
     ("CUI", 120.0),
     ("hNVSE", 120.0),
@@ -167,6 +181,10 @@ pub const PLUGINS: [(&str, f64); 19] = [
     // "Engine Optimizations; version 100", "HighResLocalMaps; version 12" (#4491)].
     ("Engine Optimizations", 100.0),
     ("HighResLocalMaps", 12.0),
+    // `"Plugins+"` (registered name in `docs/spec-notes/ext-version.md` §2a;
+    // correspondence with `ppNVSE` is [hypothesis]). Reports `UNOBSERVED_VERSION`
+    // pending an original-game capture [design].
+    ("Plugins+", UNOBSERVED_VERSION),
 ];
 
 /// The version reported for a plugin the engine builds whose own number is neither

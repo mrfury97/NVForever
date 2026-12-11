@@ -42,6 +42,46 @@ records agree [observed: raw read of the ten masters, 2026-10-24]:
 | 30 | No Rotating To Head-track | 4 | the tumbleweeds, CG02Andy |
 | 31 | Invulnerable | 10 (DM 20, OWB 4) | Mr. House, Yes Man and his mainframe, House's securitrons, Festus, ARCHIMEDES, the Dead Money holograms |
 
+Is Ghost and Invulnerable are read off the creature's own record, not the actor template
+that supplies its Base Data; a template that is a leveled list is still followed, its
+pick standing for the actor (`GameData::own_flags_source_at_with`; #6518, corrected
+2026-12-07; before, the Base Data template supplied them, as it does Essential and
+Respawn). Of the creatures that take their Base Data from another creature (template
+flag Base Data set, `TPLT` naming a CREA, in the masters' last override: FalloutNV.esm
+253, Dead Money 47, Honest Hearts 11, Old World Blues 104, Lonesome Road 65), six differ
+from their template in one of the two flags, and in every one the creature has the flag
+and its template lacks it; none has a template with a flag the creature lacks
+[observed: `fnvtool esm decode` of every CREA and LVLC in the ten masters, reading ACBS
+flags, ACBS template flags and TPLT, 2026-12-08]:
+
+| Creature | Its own flags | Its Base Data template |
+|---|---|---|
+| `VHDYesMan`, `YesManMainframe` | Invulnerable | `VMQTopsYesMan`: neither |
+| `VHDSecuritronHouse` | Invulnerable | `VSecuritronMk1TEMPLATE`: neither |
+| `VLegateCampSecuritron` | Invulnerable | `VSecuritronMk2TEMPLATE`: neither |
+| `NVDLC01CrHologramVilla` | Is Ghost, Invulnerable | `NVDLC01CrHologramTemplateFriend`: Invulnerable only |
+| `NVDLC03CrX8CyberDogClassRoom` | Is Ghost | `NVDLC03CrCyberDogPolice10`: neither |
+
+Five more creatures differ from their template in these flags but do not take Base Data
+from it, so their own flags counted before this change too [observed: the same read]:
+`NVDLC01CrHologramStarletVilla`, `NVDLC03X8CrTurretTunnel`, `NVDLC03CrX8ProtectronTunnel`
+and `NVDLC03Muggy` have a flag their template lacks; `NVDLC03X8CrTurretLvl` lacks the
+Is Ghost its template has.
+
+A flag set on a record that the template would overrule would do nothing, so the
+records fit the creature's own flag counting [hypothesis from the table; #6518 quotes
+the GECK wiki's Category:Creatures as listing Is Ghost and Invulnerable among the flags
+Base Data does not include, a page the owner's export does not hold, so that sentence is
+not checked here; the export's Category:NPC sentence names the NPC flags only]. With the
+template's flags, Yes Man at the Legate's camp (`VHDYesMan`) could be killed in the
+crossfire, which stopped the Independent ending (player report on #6518).
+
+A spawn base that takes its Base Data from a leveled list (`VSpawnTier1BigHornerSmall75`
+and the like, dead-on-spawn.md §4.1) keeps the flags of the list's pick, as before: none
+of those bases has either flag itself, and the placeholder they may pick is Is Ghost
+[observed: the same read; hypothesis: the pick's flags count, the original is not
+checked].
+
 What this changes:
 
 - **Invulnerable** (`Game::is_immune`) now holds for the creatures above; before, the
@@ -49,7 +89,7 @@ What this changes:
 - **Is Ghost** is applied: the actor counts as SetGhost 1 from the start ("cannot be
   harmed … Projectiles pass through them … Enemies … will not go into combat or detect"
   [documented: GECK wiki SetGhost notes]): `Game::is_ghost` reads the flag from the
-  definition supplying the base data, so shots and blows pass through such creatures
+  creature's own record, so shots and blows pass through such creatures
   (`nvf_play::combat::ghosts`), they take no damage and enemies ignore them. SetGhost 0
   clears it for that reference [hypothesis: the script wins over the base flag];
   GetIsGhost reads both. The earlier note here said "Is Ghost" (then read off bit 28)

@@ -130,7 +130,16 @@ requires = [{id = "aaa", version = "2"}]"#,
         dev_override: Some(mods.join("new-mod")),
     };
     let dev = discover(&home, Some(&vfs), &opts).unwrap();
-    assert_eq!(resolve(&dev, &settings, &opts, &[], &[]).order, ["new-mod"]);
+    let with_dev = resolve(&dev, &settings, &opts, &[], &[]);
+    assert!(with_dev.order.iter().any(|id| id == "new-mod"));
+    assert_eq!(
+        with_dev
+            .order
+            .iter()
+            .filter(|id| *id != "new-mod")
+            .collect::<Vec<_>>(),
+        plan.order.iter().collect::<Vec<_>>()
+    );
 }
 
 #[test]

@@ -21,12 +21,16 @@ NVForever never writes into the game folder. Its settings, saves and logs live i
 Optional: NVIDIA DLSS upscaling on an RTX graphics card (Windows), with files downloaded
 from NVIDIA: see [docs/dlss.md](docs/dlss.md).
 
+Optional: the launcher's look, from its built-in themes to your own colours: see
+[docs/launcher-themes.md](docs/launcher-themes.md).
+
 ## Mods
 
 - **Mod Organizer 2:** add `nvforever.exe` to MO2's executables (the drop-down beside
   **Run**, then **<Edit…>**) and start it from there. It loads the plugins ticked in MO2,
   in MO2's order, and the game folder MO2 manages. See
   [docs/mod-organizer-2.md](docs/mod-organizer-2.md). `--mo2` only reads that instance.
+  Started from MO2, NVForever leaves out the launcher's own mods folder.
 - **Without a mod manager:** put the mod in the game's `Data` folder, then turn its plugin
   on in `Documents\My Games\NVForever\plugins.txt` with a `*` in front of its line. The
   order of the lines is the load order. NVForever keeps its own list, so the original
@@ -80,7 +84,10 @@ used. Reading another program's instance with `--mo2` stays read-only.
 You can still drop an archive onto the Mods page. **Quick Install** opens.
 OK uses the archive as it is. Manual lists the files, and `<data>` is the
 folder that becomes the mod. Nothing is copied until OK, and it is not copied
-into Data.
+into Data. The install runs in the background with a progress bar and a **Stop**
+button; the rest of the Mods page and Play wait until it ends. After an install, a copy of the archive (or of a single file installed by
+itself, such as a plugin) is kept in the launcher's `downloads` folder (the **Downloads**
+tab). **Saves** is a tab on the right of the Mods page.
 
 Script extenders (xNVSE, JIP LN, JohnnyGuitar and several smaller ones) are built into the
 engine: their script functions run without the plugin `.dll` files, which NVForever never

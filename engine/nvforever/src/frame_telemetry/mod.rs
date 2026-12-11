@@ -109,3 +109,6 @@ fn parse_id(raw: Option<&str>, field: &'static str) -> Result<Option<String>, Co
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod codemod_schedule_tests;

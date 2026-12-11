@@ -83,7 +83,14 @@ this item). Everything below that is not tagged otherwise is [hypothesis].
 - **Let go**: when the key comes up (dropped, it falls); Use throws it along the view at
   2500 kg·units/s over its mass, at most 600 units/s; it is dropped when it is more than
   90 units from where it is wanted (caught on something), when play stops (a menu, VATS,
-  furniture) or when its body is gone (its cell unloaded).
+  furniture) or when its body is gone (its cell unloaded). Also when the input holds are
+  cancelled (a device lost or rebound, whose key-up may never come), and a grip the
+  physics keeps with no grab of the player's behind it is let go at once [design, #6943].
+- **Passed by the player's rays**: the player's own shots and swings, the crosshair's
+  pick and the aimed-at name pass the held body, which is carried in front of the eye
+  [design, #6943: a player reported an invisible mole rat carcass at the view that named
+  itself in the crosshair and stopped every shot until a reload]. Others' shots still
+  strike it.
 - **Weight**: a body heavier than `fGrabMaxWeightWalking` is not picked up; while one
   heavier than `fGrabMaxWeightRunning` is held the player walks. The plugins set
   neither, so 100 kg and 25 kg are used; a plugin's GMST of that name is read instead.

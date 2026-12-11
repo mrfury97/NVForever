@@ -96,6 +96,14 @@ impl Plugin for DifficultyPlugin {
             },
             ChoiceList { names: |_| names(), chosen: |_| level().name().to_string(), pick: |_, n| take_level(n), save: |_| level().name().to_string(), load: |_, t| take_level(t), ask_keep: false },
         );
+        // While the lobby's lock is on, the player's own rows show it and change nothing. The
+        // exception is the host's own three Custom rows while the lock is Custom: they are the
+        // numbers it sends, so the host can still change them (they show while its own level is
+        // Custom).
+        crate::settings::set_disabled_status(app, "difficulty", |w| lock_of(w, false));
+        for key in ["difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp"] {
+            crate::settings::set_disabled_status(app, key, |w| lock_of(w, true));
+        }
         // In a game, the note names the load order's own multipliers (module notes).
         crate::settings::set_note_now(app, "difficulty", levels_note_now);
         // Custom's three, shown only while it is chosen (nvf-settings-layout SHOWN_WITH).
@@ -130,6 +138,18 @@ impl Plugin for DifficultyPlugin {
             ),
         );
     }
+}
+
+/// Why the player's own difficulty rows cannot be changed while the lobby's lock is on.
+const LOCKED: &str = "The lobby's difficulty lock is on.";
+
+/// The disabled status of a difficulty row under the lobby's lock: the lock's own words, but
+/// not for the host's three Custom rows (`custom_numbers`) while the lock is Custom.
+fn lock_of(w: &World, custom_numbers: bool) -> Option<&'static str> {
+    let l = w.get_resource::<crate::lobby_settings::LobbySettings>()?;
+    let (level, _) = l.difficulty_lock()?;
+    let hosts_numbers = custom_numbers && level == fnv_game::difficulty::Difficulty::Custom && l.host().is_none();
+    (!hosts_numbers).then_some(LOCKED)
 }
 
 /// The Difficulty row's note: every level's multipliers, as the original's masters give them
@@ -183,12 +203,13 @@ fn take_level(text: &str) -> bool {
 /// What [`sync`] does with the running game's level and Custom multipliers: a script's
 /// request becomes the chosen level first (`Some` of it, to log), then the chosen level and
 /// multipliers are handed over when they differ (`Some` of the game's line).
-fn hand_over(game: &mut fnv_game::Game) -> (Option<Difficulty>, Option<String>) {
+fn hand_over(game: &mut fnv_game::Game, lock: Option<(Difficulty, CustomDifficulty)>) -> (Option<Difficulty>, Option<String>) {
     let asked = game.difficulty_request.take();
     if let Some(d) = asked {
         set_level(d);
     }
-    let (d, c) = (level(), custom());
+    // The host's lock in a co-op session beats the player's own choice (kept as it was).
+    let (d, c) = lock.unwrap_or_else(|| (level(), custom()));
     let line = (game.difficulty != d || game.difficulty_custom != c).then(|| {
         game.set_custom_difficulty(c);
         game.set_difficulty(d)
@@ -198,13 +219,21 @@ fn hand_over(game: &mut fnv_game::Game) -> (Option<Difficulty>, Option<String>) 
 
 /// Hand the chosen level to the game when they differ, and log the change; a script's
 /// level is kept as the chosen one (module notes).
-fn sync(mut script: Option<ResMut<ScriptState>>) {
+fn sync(mut script: Option<ResMut<ScriptState>>, lobby: Option<Res<crate::lobby_settings::LobbySettings>>, mut told: Local<bool>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
-    let (asked, line) = hand_over(&mut rt.game);
+    let lock = lobby.as_deref().and_then(|l| l.difficulty_lock());
+    let (asked, line) = hand_over(&mut rt.game, lock);
+    // The level the game starts playing at, once (a change is logged below).
+    if !std::mem::replace(&mut *told, true) {
+        info!("difficulty: playing at {} ({})", rt.game.difficulty.name(), rt.game.difficulty.code());
+    }
     if let Some(d) = asked {
         info!("difficulty: a script chose {} ({}); kept as the chosen level", d.name(), d.code());
     }
     if let Some(line) = line {
+        if lock.is_some() {
+            info!("difficulty: locked by the lobby ({})", rt.game.difficulty.name());
+        }
         info!("{line}");
     }
 }
@@ -212,6 +241,28 @@ fn sync(mut script: Option<ResMut<ScriptState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lobby's lock greys the player's own rows, but the host keeps its three Custom rows
+    /// while the lock is Custom (they are what it sends); a guest's stay greyed.
+    #[test]
+    fn the_host_keeps_its_custom_rows_while_the_lock_is_custom() {
+        let mut world = World::new();
+        let mut l = crate::lobby_settings::LobbySettings::default();
+        l.set_session(true);
+        assert!(l.set_own("difficulty-lock", "Hard"));
+        world.insert_resource(l.clone());
+        assert_eq!(lock_of(&world, false), Some(LOCKED));
+        assert_eq!(lock_of(&world, true), Some(LOCKED), "a level lock: the Custom rows are greyed too");
+        assert!(l.set_own("difficulty-lock", "Custom"));
+        world.insert_resource(l.clone());
+        assert_eq!(lock_of(&world, false), Some(LOCKED), "the level row is the lock's");
+        assert_eq!(lock_of(&world, true), None, "the host's own numbers stay editable");
+        l.set_host(Some(vec![("difficulty-lock".into(), "Custom".into()), (crate::lobby_settings::CUSTOM_KEY.into(), "1,1,1".into())]));
+        world.insert_resource(l);
+        assert_eq!(lock_of(&world, true), Some(LOCKED), "a guest's are greyed");
+        world.insert_resource(crate::lobby_settings::LobbySettings::default());
+        assert_eq!(lock_of(&world, false), None, "no session, no lock");
+    }
 
     #[test]
     fn the_sliders_reach_50_to_300_percent_in_fives() {

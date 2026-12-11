@@ -490,6 +490,9 @@ pub enum PackageCheck {
     /// The actor found no way to the package's location a short while ago
     /// ([`crate::game::Game::block_package`]).
     Unreachable,
+    /// A Dialogue package whose conversation is over, while its conditions still pass
+    /// ([`crate::game::Game::let_go_talked_package`]).
+    Talked,
     ConditionsFail,
 }
 

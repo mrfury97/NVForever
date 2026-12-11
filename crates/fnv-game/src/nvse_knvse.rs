@@ -123,6 +123,15 @@ pub struct SequenceInfo {
     pub text_keys: Vec<(f64, String)>,
 }
 
+/// [design] The first-person arm's device clip is posed by the engine's Pip-Boy
+/// state machine. Keep its visible pose and a script seek on that same clip.
+#[derive(Debug)]
+pub(crate) struct PipBoySequence {
+    pub(crate) path: String,
+    pub(crate) time: f64,
+    seek: Option<f32>,
+}
+
 /// What scripts asked of the actors' animations this session (second slice).
 #[derive(Debug, Default)]
 pub struct KnvseState {
@@ -151,6 +160,7 @@ pub struct KnvseState {
     /// SetAnimCurrentTime calls waiting for the next frame: (actor, path, time).
     pub pending_times: Vec<(FormId, String, f64)>,
     pub pending_sequence_times: Vec<(FormId, bool, String, f64)>,
+    pub(crate) pipboy_sequence: Option<PipBoySequence>,
 }
 
 impl Game<'_> {
@@ -171,6 +181,23 @@ impl Game<'_> {
     /// pose clock. Retained frame configuration is not a new animation frame.
     pub fn first_person_menu_animation_time(&self) -> f64 {
         self.knvse.first_person_menu_seconds
+    }
+
+    /// Publish the sampled arm pose. A seek is owned by this held opening and
+    /// expires when lowering starts or the view switches to another clip.
+    pub fn publish_pipboy_sequence(&mut self, pose: Option<(&str, f32, bool)>) {
+        self.knvse.pipboy_sequence = pose.map(|(path, time, held)| {
+            let path = key(path);
+            let seek = self.knvse.pipboy_sequence.as_ref()
+                .filter(|previous| held && previous.path == path)
+                .and_then(|previous| previous.seek);
+            PipBoySequence { path, time: f64::from(time), seek }
+        });
+    }
+
+    pub fn pipboy_sequence_seek(&self) -> Option<(&str, f32)> {
+        let sequence = self.knvse.pipboy_sequence.as_ref()?;
+        Some((sequence.path.as_str(), sequence.seek?))
     }
 
     /// The engine tells what a sequence file's controller sequence holds (its name,
@@ -214,6 +241,13 @@ impl Game<'_> {
                         last_clock: clock,
                     },
                 );
+            } else if actor == FormId::PLAYER_REF && first {
+                let time = time as f32;
+                if let Some(pose) = self.knvse.pipboy_sequence.as_mut()
+                    .filter(|pose| pose.path == path && time.is_finite())
+                {
+                    pose.seek = Some(time);
+                }
             }
             if let Some(paused) = self.anim_paths.sequence_resume.get_mut(&(actor,first,path)) { paused.0 = time; }
         }

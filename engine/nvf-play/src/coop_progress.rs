@@ -15,7 +15,12 @@
 //! - **A save by anyone saves everyone** (anti-exploit: nobody keeps a save the others
 //!   lack). A save this game makes is announced ([`Shared::Save`] out), and a save
 //!   another player made is followed: this game saves the same kind as soon as saving is
-//!   allowed (`save::not_now`). A followed save is not announced again, and an autosave
+//!   allowed (`save::not_now`). A burst of quicksaves is merged: a quicksave is followed
+//!   at most once in [`FOLLOW_WINDOW`] seconds of real time, and the one heard last is
+//!   written when the window ends, or at once when this game's character changed since
+//!   the last followed one (items moved, level up: so the save everyone falls back to
+//!   never lacks what this player did), or when the game quits or loads. Every other
+//!   kind is followed at once. A followed save is not announced again, and an autosave
 //!   (or system save) within [`AUTO_QUIET`] seconds of the last shared save is not
 //!   announced either, so a trip that autosaves in every game does not set off rounds of
 //!   saves. A guest's save is still its own game where it left it, with the character as
@@ -49,6 +54,16 @@ use std::path::{Path, PathBuf};
 /// An autosave or system save this soon (seconds) after the last shared save is not
 /// announced.
 pub const AUTO_QUIET: f64 = 20.0;
+/// A quicksave another player made is followed at most once in this many seconds of
+/// real time (the latest one heard, kept until the window ends or the game quits,
+/// never dropped) [design]: a host that
+/// quicksaves every few seconds made a guest write a whole save, and hitch, each time.
+/// 10 s is above the median 7 s gap between quicksaves of a busy session (issue #6211),
+/// so a burst costs one save a window, and the shared save the others fall back to
+/// (everyone down) is at most this far behind.
+pub const FOLLOW_WINDOW: f64 = 10.0;
+/// While a quicksave waits, the character is looked at this often (seconds) [design].
+pub const CHANGE_POLL: f64 = 0.5;
 /// Everyone must stay down this long before the host reloads (a revive in flight).
 pub const DOWN_HOLD: f64 = 3.0;
 /// The host loads this long after telling the guests to.
@@ -355,6 +370,10 @@ pub struct SharedSaves {
     pub waiting: Vec<SaveKind>,
     /// Saves asked for because another player saved: not announced when written.
     following: Vec<PathBuf>,
+    /// When this game last asked for followed saves ([`FOLLOW_WINDOW`]).
+    followed_at: Option<f64>,
+    followed_print: u64,
+    polled_at: f64,
     /// The last shared save, and when it was written (seconds).
     pub last: Option<PathBuf>,
     last_at: Option<f64>,
@@ -372,9 +391,38 @@ impl SharedSaves {
     /// Another player saved `kind`: this game saves it too (once, however often heard
     /// before it could).
     pub fn heard_save(&mut self, kind: SaveKind) {
-        if !self.waiting.contains(&kind) {
-            self.waiting.push(kind);
+        // Heard again: it is the latest, and the one kept.
+        self.waiting.retain(|k| *k != kind);
+        self.waiting.push(kind);
+    }
+
+    /// The saves to ask of the save system now, at `now` (real seconds). A quicksave
+    /// inside the [`FOLLOW_WINDOW`] after the last followed one waits (merged), unless
+    /// `flush` (the game quits or loads) or the character changed since then (`print`,
+    /// asked at most every [`CHANGE_POLL`] seconds); every other kind goes at once.
+    pub fn due(&mut self, now: f64, flush: bool, mut print: impl FnMut() -> u64) -> Vec<SaveKind> {
+        if self.waiting.is_empty() {
+            return Vec::new();
         }
+        let mut hold = !flush && self.waiting.contains(&SaveKind::Quick) && self.followed_at.is_some_and(|t| now - t < FOLLOW_WINDOW);
+        if hold && now - self.polled_at >= CHANGE_POLL {
+            self.polled_at = now;
+            hold = print() == self.followed_print;
+        }
+        let (kept, due): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|k| hold && *k == SaveKind::Quick);
+        self.waiting = kept;
+        if due.contains(&SaveKind::Quick) {
+            self.followed_at = Some(now);
+            self.followed_print = print();
+        }
+        due
+    }
+
+    /// The game is about to load a save: a held save of a kind for which `loading` is true
+    /// is dropped, not flushed (the load reads that very file, and flushing would write this
+    /// game's own state into it first).
+    pub fn forget_loading(&mut self, loading: impl Fn(SaveKind) -> bool) {
+        self.waiting.retain(|k| !loading(*k));
     }
 
     /// A followed save was asked for, to be written at `path`.
@@ -487,7 +535,7 @@ impl Plugin for CoopProgressPlugin {
     fn build(&self, app: &mut App) {
         let mut p = CoopProgress::default();
         p.saves.last = std::env::var_os(SHARED_ENV).map(PathBuf::from).filter(|p| p.exists());
-        app.insert_resource(p).add_systems(Update, (quest_sync_asks, take_inbox, joint_question, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view).chain().in_set(crate::PlaySet::Ui)).add_systems(Update, follow_saves.after(crate::PlaySet::Ui));
+        app.insert_resource(p).add_systems(Update, (quest_sync_asks, take_inbox, joint_question, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view).chain().in_set(crate::PlaySet::Ui)).add_systems(Update, follow_saves.after(crate::PlaySet::Ui)).add_systems(Last, follow_on_exit.before(crate::save::flush_on_exit));
     }
 }
 
@@ -825,7 +873,7 @@ pub const JOINT_ENV: &str = "NVF_COOP_JOINT";
 /// with the character (`QuestSync::on`): a character that answered is not asked again, and
 /// the lobby's toggle ([`quest_sync_asks`]) changes it at any time. A host or a solo game
 /// forgets this run's answer.
-fn joint_question(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>) {
+fn joint_question(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, lobby: Option<Res<crate::lobby_settings::LobbySettings>>, mut commands: Commands) {
     let mut script = script;
     let mut rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
     if p.role != Role::Guest {
@@ -863,6 +911,7 @@ fn joint_question(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState
     }
     if let Some(yes) = p.joint_answer.take() {
         info!("co-op: share quest progress: {}", if yes { "yes" } else { "no" });
+        remember_answer(&mut commands, yes);
         p.joint_on = Some(yes);
         p.joint_restored = false;
         p.joint_ask = false;
@@ -884,10 +933,27 @@ fn joint_question(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState
     if p.joint_on.is_some() {
         return;
     }
+    // The answer given before (the Lobby menu's "Share quest progress with the host") is
+    // this character's answer to the question, so it is not asked again.
+    if !p.syncing && p.my_id.is_some() && rt.is_some() {
+        if let Some(on) = lobby.as_deref().filter(|l| l.is_set("quest-sync")).map(|l| l.own_on("quest-sync")) {
+            info!("co-op: share quest progress: {} (the lobby settings)", if on { "yes" } else { "no" });
+            p.joint_ask = false;
+            p.joint_answer = Some(on);
+            return;
+        }
+    }
     if !p.joint_ask && !p.syncing && p.my_id.is_some() {
         info!("co-op: asking whether to share quest progress this session");
         p.joint_ask = true;
     }
+}
+
+/// Keep a guest's answer for its next lobby (`crate::lobby_settings`, `quest-sync`).
+fn remember_answer(commands: &mut Commands, yes: bool) {
+    commands.queue(move |world: &mut World| {
+        crate::lobby_settings::set_text(world, "quest-sync", if yes { "1" } else { "0" });
+    });
 }
 
 /// A guest, once its choice is known: say once whether quest sync is on with this host, and
@@ -922,7 +988,7 @@ fn joint_notice(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>
 /// The lobby's Quest Sync toggle and Questlines menu (`crate::lobby`): kept on this
 /// guest's character (docs/design/coop-quest-sync.md §1), from where [`joint_question`] and
 /// [`rewards`] take them.
-fn quest_sync_asks(mut asks: MessageReader<crate::lobby::LobbyRequest>, p: Res<CoopProgress>, script: Option<ResMut<ScriptState>>) {
+fn quest_sync_asks(mut asks: MessageReader<crate::lobby::LobbyRequest>, p: Res<CoopProgress>, script: Option<ResMut<ScriptState>>, mut commands: Commands) {
     let mut script = script;
     for ask in asks.read() {
         let (on, line) = match ask {
@@ -941,6 +1007,7 @@ fn quest_sync_asks(mut asks: MessageReader<crate::lobby::LobbyRequest>, p: Res<C
         if let Some(on) = on {
             info!("co-op: quest progression sync {} (the lobby)", if on { "on" } else { "off" });
             sync.on = Some(on);
+            remember_answer(&mut commands, on);
         }
         if let Some((i, out)) = line {
             sync.set_sat_out(i, out);
@@ -1136,6 +1203,27 @@ fn announce_saves(mut p: ResMut<CoopProgress>, mut done: MessageReader<SaveDone>
 
 /// Saves another player made, written here as soon as saving is allowed.
 fn follow_saves(world: &mut World) {
+    follow(world, false);
+}
+
+/// The game quits or loads: the saves still held by the window are written now, before
+/// the writer threads are waited for (`save::flush_on_exit`).
+fn follow_on_exit(world: &mut World) {
+    let quitting = !world.resource::<Messages<AppExit>>().is_empty();
+    let loads: Vec<PathBuf> = world.resource::<Messages<LoadRequest>>().iter_current_update_messages().map(|l| l.path.clone()).collect();
+    if !quitting && loads.is_empty() {
+        return;
+    }
+    // A held save that is the very file being loaded is not written: it would put this
+    // game's state into the save about to be read.
+    if !quitting && world.contains_resource::<CoopProgress>() && world.contains_resource::<SaveConfig>() {
+        let cfg = world.resource::<SaveConfig>().clone();
+        world.resource_mut::<CoopProgress>().saves.forget_loading(|k| cfg.path_of(&follow_request(k, &cfg).name).is_ok_and(|p| loads.contains(&p)));
+    }
+    follow(world, true);
+}
+
+fn follow(world: &mut World, flush: bool) {
     if world.get_resource::<CoopProgress>().is_none_or(|p| p.saves.waiting.is_empty()) || world.contains_resource::<crate::save::PendingEngine>() {
         return;
     }
@@ -1143,18 +1231,39 @@ fn follow_saves(world: &mut World) {
         return;
     }
     let cfg = world.resource::<SaveConfig>().clone();
-    let kinds = std::mem::take(&mut world.resource_mut::<CoopProgress>().saves.waiting);
+    // Real time: the game's own clock stands still while every player is in a menu.
+    let now = world.get_resource::<Time<Real>>().map_or(f64::MAX, |t| t.elapsed_secs_f64());
+    let mut saves = std::mem::take(&mut world.resource_mut::<CoopProgress>().saves);
+    let kinds = saves.due(now, flush, || character_print(world));
+    world.resource_mut::<CoopProgress>().saves = saves;
     for kind in kinds {
         let r = follow_request(kind, &cfg);
         match cfg.path_of(&r.name) {
             Ok(path) => {
                 info!("save: a co-op save: {:?} because another player saved", r.name);
                 world.resource_mut::<CoopProgress>().saves.following(path);
-                world.write_message(r);
+                if flush {
+                    if let Err(e) = crate::save::save_now_for_exit(world, &r) {
+                        warn!("save: a co-op save cannot be made: {e}");
+                    }
+                } else {
+                    world.write_message(r);
+                }
             }
             Err(e) => warn!("save: a co-op save cannot be made: {e}"),
         }
     }
+}
+
+/// A fingerprint of this player's character (inventory, level, XP): what a followed save
+/// carries over, so a change in it must not wait ([`SharedSaves::due`]).
+fn character_print(world: &World) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(rt) = world.get_resource::<ScriptState>().and_then(|s| s.rt.as_ref()) else { return 0 };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", rt.game.world.peek(FormId::PLAYER_REF).map(|a| &a.inventory)).hash(&mut h);
+    (rt.game.player.level, rt.game.player.xp.to_bits()).hash(&mut h);
+    h.finish()
 }
 
 /// What the host's corner says while a story NPC waits for the other players
@@ -1328,6 +1437,98 @@ mod tests {
         assert_eq!(s.last, Some(path("quick.nvs")));
         // The same slot written again by this player's own hand: told.
         assert_eq!(s.saved(&path("quick.nvs"), false, 101.0), Announce::Tell);
+    }
+
+    #[test]
+    fn a_burst_of_host_saves_is_followed_once_a_window_and_the_last_is_kept() {
+        let mut s = SharedSaves::default();
+        // The first one is followed at once.
+        s.heard_save(SaveKind::Quick);
+        assert_eq!(s.due(0.0, false, || 1), [SaveKind::Quick]);
+        // A host quicksaving every second: nothing inside the window.
+        for t in 1..10 {
+            s.heard_save(SaveKind::Quick);
+            assert!(s.due(t as f64, false, || 1).is_empty(), "t={t}");
+        }
+        assert_eq!(s.waiting, [SaveKind::Quick], "merged into one");
+        // The window ends: one save for the whole burst, and the next burst waits again.
+        assert_eq!(s.due(FOLLOW_WINDOW, false, || 1), [SaveKind::Quick]);
+        s.heard_save(SaveKind::Quick);
+        assert!(s.due(FOLLOW_WINDOW + 0.5, false, || 1).is_empty());
+        assert_eq!(s.due(2.0 * FOLLOW_WINDOW, false, || 1), [SaveKind::Quick], "the last one is always followed");
+        assert!(s.waiting.is_empty());
+    }
+
+    #[test]
+    fn only_quicksaves_wait_and_the_others_are_followed_at_once() {
+        let mut s = SharedSaves::default();
+        s.heard_save(SaveKind::Quick);
+        assert_eq!(s.due(0.0, false, || 1).len(), 1);
+        s.heard_save(SaveKind::Quick);
+        s.heard_save(SaveKind::Manual);
+        assert_eq!(s.due(1.0, false, || 1), [SaveKind::Manual]);
+        assert_eq!(s.waiting, [SaveKind::Quick]);
+    }
+
+    #[test]
+    fn a_held_save_is_written_when_the_game_quits_or_loads() {
+        let mut s = SharedSaves::default();
+        s.heard_save(SaveKind::Quick);
+        s.due(0.0, false, || 1);
+        s.heard_save(SaveKind::Quick);
+        assert!(s.due(4.0, false, || 1).is_empty());
+        assert_eq!(s.due(4.1, true, || 1), [SaveKind::Quick], "flush ignores the window");
+        assert!(s.waiting.is_empty());
+    }
+
+    #[test]
+    fn a_held_quicksave_is_not_written_over_the_save_being_loaded() {
+        // The guest presses QuickLoad within the window of a host quicksave: the held
+        // quicksave must not be flushed into the very file being loaded.
+        let mut s = SharedSaves::default();
+        s.heard_save(SaveKind::Quick);
+        s.due(0.0, false, || 1);
+        s.heard_save(SaveKind::Quick);
+        s.heard_save(SaveKind::Manual);
+        s.forget_loading(|k| k == SaveKind::Quick);
+        assert_eq!(s.due(4.0, true, || 1), [SaveKind::Manual], "only the quicksave is dropped");
+        assert!(s.waiting.is_empty());
+        // Loading some other save still flushes the held quicksave.
+        s.heard_save(SaveKind::Quick);
+        s.forget_loading(|k| k == SaveKind::Auto);
+        assert_eq!(s.due(4.1, true, || 1), [SaveKind::Quick]);
+    }
+
+    #[test]
+    fn a_changed_character_does_not_wait_for_the_window() {
+        // A guest that moved items since the last followed save: the save everyone falls
+        // back to after a wipe must have them.
+        let mut s = SharedSaves::default();
+        s.heard_save(SaveKind::Quick);
+        s.due(0.0, false, || 1);
+        s.heard_save(SaveKind::Quick);
+        assert!(s.due(1.0, false, || 1).is_empty(), "same character: waits");
+        assert_eq!(s.due(2.0, false, || 2), [SaveKind::Quick], "changed: followed at once");
+        // Looked at only every CHANGE_POLL seconds, not every frame.
+        s.heard_save(SaveKind::Quick);
+        let mut looks = 0;
+        for i in 0..20 {
+            s.due(2.0 + 0.01 * i as f64, false, || {
+                looks += 1;
+                2
+            });
+        }
+        assert!(looks <= 2, "looks={looks}");
+    }
+
+    #[test]
+    fn a_save_not_asked_for_yet_stays_waiting() {
+        // `follow` asks `due` only when `save::not_now` allows: until then nothing is lost.
+        let mut s = SharedSaves::default();
+        s.heard_save(SaveKind::Quick);
+        s.heard_save(SaveKind::Manual);
+        assert_eq!(s.waiting.len(), 2);
+        assert_eq!(s.due(100.0, false, || 1).len(), 2);
     }
 
     #[test]

@@ -227,8 +227,8 @@ fn counts(d: &GameData) {
     let player: Vec<_> = d.infos.values().filter(|i| i.info_type == topic_type::TOPIC && !i.choices.is_empty()).collect();
     let dead = |lines: &dyn Fn(FormId) -> Vec<FormId>| player.iter().filter(|i| i.choices.iter().all(|&c| lines(c).is_empty())).count();
     assert_eq!((player.len(), dead(&|t| d.lines_by_priority(t)), dead(&|t| d.lines_tried(t))), (7_325, 257, 7));
-    // Red Lucy's "What's this place?" has no line of its own and shares the answer of
-    // the topic of the same name.
+    // One of Red Lucy's player topics (Topic047) has no line of its own and shares the
+    // answer of the topic with the same prompt (Topic004).
     let lucy = d.by_edid("VMS38VMS38RedLucyTopic047").unwrap();
     assert_eq!((d.lines_by_priority(lucy), d.lines_tried(lucy)), (vec![], vec![FormId(0x0013_4FC1)]));
     assert_eq!(d.infos[&FormId(0x0013_4FC1)].topic, d.by_edid("VMS38VMS38RedLucyTopic004"));
@@ -250,7 +250,7 @@ fn counts(d: &GameData) {
     assert!(d.lines_tried(any).is_empty());
     let ma = |n: &str| d.by_edid(&format!("VMS22MichaelAngeloTopic{n}")).unwrap();
     assert_eq!(d.linked_from[&greeting], vec![ma("003"), ma("004")]);
-    // Michael Angelo's "Thank you for the offer…" lists 035, 042 and 004; the lines of
+    // Michael Angelo's line INFO 00113C4E lists 035, 042 and 004 as choices; the lines of
     // 031, 032 and 033 name it in their Link From.
     assert_eq!(d.infos[&FormId(0x0011_3C4E)].choices, vec![ma("035"), ma("042"), ma("004")]);
     assert!(["031", "032", "033"].iter().all(|n| d.linked_from[&ma("034")].contains(&ma(n))));

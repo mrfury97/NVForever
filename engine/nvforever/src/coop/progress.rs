@@ -162,7 +162,7 @@ fn host_quest_notices(def: Option<&fnv_game::quest::QuestDef>, old: Option<&Host
         };
         let text = def.objectives.get(i).and_then(|o| o.text.as_deref()).map(str::trim).unwrap_or("");
         if tell && !text.is_empty() {
-            objectives.push(Objective { quest: n.quest.0, text: text.to_string(), completed: done });
+            objectives.push(Objective { quest: n.quest.0, index: *i, text: text.to_string(), completed: done });
         }
     }
     if !objectives.is_empty() {
@@ -290,7 +290,9 @@ pub(super) fn progress(
             // The host's quest messages, once this game's scripts are there to name them.
             if let Some(told) = coop.progress.quest_untold.take() {
                 let new = coop.progress.host_quest.as_ref();
-                for n in host_quest_notices(new.and_then(|n| g.data.quests.get(&n.quest)), told.as_ref(), new) {
+                let notices = host_quest_notices(new.and_then(|n| g.data.quests.get(&n.quest)), told.as_ref(), new);
+                // Not what the story's lines showed already (`story::untold`).
+                for n in super::story::untold(&mut coop.story.told, new.map_or(0, |n| n.quest.0), notices) {
                     info!("co-op: the host's quest: {}", nvf_play::quest_messages::describe(&n));
                     if let Some(l) = quest_lines.as_deref_mut() {
                         l.push(n);

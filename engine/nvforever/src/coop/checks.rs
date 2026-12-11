@@ -134,8 +134,12 @@ pub struct Weapon {
     pub melee: bool,
     /// Melee: its reach multiplier (×[`MELEE_REACH`]).
     pub reach: f32,
-    /// A gun's maximum range (units); 0 for none given.
+    /// A gun's Max Range (units), the distance the AI fights from; 0 for none given. It
+    /// does not bound a shot.
     pub range: f32,
+    /// How far its projectile flies (units), which is what bounds a shot; 0 for none
+    /// given.
+    pub projectile_range: f32,
     /// Its base damage per shot or swing.
     pub damage: f32,
     /// Projectiles per shot (at least 1).
@@ -194,10 +198,15 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
     let weapon = (h.weapon != 0).then(|| w.weapon(h.weapon)).flatten();
     let reach = match weapon {
         Some(wp) if wp.melee => MELEE_REACH * wp.reach.max(1.0) + MELEE_LUNGE,
-        Some(wp) if wp.range > 0.0 => wp.range.min(HIT_RANGE_MAX),
+        // A gun fires out to its projectile's range, not its Max Range (the engine's own
+        // NPC gun code does the same); with neither in the data, the area-wide cap [design].
+        Some(wp) => {
+            let flies = wp.projectile_range.max(wp.range);
+            if flies > 0.0 { flies.min(HIT_RANGE_MAX) } else { HIT_RANGE_MAX }
+        }
         // No weapon, or one the load order has but this world cannot resolve: the
         // unarmed reach [design].
-        _ => MELEE_REACH + MELEE_LUNGE,
+        None => MELEE_REACH + MELEE_LUNGE,
     };
     if dist(g.feet, t.pos) > reach + SLACK {
         return Err(why::HIT_RANGE);
@@ -468,7 +477,8 @@ impl HostWorld for SimWorld<'_> {
         let wp = c.forms.weapons.get(&fnv_sim::FormId(form))?;
         let melee = matches!(wp.anim_type.as_deref().and_then(fnv_actor::weapon::AnimType::from_name), Some(fnv_actor::weapon::AnimType::HandToHand | fnv_actor::weapon::AnimType::Melee1 | fnv_actor::weapon::AnimType::Melee2));
         let reach = if melee { wp.reach * c.rules.combat_distance.max(MELEE_REACH) / MELEE_REACH } else { wp.reach };
-        Some(Weapon { melee, reach, range: wp.max_range, damage: wp.base_damage as f32, projectiles: wp.projectile_count.max(1) as f32, crit_mult: wp.crit_mult.max(1.0), limb_mult: wp.limb_dmg_mult })
+        let projectile_range = if melee { 0.0 } else { crate::npc_combat::gun_reach_of(c, fnv_sim::FormId(form), wp, 1.0).projectile.unwrap_or(0.0) };
+        Some(Weapon { melee, reach, range: wp.max_range, projectile_range, damage: wp.base_damage as f32, projectiles: wp.projectile_count.max(1) as f32, crit_mult: wp.crit_mult.max(1.0), limb_mult: wp.limb_dmg_mult })
     }
 }
 
@@ -518,8 +528,8 @@ mod tests {
         w.things.insert(DROP, Thing { player_drop: true, ..thing(ThingKind::Item, [100.0, 0.0, 0.0]) });
         w.things.insert(BED, thing(ThingKind::Furniture, [100.0, 0.0, 0.0]));
         w.things.insert(CAN, thing(ThingKind::Item, [100.0, 0.0, 0.0]));
-        w.weapons.insert(PISTOL, Weapon { melee: false, reach: 1.0, range: 4000.0, damage: 20.0, projectiles: 1.0, crit_mult: 2.0, limb_mult: 2.0 });
-        w.weapons.insert(KNIFE, Weapon { melee: true, reach: 1.0, range: 0.0, damage: 10.0, projectiles: 1.0, crit_mult: 1.0, limb_mult: 1.0 });
+        w.weapons.insert(PISTOL, Weapon { melee: false, reach: 1.0, range: 700.0, projectile_range: 5000.0, damage: 20.0, projectiles: 1.0, crit_mult: 2.0, limb_mult: 2.0 });
+        w.weapons.insert(KNIFE, Weapon { melee: true, reach: 1.0, range: 0.0, projectile_range: 0.0, damage: 10.0, projectiles: 1.0, crit_mult: 1.0, limb_mult: 1.0 });
         w
     }
 
@@ -608,9 +618,24 @@ mod tests {
         assert_eq!(hit(&w, &guest(), &shot(NPC, KNIFE, 10.0)), Err(why::HIT_RANGE));
         // Unarmed, from far off.
         assert_eq!(hit(&w, &guest(), &shot(NPC, 0, 10.0)), Err(why::HIT_RANGE));
-        // The pistol's range is 4000.
-        let g = Guest { feet: [-5000.0, 0.0, 0.0], ..guest() };
+        // The pistol's projectile flies 5000.
+        let g = Guest { feet: [-6000.0, 0.0, 0.0], ..guest() };
         assert_eq!(hit(&w, &g, &shot(NPC, PISTOL, 10.0)), Err(why::HIT_RANGE));
+    }
+
+    #[test]
+    fn a_gun_hits_out_to_its_projectiles_range_not_its_max_range() {
+        let mut w = world();
+        // The pistol's Max Range is 700, its projectile flies 5000: a target 3000 away is
+        // an honest hit.
+        w.things.insert(NPC, thing(ThingKind::Actor, [3000.0, 0.0, 0.0]));
+        assert_eq!(hit(&w, &guest(), &shot(NPC, PISTOL, 10.0)), Ok(()));
+        // A gun with no range in its data: the area-wide cap, not the unarmed reach.
+        const BARE: u32 = 0x202;
+        w.weapons.insert(BARE, Weapon { melee: false, reach: 1.0, range: 0.0, projectile_range: 0.0, damage: 20.0, projectiles: 1.0, crit_mult: 2.0, limb_mult: 2.0 });
+        assert_eq!(hit(&w, &guest(), &shot(NPC, BARE, 10.0)), Ok(()));
+        w.things.insert(NPC, thing(ThingKind::Actor, [HIT_RANGE_MAX + 2.0 * SLACK, 0.0, 0.0]));
+        assert_eq!(hit(&w, &guest(), &shot(NPC, BARE, 10.0)), Err(why::HIT_RANGE));
     }
 
     #[test]

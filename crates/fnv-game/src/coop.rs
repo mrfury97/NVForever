@@ -66,18 +66,66 @@ fn only_takes_leave(data: &GameData, d: &InfoDef) -> bool {
 }
 
 /// [`Game::guest_lines`]: the lines that trade, deal Caravan or exchange a casino's
-/// chips, then, until nothing more is added, the lines whose choices (TCLT) offer a topic
-/// with such a line.
+/// chips, then ([`lines_leading_to`]) the lines that lead to one.
 fn guest_lines(data: &GameData) -> BTreeSet<FormId> {
-    let calls = |u: crate::data::UnitId| {
+    let names = |u: crate::data::UnitId| {
         let mut n = BTreeMap::new();
         crate::intro::calls(&data.unit(u).program, &mut n);
+        n
+    };
+    let calls = |u: crate::data::UnitId| {
+        let n = names(u);
         [SHOW_BARTER_MENU, SHOW_CARAVAN_MENU].iter().any(|o| n.contains_key(o)) || exchanges_chips(data, data.unit(u))
     };
-    let mut out: BTreeSet<FormId> = data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(calls)).map(|(i, _)| *i).collect();
+    let seeds: BTreeSet<FormId> = data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(calls)).map(|(i, _)| *i).collect();
+    let links = data.infos.iter().map(|(i, d)| GuestLink {
+        info: *i,
+        topic: d.topic,
+        choices: &d.choices,
+        adds: &d.add_topics,
+        quiet: d.begin.into_iter().chain(d.end).all(|u| says_nothing(data.unit(u))),
+    });
+    lines_leading_to(seeds, links.collect())
+}
+
+/// What [`lines_leading_to`] reads of a line.
+struct GuestLink<'a> {
+    info: FormId,
+    topic: Option<FormId>,
+    /// Its choices (TCLT).
+    choices: &'a [FormId],
+    /// The topics it adds to those the player knows (NAME, AddTopic).
+    adds: &'a [FormId],
+    /// It has no result script, or its scripts hold no statement: saying it changes no
+    /// story. A script that only sets variables is not quiet: a quest's variable can move
+    /// its story as a stage does.
+    quiet: bool,
+}
+
+/// A compiled result script with no statement in it (an empty begin or end script).
+fn says_nothing(c: &crate::data::Compiled) -> bool {
+    c.raw == 0 && c.program.top.is_empty() && c.program.blocks.is_empty()
+}
+
+/// The `seeds` (a guest's trade, game and chip lines) and, until nothing more is added,
+/// the lines that lead to a topic with one of them:
+/// - by their choices (TCLT): a vendor whose greeting offers its trade;
+/// - by the topics they add (AddTopic), when they run no script: a vendor whose
+///   trade topic is no top-level topic and is learned only by asking first. Cliff Briscoe's
+///   store opens on CliffBriscoeOpenStore, which only his top-level question about what he
+///   sells (adding CliffBriscoeHaveGuns) and CliffBriscoeHaveGuns (adding CliffBriscoeOpenStore)
+///   lead to, through their added topics, and neither has a script [observed:
+///   FalloutNV.esm INFO 0x0008D08E, 0x00090A73, 0x0008D08B (its begin script
+///   ShowBarterMenu)]. Without them a guest that had not learned that topic in its own game
+///   was never offered Cliff's store: Cliff showed only his name (#6942). A line that
+///   adds a topic and runs a script, even one that only sets variables, stays the host's
+///   [design: its script may move the story].
+fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<FormId> {
+    let mut out = seeds;
     loop {
-        let topics: BTreeSet<FormId> = out.iter().filter_map(|i| data.infos.get(i)?.topic).collect();
-        let more: Vec<FormId> = data.infos.iter().filter(|(i, d)| !out.contains(i) && d.choices.iter().any(|t| topics.contains(t))).map(|(i, _)| *i).collect();
+        let topics: BTreeSet<FormId> = links.iter().filter(|l| out.contains(&l.info)).filter_map(|l| l.topic).collect();
+        let leads = |l: &GuestLink| l.choices.iter().any(|t| topics.contains(t)) || (l.quiet && l.adds.iter().any(|t| topics.contains(t)));
+        let more: Vec<FormId> = links.iter().filter(|l| !out.contains(&l.info) && leads(l)).map(|l| l.info).collect();
         if more.is_empty() {
             return out;
         }
@@ -97,6 +145,13 @@ fn guest_lines(data: &GameData) -> BTreeSet<FormId> {
 // The encounter still runs once, in the host's world (a guest's game runs no world
 // scripts), so each fires once per world. `player.HasPerk` and `player.GetItemCount` stay
 // the host's.
+//
+// Ambient creatures count too (a perched bird that takes off when someone comes near): the
+// script of a placed creature that names no story and reacts to the player's distance in
+// a GameMode block takes the nearest player's distance as the encounters' do, so such a
+// creature reacts to a guest as it does to the host. Without it the creature sat still
+// beside a guest while the host was far off, and it was still there when the guest walked
+// up to it [design, #6205].
 //
 // Which scripts are encounters is read from the load order's scripts themselves
 // ([`find_coop_encounters`]), so a mod's encounters built the same way count too:
@@ -149,6 +204,8 @@ struct EncounterFacts {
     controls: BTreeSet<FormId>,
     /// One of its blocks makes it a core.
     core: bool,
+    /// A GameMode block asks the player's distance.
+    near: bool,
 }
 
 /// One block's calls and its use of GameDaysPassed.
@@ -241,6 +298,7 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
         let starts_off = enabled.iter().all(|r| g.world.placed.get(*r).is_some_and(|p| p.initially_disabled()));
         let trigger = event == Some(crate::game::event::ON_TRIGGER_ENTER) && by_player && enabled.len() >= 2 && starts_off;
         f.core |= respawn || ambush || trigger;
+        f.near |= event == Some(crate::game::event::GAME_MODE) && near;
     }
     f
 }
@@ -303,6 +361,14 @@ fn find_coop_encounters(g: &Game) -> BTreeSet<FormId> {
     let core_holders: BTreeSet<FormId> = cores.iter().filter_map(|s| holders.get(s)).flatten().copied().collect();
     let controlled: BTreeSet<FormId> = cores.iter().filter_map(|s| facts.get(s)).flat_map(|f| f.controls.iter().copied()).collect();
     let mut out: BTreeSet<FormId> = cores.intersection(&on_refs).copied().collect();
+    // Ambient creatures: a script on placed creatures only (ACRE), no story, that reacts to
+    // the player's distance and names nothing the story names.
+    let creature_script = |s: &FormId| holders.get(s).is_some_and(|h| !h.is_empty() && h.iter().all(|r| g.world.placed.get(*r).is_some_and(|p| &p.sig == b"ACRE")));
+    for (s, f) in &facts {
+        if f.near && !f.story && f.quests.is_empty() && f.controls.is_disjoint(&named) && creature_script(s) {
+            out.insert(*s);
+        }
+    }
     for (s, f) in &facts {
         if cores.contains(s) || !on_refs.contains(s) || f.story || !f.quests.is_subset(&core_quests) {
             continue;
@@ -794,7 +860,8 @@ impl Game<'_> {
 
     /// The lines a co-op guest may choose ([`Game::coop_guest`]), found once: those whose
     /// result scripts open the barter menu, deal a game of Caravan or exchange a casino's
-    /// chips (a cashier, `exchanges_chips`), and those whose choices lead to one [design:
+    /// chips (a cashier, `exchanges_chips`), and those whose choices, or added topics,
+    /// lead to one (`lines_leading_to`) [design:
     /// a guest trades, plays and buys or cashes in chips, and leaves the quests to the
     /// host].
     pub fn guest_lines(&self) -> &BTreeSet<FormId> {
@@ -822,9 +889,11 @@ impl Game<'_> {
     /// see the host's quest objectives on them as done, as objectives conditioned on
     /// GetDeadCount of a base being 0 are [observed: FalloutNV.esm QUST conditions;
     /// design]. The count itself stays, for the guest's own game. A script's
-    /// ResurrectActor keeps the count [hypothesis].
+    /// ResurrectActor keeps the count [hypothesis]. Every base the death counted under is
+    /// taken back (`Game::dead_count_keys`: a leveled spawn's list and its pick, #7073),
+    /// read before the actor stands up again.
     pub fn coop_revive(&mut self, actor: FormId) {
-        if let Some(b) = crate::functions::base_of(self, actor) {
+        for b in self.dead_count_keys(actor) {
             let counted = self.player.dead_count.get(&b).copied().unwrap_or(0);
             let back = self.coop_deaths_taken_back.entry(b).or_default();
             if *back < counted {
@@ -959,7 +1028,7 @@ impl Game<'_> {
     }
 
     /// Where `r` is: its cell's space (worldspace or interior) and position.
-    pub(crate) fn space_pos(&self, r: FormId) -> Option<(FormId, [f32; 3])> {
+    pub fn space_pos(&self, r: FormId) -> Option<(FormId, [f32; 3])> {
         // A reference nothing has changed (a seated NPC on its furniture, one on its
         // package's spot) has no state of its own yet: it is where the plugin placed it.
         let (c, pos) = match self.world.peek(r) {
@@ -980,6 +1049,36 @@ impl Game<'_> {
             .chain(self.coop_actors.keys().copied())
             .filter_map(|p| self.space_pos(p).filter(|(s, _)| *s == space).map(|(_, q)| (p, (0..3).map(|i| (q[i] - at[i]).powi(2)).sum::<f32>().sqrt())))
             .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Whether (and why) `actor`, one of the host's actors that the host simulates away from every
+    /// drawn place (`nvforever` `coop::far_combat`), starts a fight with the guest's actor
+    /// `guest` standing `distance` units off [design, #6205]:
+    /// - one that would attack the guest by the rules of [`Game::would_attack`]: the players
+    ///   are one side there (a guest's actor is taken for the player), and the guest's own
+    ///   grudges and the guest's own StartCombat count for it as the host's do;
+    /// - one whose AI data gives an aggro radius that it attacks within half of, without
+    ///   warning (`crate::aggro`), unless it is the guest's ally or friend, its package
+    ///   allows no such behaviour, or it is down, restrained or a teammate.
+    ///
+    /// An Unaggressive creature with neither (a perched bird, a grazing herd) never starts a
+    /// fight with a guest on its own. Before this only the host's own relations were asked
+    /// (`would_attack` towards the host's player), so what a guest had done to a creature out
+    /// here (a grudge from its hit) was not read.
+    pub fn far_fight_starts(&mut self, actor: FormId, guest: FormId, distance: f32) -> Option<String> {
+        if !self.is_coop_actor(guest) || self.is_dead(actor) {
+            return None;
+        }
+        if self.would_attack(actor, guest) {
+            return Some(self.combat_reason(actor, guest));
+        }
+        let out = self.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained || e.teammate);
+        let radius = self.aggro_radius(actor)?;
+        (!out
+            && f64::from(distance) <= radius * crate::aggro::AGGRO_ATTACK_SHARE
+            && !matches!(self.reaction_to(actor, guest), crate::provocation::ALLY | crate::provocation::FRIEND)
+            && self.package_allows_aggro(actor))
+        .then(|| format!("it is {distance:.0} units from the guest, inside half its aggro radius of {radius:.0}: it attacks without a warning"))
     }
 
     /// The distance from `t` to the nearest player ([`Game::nearest_player`]).
@@ -1403,6 +1502,59 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// #6942: a vendor whose trade topic is learned only by AddTopic (Cliff Briscoe's
+    /// shape: a top-level question adds a topic, which adds the trade topic) is reached by
+    /// a guest through both; a line that adds the trade topic but runs a script, or leads
+    /// nowhere, is not offered.
+    #[test]
+    fn a_guest_reaches_a_trade_learned_by_added_topics() {
+        use super::{lines_leading_to, GuestLink};
+        use fnv_sim::FormId;
+        let (ask, guns, store, other) = (FormId(0x10), FormId(0x11), FormId(0x12), FormId(0x13));
+        let (ask_line, guns_line, store_line, scripted, idle, picked) = (FormId(0x20), FormId(0x21), FormId(0x22), FormId(0x23), FormId(0x24), FormId(0x25));
+        let link = |info, topic, choices: &'static [FormId], adds: &'static [FormId], quiet| GuestLink { info, topic: Some(topic), choices, adds, quiet };
+        const STORE: &[FormId] = &[FormId(0x12)];
+        const GUNS: &[FormId] = &[FormId(0x11)];
+        let links = vec![
+            link(ask_line, ask, &[], GUNS, true),
+            link(guns_line, guns, &[], STORE, true),
+            link(store_line, store, &[], &[], false),
+            // Adds the trade topic, but its script may move the story: the host's.
+            link(scripted, other, &[], STORE, false),
+            // Leads nowhere.
+            link(idle, other, &[], &[], true),
+            // Offers the trade as a choice: a guest's, script or not (as before).
+            link(picked, other, STORE, &[], false),
+        ];
+        let out = lines_leading_to([store_line].into_iter().collect(), links);
+        assert_eq!(out, [ask_line, guns_line, store_line, picked].into_iter().collect());
+    }
+
+    /// #6942 review: only a result script with no statement counts as quiet; one that
+    /// does anything (here a lone statement, as a script that only sets a quest variable
+    /// would be) stays the host's.
+    #[test]
+    fn only_an_empty_result_script_is_quiet() {
+        use crate::data::Compiled;
+        use fnv_script::{Program, ScriptKind, ScriptUnit, Stmt, UnitOwner};
+        let compiled = |top: Vec<Stmt>| {
+            let unit = ScriptUnit {
+                plugin: "Test.esp".into(),
+                owner: UnitOwner::Info { form: 0x20, end: false },
+                kind: ScriptKind::Object,
+                header: Default::default(),
+                variables: Vec::new(),
+                refs: Vec::new(),
+                has_scda: true,
+                bytes: Vec::new(),
+                source: None,
+            };
+            Compiled::new(unit, Program { script_name: false, blocks: Vec::new(), top }, 0)
+        };
+        assert!(super::says_nothing(&compiled(Vec::new())));
+        assert!(!super::says_nothing(&compiled(vec![Stmt::Return])));
+    }
+
     #[test]
     fn the_hosts_stages_done_are_read_from_what_came() {
         use super::{HostQuestState, HOST_STAGES_DONE};

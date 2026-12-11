@@ -161,6 +161,8 @@ pub struct PreparedShape {
 
 #[derive(Debug, Clone, Default)]
 pub struct PreparedModel {
+    /// Typed extras from the source NIF, shared between prepared variants.
+    pub extra_data: Arc<crate::NifExtraData>,
     /// Source graph for `model_for_attachment`, from that same cached decode.
     /// Ordinary/streamed models leave this empty.
     pub objects: Vec<ModelObject>,
@@ -1080,6 +1082,8 @@ pub struct ModelCache {
     /// work under way, and the work done that waits for [`ModelCtx::take_fetched`].
     fetching: HashMap<String, Task<Fetched>>,
     fetched: HashMap<String, Fetched>,
+    /// Worker completions and main-thread take-ins counted so far ([`Self::pool_completions`]).
+    pool_done: u64,
     /// The copy of the texture cache's list last sent to workers, with the cache's
     /// generation then; reused while a worker still holds it and the cache is unchanged.
     snapshot: Option<(u64, std::sync::Weak<TextureSnapshot>)>,
@@ -1102,6 +1106,15 @@ impl ModelCache {
     /// Models being prepared on worker threads or waiting to be taken in.
     pub fn in_flight(&self) -> usize {
         self.fetching.len() + self.fetched.len()
+    }
+
+    /// Monotonic progress counter for worker-prepared models: [`ModelCtx::take_fetched`]
+    /// increments it both when a worker task finishes and when a fetched model is taken in
+    /// on the main thread, so a wait for the read pool sees progress while workers finish
+    /// and while the main thread drains `fetched` under a frame budget
+    /// (`nvforever::world`) [design].
+    pub fn pool_completions(&self) -> u64 {
+        self.pool_done
     }
 
     /// Prepared models held now (remembered failures not counted).
@@ -1227,6 +1240,9 @@ impl TextureSource for Stores<'_> {
     fn alpha_is_opaque(&self, raw_path: &str) -> bool {
         self.textures.alpha_is_opaque(raw_path)
     }
+    fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+        self.textures.solid_texels(raw_path)
+    }
     fn resolve(&self, raw_path: &str) -> String {
         self.textures.resolve(raw_path)
     }
@@ -1315,6 +1331,9 @@ impl TextureSource for Deferred {
     }
     fn alpha_is_opaque(&self, raw_path: &str) -> bool {
         self.workers.alpha_is_opaque(raw_path, &self.data)
+    }
+    fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+        self.workers.solid_texels(raw_path, &self.data)
     }
     fn resolve(&self, raw_path: &str) -> String {
         crate::texture::resolved_path(raw_path, |p| self.data.vfs.exists(p))
@@ -1706,6 +1725,14 @@ impl ModelCtx<'_> {
         self.cache.fetching.insert(key, task);
     }
 
+    /// A [`crate::TextureWarmer`] for a read-pool task: decodes textures into the worker
+    /// list the main thread's loads take from, skipping those the cache holds now.
+    pub fn texture_warmer(&mut self) -> crate::TextureWarmer {
+        let cached = self.texture_snapshot();
+        let bc = self.formats.as_deref().is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
+        crate::TextureWarmer::new((*self.data).clone(), cached, self.textures.workers.clone(), self.images.get_handle_provider(), bc)
+    }
+
     fn deferred_with(&self, cached: Arc<TextureSnapshot>, providers: Providers) -> Deferred {
         Deferred {
             data: (*self.data).clone(),
@@ -1784,13 +1811,16 @@ impl ModelCtx<'_> {
     pub fn take_fetched(&mut self, now: f64, budget: Option<std::time::Duration>) -> usize {
         let t0 = std::time::Instant::now();
         let cache = &mut *self.cache;
+        let mut done = 0;
         cache.fetching.retain(|key, task| match check_ready(task) {
             Some(f) => {
                 cache.fetched.insert(key.clone(), f);
+                done += 1;
                 false
             }
             None => true,
         });
+        cache.pool_done += done;
         // After the work done is collected: its textures are all in the shared list.
         self.textures.take_workers(&mut self.images, now);
         let mut n = 0;
@@ -1803,6 +1833,7 @@ impl ModelCtx<'_> {
             self.take_in(key, f);
             n += 1;
         }
+        self.cache.pool_done += n as u64;
         n
     }
 
@@ -1884,7 +1915,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
     };
 
-    let mut out = PreparedModel::default();
+    let mut out = PreparedModel {
+        extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),
+        ..default()
+    };
     let mut shape_objects = HashMap::new();
     let (mut nodes, node_index) = model_nodes(&objects);
     for (block, i) in &node_index {
@@ -2202,8 +2236,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         }
         if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
             let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
-            // Scaled by light only under a debug switch (env_map.rs `LIGHT_WINDOW`); the
-            // default line stays #2462's.
+            // Glass (blended) is unscaled by default, #2462's line; a window shape drawn
+            // opaque is scaled by the scene light (env_map.rs `EnvAids::light_for`, #6255).
             let light = match material.extension.env_how.y {
                 y if y > 1.5 => ", by scene light",
                 y if y > 0.5 => ", by received light",

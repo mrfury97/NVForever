@@ -17,6 +17,19 @@
 //!   hand-over to the menu's run ([`HoldLeave`], waited for by `crate::handoff`). A guest
 //!   that quits the game is not saved [design: quitting does not save in the original
 //!   either].
+//! - **A guest that leaves the lobby from the lobby screen** (`LobbyRequest::Leave`) autosaves
+//!   the same way and then loads that save: it is back in its own game, with the experience,
+//!   level and perks it earned beside the host, and not in a copy of the host's world with
+//!   no lobby [design].
+//! - **A guest that quits the game, or loads another save**, autosaves the same way first
+//!   ([`guest_exit_hold`] holds the quit, `guest_leaves` holds the load), then quits or loads
+//!   that save [design]. A host's quit, and every game that is not a guest in the host's world,
+//!   goes as before.
+//! - **The autosave is not held up** by a Pip-Boy or a message box left open, a conversation
+//!   or a script that turned saving off ([`nvf_play::save::LeaveSave`]): those would hold a
+//!   leaving guest's save for the whole of [`SAVE_WAIT`] and the experience it earned would
+//!   be lost. A loading screen is waited out, and its time does not count towards
+//!   [`SAVE_WAIT`] [design]. A dead player is still not saved (the original reloads).
 //!
 //! Log: `co-op: the host ends the lobby (<why>)`, `co-op: the host ended the lobby:
 //! autosaving this player's own game`, `co-op: autosaved (<path>): to the main menu`,
@@ -44,6 +57,12 @@ pub(super) enum Leaving {
     Ended { since: f64, asked: bool },
     /// The player chose the main menu: autosave, then let the hand-over go on.
     Quit { since: f64, asked: bool },
+    /// The player left the lobby from the lobby screen: autosave, then load that save.
+    Left { since: f64, asked: bool },
+    /// The player quit the game: autosave, then quit.
+    Exit { since: f64, asked: bool },
+    /// The player loaded another save: autosave, then load that one.
+    Load { since: f64, asked: bool, path: std::path::PathBuf },
 }
 
 /// Whether the hand-over to the main menu's run waits (`crate::handoff::leave`): while
@@ -71,10 +90,57 @@ pub(super) fn host_ends(
         (_, Some(_)) => "the game quits",
         _ => return,
     };
-    if coop.is_host() {
+    if coop.is_host() && coop.quiet_on_load {
+        info!("co-op: this PC's lobby ends without a goodbye ({why}, for a load): player 2's game waits for the new run's");
+        coop.stop_hosting();
+    } else if coop.is_host() {
         info!("co-op: the host ends the lobby ({why}): the guests are told");
         coop.stop_hosting();
         std::env::set_var(NO_LOBBY_ENV, "1");
+    }
+}
+
+/// The wait for a leaving guest's autosave (pure): where the wait began and whether it is
+/// over. A loading screen starts it again, since a save is not made under one
+/// ([`SAVE_WAIT`] counts from the screen's end) [design].
+pub(super) fn wait(since: f64, now: f64, loading: bool) -> (f64, bool) {
+    if loading {
+        (now, false)
+    } else {
+        (since, now - since >= SAVE_WAIT)
+    }
+}
+
+/// Whether a quit or a load of another save waits for the guest's autosave: only a guest
+/// whose own game is kept (`SoloBase`) has one to save; a host, a game that is no guest and a
+/// guest with nothing kept go as they always did.
+pub(super) fn waits_for_autosave(is_guest: bool, own_game_kept: bool) -> bool {
+    is_guest && own_game_kept
+}
+
+/// A guest in the host's world that quits the game saves its own game first (module
+/// notes): the quit is held back here and given again by [`guest_leaves`] once the autosave
+/// is written. Every other quit, a host's included, goes as it did.
+pub(super) fn guest_exit_hold(
+    real: Res<Time<Real>>,
+    mut coop: ResMut<Coop>,
+    mut exit: ResMut<Messages<AppExit>>,
+    solo: Option<Res<nvf_play::save::SoloBase>>,
+) {
+    if exit.is_empty() || !waits_for_autosave(coop.is_guest(), solo.as_deref().is_some_and(|s| s.0.is_some())) {
+        return;
+    }
+    let all: Vec<AppExit> = exit.drain().collect();
+    // An exit for an error is not held.
+    if all.iter().any(AppExit::is_error) {
+        for e in all {
+            exit.write(e);
+        }
+        return;
+    }
+    if matches!(coop.leaving, Leaving::No) {
+        info!("co-op: quitting while a guest: autosaving this player's own game first");
+        coop.leaving = Leaving::Exit { since: real.elapsed_secs_f64(), asked: false };
     }
 }
 
@@ -87,12 +153,23 @@ pub(super) fn guest_leaves(
     (mut to_menu, mut hold): (MessageReader<nvf_play::pause::MainMenuRequest>, ResMut<HoldLeave>),
     (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
+    (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
     let saved = done.read().find(|d| d.result.is_ok()).map(|d| d.path.clone());
     // Only a guest that was in a host's world has a game of its own to keep.
     let in_world = solo.as_deref().is_some_and(|s| s.0.is_some());
+    // A load of another save asked while a guest in the host's world: its own game is saved
+    // first, then that save loads (module notes). Taken out of the queue until then.
+    if waits_for_autosave(coop.is_guest(), in_world) {
+        if let Some(r) = loads.drain().last() {
+            if matches!(coop.leaving, Leaving::No) {
+                info!("co-op: loading {} while a guest: autosaving this player's own game first", r.path.display());
+                coop.leaving = Leaving::Load { since: now, asked: false, path: r.path };
+            }
+        }
+    }
     if matches!(coop.leaving, Leaving::No) {
         hold.guest = coop.is_guest() && in_world;
         hold.saved = false;
@@ -107,16 +184,24 @@ pub(super) fn guest_leaves(
             coop.leaving = Leaving::Quit { since: now, asked: false };
         }
     }
+    let busy = loading.as_deref().is_some_and(|l| l.active());
     let (since, asked) = match &mut coop.leaving {
         Leaving::No => return,
-        Leaving::Ended { since, asked } | Leaving::Quit { since, asked } => (*since, asked),
+        Leaving::Ended { since, asked } | Leaving::Quit { since, asked } | Leaving::Left { since, asked } | Leaving::Exit { since, asked } | Leaving::Load { since, asked, .. } => (since, asked),
     };
+    // A loading screen is waited out: the wait for the save starts when it is over.
+    let (kept, late) = wait(*since, now, busy);
+    *since = kept;
+    if busy {
+        return;
+    }
     if !*asked {
         *asked = true;
+        // The save is not held up by a menu, a conversation or a script (module notes).
+        commands.insert_resource(nvf_play::save::LeaveSave);
         saves.write(nvf_play::save::SaveRequest { name: String::new(), kind: fnv_save::SaveKind::Auto });
         return;
     }
-    let late = now - since >= SAVE_WAIT;
     if saved.is_none() && !late {
         return;
     }
@@ -124,9 +209,35 @@ pub(super) fn guest_leaves(
         Some(p) => info!("co-op: autosaved ({}): to the main menu", p.display()),
         None => warn!("co-op: no autosave after {SAVE_WAIT} s: to the main menu without it"),
     }
+    commands.remove_resource::<nvf_play::save::LeaveSave>();
     // Still in the host's world until the main menu is up (`follow_npcs`).
     coop.parting = true;
     match std::mem::take(&mut coop.leaving) {
+        Leaving::Left { .. } => {
+            std::env::set_var(NO_LOBBY_ENV, "1");
+            coop.stop_joining();
+            match saved {
+                // Its own game, where it left it, with what it earned (`SoloBase`).
+                Some(path) => {
+                    info!("co-op: left the lobby: loading the autosave ({})", path.display());
+                    loads.write(nvf_play::save::LoadRequest { path });
+                }
+                None => {
+                    coop.parting = false;
+                    warn!("co-op: left the lobby without an autosave: staying in this game");
+                }
+            }
+        }
+        Leaving::Exit { .. } => {
+            coop.stop_joining();
+            info!("co-op: quitting after the guest's autosave");
+            exit.write(AppExit::Success);
+        }
+        Leaving::Load { path, .. } => {
+            std::env::set_var(NO_LOBBY_ENV, "1");
+            coop.stop_joining();
+            loads.write(nvf_play::save::LoadRequest { path });
+        }
         Leaving::Ended { .. } => {
             std::env::set_var(ENDED_ENV, ENDED_TEXT);
             std::env::set_var(NO_LOBBY_ENV, "1");
@@ -169,4 +280,34 @@ pub(super) fn tell_ended(
         Err(e) => warn!("co-op: the main menu cannot say \"{words}\": {e}"),
     }
     *t = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_guest_with_its_own_game_kept_saves_before_a_quit_or_a_load() {
+        assert!(waits_for_autosave(true, true));
+        assert!(!waits_for_autosave(true, false), "nothing of its own to save");
+        assert!(!waits_for_autosave(false, true), "a host, or a game that is no guest, quits as before");
+        assert!(!waits_for_autosave(false, false));
+    }
+
+    #[test]
+    fn a_loading_screen_does_not_use_up_the_wait_for_the_autosave() {
+        // Without a loading screen the wait ends SAVE_WAIT seconds after it began.
+        assert_eq!(wait(100.0, 100.0 + SAVE_WAIT - 0.1, false), (100.0, false));
+        assert_eq!(wait(100.0, 100.0 + SAVE_WAIT, false), (100.0, true));
+        // Under one it begins again at every frame, so a long fast-travel loading screen
+        // does not send the guest to the menu without its experience.
+        let mut since = 100.0;
+        for now in [105.0, 130.0, 175.0] {
+            let (s, late) = wait(since, now, true);
+            assert!(!late);
+            since = s;
+        }
+        assert_eq!(wait(since, 175.0 + SAVE_WAIT - 0.1, false), (175.0, false), "the 10 s count from the screen's end");
+        assert!(wait(since, 175.0 + SAVE_WAIT, false).1);
+    }
 }

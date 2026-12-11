@@ -6,7 +6,7 @@
 //! `NVF_PLAY_TEST_DELAY` seconds (default 6), one step per second, it opens the
 //! container and logs both columns, takes all (which closes the menu, as in the game),
 //! logs, opens the container again, stores one unit of the player's selected (first) row
-//! back, logs, closes, opens the inventory, equips (or unequips)
+//! back (`NVF_PLAY_TEST_MENU_CLICK=1`: with a click on the row, as the mouse does), logs, closes, opens the inventory, equips (or unequips)
 //! the first weapon or armour, logs, drops one unit of it, logs, and closes. With
 //! `NVF_PLAY_TEST_SHOT=<path.png>` it saves screenshots of the container menu (`<path>`)
 //! and of the inventory (`<path stem>-inventory.png`).
@@ -56,6 +56,9 @@ pub(super) struct Script {
     retries: u32,
     /// The container the menu showed, to open again after Take All closed it.
     opened: Option<FormId>,
+    /// `NVF_PLAY_TEST_MENU_CLICK=1`: the row is stored back with a click on it (`Select`
+    /// on the selected row, as the mouse does) instead of the activate key (#6940).
+    click: bool,
 }
 
 /// The barter check (`NVF_PLAY_TEST_BARTER`).
@@ -201,7 +204,8 @@ pub(super) fn setup(app: &mut App) {
     };
     let delay = std::env::var("NVF_PLAY_TEST_DELAY").ok().and_then(|d| d.parse().ok()).unwrap_or(6.0);
     let shot = std::env::var_os("NVF_PLAY_TEST_SHOT").map(PathBuf::from);
-    app.insert_resource(Script { container, shot, delay, step: 0, next_at: None, retries: 0, opened: None });
+    let click = std::env::var("NVF_PLAY_TEST_MENU_CLICK").is_ok_and(|v| v.trim() == "1");
+    app.insert_resource(Script { container, shot, delay, step: 0, next_at: None, retries: 0, opened: None, click });
 }
 
 /// One scheduled drop (`NVF_PLAY_TEST_DROP`).
@@ -457,7 +461,11 @@ pub(super) fn run(
         }
         4 => {
             send(Command::Focus(Side::Player));
-            send(Command::One);
+            // A click on the selected row acts on it as the key does (`MenuModel::apply`).
+            match m.filter(|_| s.click) {
+                Some(m) => send(Command::Select(Side::Player, m.selected[Side::Player as usize])),
+                None => send(Command::One),
+            }
             send(Command::Amount(1));
             send(Command::AmountOk);
         }

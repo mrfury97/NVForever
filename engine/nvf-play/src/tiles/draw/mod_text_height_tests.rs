@@ -209,3 +209,51 @@ fn post_script_settle_reconciles_injected_heading_before_draw() {
         assert_eq!(ui.trait_write_counts(), writes);
     });
 }
+
+#[test]
+fn globals_samples_publish_font_height_and_preserve_authored_height() {
+    let source = MemSource::default()
+        .with(
+            r"menus\globals.xml",
+            r#"<rect name="Strings">
+                <text name="font2"><string>A</string><font>2</font><visible>0</visible></text>
+                <text name="authored"><string>A</string><font>2</font><height>77</height><visible>0</visible></text>
+                <_SampleFontH_2><copy src="child(font2)" trait="height"/></_SampleFontH_2>
+                <_SampleFontW_2><copy src="child(font2)" trait="width"/></_SampleFontW_2>
+            </rect>"#,
+        )
+        .with(
+            "stats.xml",
+            r#"<menu name="StatsMenu">
+                <rect name="Card">
+                    <font>2</font>
+                    <height>
+                        <copy src="me" trait="font"/>
+                        <copy src="globals" trait="_SampleFontH_"/>
+                        <add>18</add>
+                    </height>
+                </rect>
+            </menu>"#,
+        );
+    let mut ui = Ui::new();
+    assert!(ui.load_globals(&source));
+    ui.load_menu(&source, "stats.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_float("StatsMenu/Card/height"), Some(18.0), "before font measurement");
+
+    with_fonts(|kit| {
+        kit.write_globals_widths(&mut ui);
+        ui.update();
+        assert_eq!(ui.get_float("globals()/font2/width"), Some(10.0));
+        assert_eq!(ui.get_float("globals()/font2/height"), Some(30.0));
+        assert_eq!(ui.get_float("globals()/_SampleFontH_2"), Some(30.0));
+        assert_eq!(ui.get_float("StatsMenu/Card/height"), Some(48.0), "card height includes measured font height");
+        assert_eq!(ui.get_float("globals()/authored/width"), Some(10.0));
+        assert_eq!(ui.get_float("globals()/authored/height"), Some(77.0), "authored height stays untouched");
+
+        // Second pass with unchanged inputs must be a no-op.
+        let writes = ui.trait_write_counts();
+        kit.write_globals_widths(&mut ui);
+        assert_eq!(ui.trait_write_counts(), writes);
+    });
+}

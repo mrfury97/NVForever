@@ -15,7 +15,7 @@
 //!   and 4; the picture's near edge stays no further in than the window's middle and its far
 //!   edge no further out [documented: map_menu.xml `MM_WorldMap_ParentImage` x and y,
 //!   `super::model::pan`].
-//! - **The controller's cursor**: the right stick moves the highlight box in the window, kept
+//! - **The controller's cursor**: the left stick moves the highlight box in the window, kept
 //!   inside it; what is pushed past an edge pans ([`MapView::stick`]).
 
 use super::model;
@@ -188,7 +188,7 @@ impl MapView {
         self.window.min + at
     }
 
-    /// The highlight box `at` moved by the right stick `v` for `dt` seconds at `speed` canvas
+    /// The highlight box `at` moved by the cursor's stick `v` for `dt` seconds at `speed` canvas
     /// units a second, kept in the window (the stick's up is the screen's up, the window's y runs
     /// down); and how far it was pushed past an edge, which pans the map (`super::scroll_map`).
     pub fn stick(&self, at: Vec2, v: Vec2, dt: f32, speed: f32) -> (Vec2, Vec2) {

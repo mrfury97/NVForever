@@ -256,6 +256,16 @@ pub mod nvf_swapchain_test_support {
     };
 }
 
+/// NVForever (2026-12-04): Test-only re-exports for `CpuToGpu` staging candidate ordering,
+/// multi-type heap-size-guarded fallback, and resource-budget precheck alignment
+/// (`engine/nvforever/tests/cpu_to_gpu_staging.rs`).
+#[doc(hidden)]
+pub mod nvf_cpu_to_gpu_test_support {
+    pub use super::device::cpu_to_gpu_budget_memory_type_bits;
+    pub use gpu_allocator::vulkan::{cpu_to_gpu_memory_type_candidates, try_allocate_in_order};
+    pub use gpu_allocator::AllocationError;
+}
+
 #[expect(missing_debug_implementations, reason = "TODO?")]
 pub struct Surface {
     swapchain: RwLock<Option<Box<dyn swapchain::Swapchain>>>,

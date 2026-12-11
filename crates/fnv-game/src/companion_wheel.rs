@@ -272,8 +272,8 @@ impl Game<'_> {
     /// Whether a line `speaker` says goes on while the menus hold the game: the wheel's
     /// companion's while its wheel is open [design: its reply is heard and read in the
     /// wheel, as the conversation's own lines go on], and its Open Inventory line while
-    /// its inventory is open [owner, 2026-10-27: Boone's "Fine by me" is said as the
-    /// inventory comes up, not after it closes].
+    /// its inventory is open [owner, 2026-10-27: Boone's Open Inventory line is said as
+    /// the inventory comes up, not after it closes].
     pub fn line_goes_on_in_menu(&self, speaker: FormId) -> bool {
         self.wheel_companion() == Some(speaker) || (self.companions.trading == Some(speaker) && self.menu == Some(crate::runner::CONTAINER_MENU))
     }

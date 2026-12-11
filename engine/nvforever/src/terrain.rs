@@ -1833,6 +1833,46 @@ pub(crate) fn prepare_land(land: Land, around: &[Option<Vec<Layer>>; 4], grid: (
     prepare_land_on(land, surface, around, grid, tile, QuadrantDraw::FULL)
 }
 
+impl TerrainPrep {
+    /// [design] The landscape textures its quadrants draw, as `quadrant_draws` asks
+    /// `TerrainCtx::texture_of` for them: each quadrant's base (its last base layer's LTEX,
+    /// the default ground without one) and painted layers, as (diffuse, normal) paths
+    /// relative to `textures\`, each LTEX once. Read on the read pool with the cell
+    /// (`world::read_ahead_cells`) so their files are decoded there, not opened on the main
+    /// thread when the cell is drawn. An LTEX without a diffuse draws none and lists none.
+    pub fn textures(&self, lo: &LoadOrder, schema: &EsmSchema) -> Vec<(String, Option<String>)> {
+        drawn_texture_ids(&self.layers)
+            .into_iter()
+            .filter_map(|id| match id {
+                None => Some((DEFAULT_DIFFUSE.to_string(), Some(DEFAULT_NORMAL.to_string()))),
+                Some(id) => {
+                    let t = land_texture(lo, schema, id)?;
+                    Some((t.diffuse?, t.normal))
+                }
+            })
+            .collect()
+    }
+}
+
+/// The LTEX (`None`: the default ground) the quadrants of a cell with the drawn `layers`
+/// take their textures from, each once, by quadrant: the base `quadrant_draws` picks (the
+/// last base layer of the quadrant) and the painted layers (`quadrant_layers`).
+pub(crate) fn drawn_texture_ids(layers: &[Layer]) -> Vec<Option<u32>> {
+    let mut out: Vec<Option<u32>> = Vec::new();
+    let mut push = |id: Option<u32>| {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    };
+    for q in 0..4u8 {
+        push(layers.iter().rev().find(|l| l.base && l.quadrant == q).and_then(|b| b.texture));
+        for (_, l) in quadrant_layers(layers, q) {
+            push(l.texture);
+        }
+    }
+    out
+}
+
 /// A mesh of a cell's land (its base or a texture layer over it).
 #[derive(Component)]
 pub struct LandMesh;
@@ -4753,4 +4793,26 @@ mod tests {
         }
     }
 
+    /// The LTEX a cell's read-ahead decodes are those its quadrants draw: per
+    /// quadrant the last base layer (`quadrant_draws`), the default ground where a quadrant
+    /// has none or its base names no LTEX, and every painted layer; each once. An earlier
+    /// base layer overridden in its quadrant is not drawn and not listed.
+    #[test]
+    fn a_cells_read_ahead_lists_the_textures_its_quadrants_draw() {
+        let layer = |quadrant: u8, texture: Option<u32>, base: bool, layer: i16| Layer { quadrant, texture, layer, base, alpha: Vec::new() };
+        let layers = vec![
+            layer(0, Some(0x10), true, 0),
+            layer(0, Some(0x11), true, 0),
+            layer(0, Some(0x20), false, 1),
+            layer(0, Some(0x21), false, 0),
+            layer(1, Some(0x11), true, 0),
+            layer(1, Some(0x20), false, 0),
+            layer(2, None, true, 0),
+            layer(3, Some(0x30), false, 0),
+        ];
+        // Quadrant 0's later base 0x11 wins over 0x10; its layers by their order (0x21 first);
+        // quadrant 2's base names none and quadrant 3 has none: the default ground, once.
+        assert_eq!(drawn_texture_ids(&layers), vec![Some(0x11), Some(0x21), Some(0x20), None, Some(0x30)]);
+        assert_eq!(drawn_texture_ids(&[]), vec![None], "no layers: every quadrant draws the default ground");
+    }
 }

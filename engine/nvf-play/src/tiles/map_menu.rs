@@ -141,6 +141,7 @@ const LOCAL_PATHS: MapPaths = MapPaths { name: "local map", clip: LOCAL_CLIP, pi
 /// original's code animates in it [documented: map_menu.xml `MM_WaveformRect`, `MM_Waveform`].
 const WAVE_RECT: &str = main_rect!("MM_WaveformRect");
 const WAVE_IMAGE: &str = main_rect!("MM_WaveformRect/MM_Waveform");
+const WAVE_CENTER_LINE: &str = main_rect!("MM_WaveformRect/MM_WaveformCenterLine");
 /// A note's text, its window and its scroll bar; a note's picture; an audio note's time and meter
 /// [documented: map_menu.xml `MM_DataRect`].
 const TEXT_RECT: &str = main_rect!("MM_DataRect/MM_DataTextRect");
@@ -867,17 +868,58 @@ fn map_companion_pieces(ui: &Ui, s: &WorldShown) -> Vec<Piece> {
     let [r, g, bl] = super::draw::base_colour(ui, colour_tile, [1.0, 1.0, 1.0]);
     let depth = cursor.map(|c| tile_depth(c) - 0.1).unwrap_or_else(|| ui.find_tile(WORLD_PICTURE).map_or(5.5, |p| tile_depth(p) + 5.5));
     let font = super::draw::font_number(f64::from(s.companion_font));
+    const ROW_STEP: f64 = 24.0;
+    let mut placed: Vec<(f64, f64, f64)> = Vec::with_capacity(s.companions.len());
     s.companions
         .iter()
         .map(|(_, uv, name, down)| {
             let at = s.view.to_window(*uv);
+            let cx = f64::from(window.min.x + at.x);
+            let min_top = cut.top + 4.0;
+            let max_top = (cut.top + cut.height - ROW_STEP).max(min_top);
+            let raw_top = f64::from(window.min.y + at.y - data::COMPANION_NAME_RISE);
+            let half_w = (name.chars().count().max(1) as f64) * 7.0 + 6.0;
+            // Only stack companion labels whose natural position intersects the visible map
+            // clip window; leave off-screen companions at their true projected coordinates so
+            // panning never pins off-screen names onto the viewport edges [design, #6698].
+            let visible_in_window = cx + half_w > cut.left
+                && cx - half_w < cut.left + cut.width
+                && raw_top + ROW_STEP > cut.top
+                && raw_top < cut.top + cut.height;
+            let mut top = raw_top;
+            if visible_in_window {
+                let collides = |y: f64| {
+                    placed.iter().any(|&(px, phw, py)| (cx - px).abs() < half_w + phw && (y - py).abs() < ROW_STEP)
+                };
+                // Stack colliding nearby/coincident companion labels vertically (upward first, then
+                // downward if near the top clip edge) so every visible teammate stays legible [design, #6698].
+                if collides(top) {
+                    let mut found = None;
+                    for k in 1..=s.companions.len() {
+                        let up = raw_top - (k as f64) * ROW_STEP;
+                        if up >= min_top && !collides(up) {
+                            found = Some(up);
+                            break;
+                        }
+                        let down_y = raw_top + (k as f64) * ROW_STEP;
+                        if down_y <= max_top && !collides(down_y) {
+                            found = Some(down_y);
+                            break;
+                        }
+                    }
+                    if let Some(y) = found {
+                        top = y;
+                    }
+                }
+                placed.push((cx, half_w, top));
+            }
             let colour = if *down { [1.0, 0.25, 0.2, 1.0] } else { [r, g, bl, 1.0] };
             Piece {
                 tile: clip,
-                look: Look::Text { string: name.clone(), font, wrap: None, alignment: super::layout::Alignment::Center },
+                look: Look::Text { string: name.clone(), font, wrap: None, alignment: super::layout::Alignment::Center, scale: 1.0 },
                 rect: super::layout::Rect {
-                    left: f64::from(window.min.x + at.x),
-                    top: f64::from(window.min.y + at.y - data::COMPANION_NAME_RISE),
+                    left: cx,
+                    top,
                     width: 0.0,
                     height: 0.0,
                 },
@@ -1014,7 +1056,7 @@ fn write_world(ui: &mut Ui, s: &WorldShown, rows: &mut WorldRows) -> Result<(), 
         if let Some((uv, heading)) = s.arrow {
             ui.write_changed(cursor, "_x", num_of(uv[0]));
             ui.write_changed(cursor, "_y", num_of(uv[1]));
-            ui.write_changed(cursor, "rotateangle", num_of(data::arrow_turn(heading)));
+            ui.write_changed(cursor, "rotateangle", num_of(-data::arrow_turn(heading)));
         }
     }
     if let Some(b) = ui.find_tile(HIGHLIGHT_BOX) {
@@ -1038,11 +1080,13 @@ fn give_arrow_brightness(ui: &mut Ui, cursor: &str) {
 
 /// A dotted line from texture coordinates `from` to `to` on a picture `usable` across at a
 /// magnification of 1: its length there (the file takes 4 off and multiplies by the
-/// magnification, `PathLineTemplate`'s `width`) and its direction, radians clockwise from the
-/// window's x axis (its y runs down), as the hand-built line turns (`data::marker::dotted_line`).
+/// magnification, `PathLineTemplate`'s `width`) and its direction, radians counter-clockwise
+/// from the window's +x axis (its y runs down, so a target up-and-right has positive angle
+/// [observed: pipboy.md §5.3]).
 fn path_line(from: [f32; 2], to: [f32; 2], usable: Vec2) -> (f32, f32) {
     let d = Vec2::new((to[0] - from[0]) * usable.x, (to[1] - from[1]) * usable.y);
-    (d.length(), d.y.atan2(d.x))
+    let dy = if d.y == 0.0 { 0.0 } else { -d.y };
+    (d.length(), dy.atan2(d.x))
 }
 
 /// [documented: GECK wiki `clipwindow`] Under the map clip windows (`MM_Highlight_ClipWindow`,
@@ -1081,6 +1125,29 @@ fn unclip_map_window_children(ui: &mut Ui) {
             }
             stack.extend(children);
         }
+    }
+}
+
+/// Exempt an outboard `MM_TextScrollbar` placed outside its parent `<clipwindow>`
+/// (`MM_DataTextRect`, e.g. `x = parent.width`) from `MM_DataTextRect`'s clip rect so
+/// the scrollbar remains visible and draggable while `MM_DataText` stays clipped [design].
+fn unclip_outboard_text_scrollbar(ui: &mut Ui) {
+    let (Some(rect), Some(bar)) = (resolve_tile(ui, TEXT_RECT), resolve_tile(ui, TEXT_BAR)) else { return };
+    if !ui.tile(rect).get("clipwindow").is_some_and(Value::truthy) {
+        return;
+    }
+    let rect_w = num(ui, rect, "width");
+    let bar_x = num(ui, bar, "x");
+    if bar_x < rect_w - 1.0 {
+        return;
+    }
+    let mut stack = vec![bar];
+    while let Some(tile) = stack.pop() {
+        if !ui.is_live(tile) {
+            continue;
+        }
+        ui.write_changed(tile, fnv_ui::input::OUTSIDE_CLIP, Value::Num(1.0));
+        stack.extend(ui.tile(tile).children.iter().copied());
     }
 }
 
@@ -1163,6 +1230,12 @@ fn keep_lists(ui: &mut Ui, s: &Shown) {
     }
     if let Some(t) = resolve_tile(ui, WAVE_IMAGE) {
         keep(ui, t, "visible", 0.0);
+    }
+    // Hide the XML center-line tile while the live trace overlay (`data::trace_over_tiles`)
+    // is active so Radio never draws two parallel horizontal lines [design].
+    if let Some(t) = resolve_tile(ui, WAVE_CENTER_LINE) {
+        let trace_active = matches!(s.pane, Pane::Wave { on: true, .. });
+        keep(ui, t, "visible", if trace_active { 0.0 } else { 1.0 });
     }
 }
 
@@ -1540,7 +1613,8 @@ fn pane_shows(ui: &Ui, w: &Written, pane: &Pane, pieces: &[Piece], texts: &HashM
             // Use `tile_box` so a `<hotrect>` marker container works identically to an `<image>` [design].
             if w.pane_most > 0.0 {
                 let marker = resolve_tile(ui, TEXT_BAR).and_then(|b| list::child(ui, b, list::MARKER)).ok_or("the text's scroll bar is gone")?;
-                let shown = super::layout::tile_box(ui, marker, &|_, _, _| (0.0, 0.0), true).is_some_and(|b| b.visible);
+                let shown = super::layout::tile_box(ui, marker, &|_, _, _| (0.0, 0.0), true)
+                    .is_some_and(|b| b.visible && b.clip.is_none_or(|c| c.width > 0.0 && c.height > 0.0));
                 if !shown {
                     return Err("the text scrolls and its scroll bar is not shown".into());
                 }
@@ -1809,6 +1883,7 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut MapT
         // The clip windows on before the panes read what clips them.
         super::item_menu::mark_menu(ui, MAP_MENU, &[QUESTS_LIST, NOTES_LIST, CHALLENGE_LIST, STATIONS_LIST]);
         unclip_map_window_children(ui);
+        unclip_outboard_text_scrollbar(ui);
         if let Some(objectives) = resolve_tile(ui, OBJECTIVES) {
             list::unclip_row_children(ui, objectives, w.objectives.iter().map(|r| r.tile));
         }
@@ -3505,7 +3580,7 @@ mod tests {
         }
         // The arrow: the player's place and heading, shown; its brightness the painter's default,
         // which the file does not give and the nodes and lines copy; its zoom the file's.
-        assert_eq!((at(&ui, WORLD_CURSOR, "_x"), at(&ui, WORLD_CURSOR, "_y"), at(&ui, WORLD_CURSOR, "rotateangle"), at(&ui, WORLD_CURSOR, "visible")), (0.5, 0.5, f64::from(data::arrow_turn(0.25)), 1.0));
+        assert_eq!((at(&ui, WORLD_CURSOR, "_x"), at(&ui, WORLD_CURSOR, "_y"), at(&ui, WORLD_CURSOR, "rotateangle"), at(&ui, WORLD_CURSOR, "visible")), (0.5, 0.5, f64::from(-data::arrow_turn(0.25)), 1.0));
         assert_eq!(at(&ui, WORLD_CURSOR, "brightness"), 255.0);
         assert!(ui.tile(ui.find_tile(WORLD_CURSOR).unwrap()).get("zoom").is_none(), "nothing written over the file's zoom");
         let c = ui.find_tile(WORLD_CURSOR).unwrap();
@@ -3719,11 +3794,11 @@ mod tests {
         assert!(quests.iter().all(|r| ui.tile(r.tile).name == "LocalMapQuestMarker"), "the Local Map's template");
         assert!(t.written.local.nodes.is_empty() && t.written.local.lines.is_empty(), "no dotted line on the Local Map");
         // The arrow: its place, turned by the heading about its pivot, shown.
-        assert_eq!((at(&ui, LOCAL_CURSOR, "rotateangle"), at(&ui, LOCAL_CURSOR, "visible")), (f64::from(data::arrow_turn(0.75)), 1.0), "a quarter turn less than the heading: the picture points right");
+        assert_eq!((at(&ui, LOCAL_CURSOR, "rotateangle"), at(&ui, LOCAL_CURSOR, "visible")), (f64::from(-data::arrow_turn(0.75)), 1.0), "a quarter turn less than the heading: the picture points right");
         assert_eq!(at(&ui, LOCAL_CURSOR, "_x"), f64::from(ws.arrow.unwrap().0[0]));
         let cursor = ui.find_tile(LOCAL_CURSOR).unwrap();
         let arrow = t.pieces.iter().find(|p| p.tile == cursor).expect("the arrow painted");
-        assert_eq!(arrow.turn.map(|r| (r.angle, r.pivot)), Some((f64::from(data::arrow_turn(0.75)), (5.0, 10.0))), "turned about the file's axis");
+        assert_eq!(arrow.turn.map(|r| (r.angle, r.pivot)), Some((f64::from(-data::arrow_turn(0.75)), (5.0, 10.0))), "turned about the file's axis");
         // The highlight box on the door, its name.
         assert_eq!((at(&ui, HIGHLIGHT_BOX, "x"), at(&ui, HIGHLIGHT_BOX, "y")), (427.5 - 80.0, 250.0 - 80.0));
         assert_eq!(words(&ui, HIGHLIGHT_BOX, "_Title"), "Door 7");
@@ -4269,8 +4344,8 @@ mod tests {
         let cursor = ui.find_tile(WORLD_CURSOR).unwrap();
         let comp_pieces: Vec<&Piece> = t.pieces.iter().filter(|p| p.tile == clip && matches!(p.look, Look::Text { .. })).collect();
         assert_eq!(comp_pieces.len(), 2, "both companions emitted as text pieces on the tiled World Map");
-        assert_eq!(comp_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center });
-        assert_eq!(comp_pieces[1].look, Look::Text { string: "Scout Bravo".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center });
+        assert_eq!(comp_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
+        assert_eq!(comp_pieces[1].look, Look::Text { string: "Scout Bravo".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
         assert_eq!(comp_pieces[1].colour, [1.0, 0.25, 0.2, 1.0], "knocked-out companion drawn in red");
         assert_ne!(comp_pieces[0].colour, [1.0, 0.25, 0.2, 1.0], "conscious companion uses Pip-Boy colour");
         let clip_rect = comp_pieces[0].clip.expect("companion text clipped to World Map window");
@@ -4295,13 +4370,67 @@ mod tests {
         run(&mut ui, Some(zoomed.clone()), &mut t).unwrap();
         let z_pieces: Vec<&Piece> = t.pieces.iter().filter(|p| p.tile == clip && matches!(p.look, Look::Text { .. })).collect();
         assert_eq!(z_pieces.len(), 1);
-        assert_eq!(z_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 1, wrap: None, alignment: super::super::layout::Alignment::Center });
+        assert_eq!(z_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 1, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
         let z_at = zoomed.world.as_ref().unwrap().view.to_window([0.25, 0.5]);
         assert!((z_pieces[0].rect.left - f64::from(40.0 + z_at.x)).abs() < 1e-3);
         // Local Map emits no companion pieces.
         let (mut ui_local, mut t_local) = (tree_changed(with_local), MapTiles::default());
         run(&mut ui_local, Some(local(None, 1.0)), &mut t_local).unwrap();
         assert!(t_local.pieces.iter().all(|p| !matches!(&p.look, Look::Text { string, .. } if string == "Scout Alpha")));
+    }
+
+    #[test]
+    fn coincident_world_map_companion_labels_stack_without_overprinting() {
+        let (mut ui, mut t) = (tree_changed(with_world), MapTiles::default());
+        let mut s = world(1.0, [0.5, 0.5], vec![marker(10, [0.5, 0.5], false)]);
+        {
+            let w = s.world.as_mut().unwrap();
+            w.companions = vec![
+                (0x101, [0.5, 0.5], "ScoutA".into(), false),
+                (0x102, [0.5, 0.5], "ScoutB".into(), false),
+            ];
+            w.companion_font = 2;
+        }
+        run(&mut ui, Some(s), &mut t).unwrap();
+        let clip = ui.find_tile(WORLD_CLIP).unwrap();
+        let comp_pieces: Vec<&Piece> = t.pieces.iter().filter(|p| p.tile == clip && matches!(p.look, Look::Text { .. })).collect();
+        assert_eq!(comp_pieces.len(), 2);
+        let dy = (comp_pieces[0].rect.top - comp_pieces[1].rect.top).abs();
+        assert!(dy >= 20.0, "coincident companion labels must separate vertically, got dy={dy}");
+        for p in &comp_pieces {
+            let c = p.clip.expect("clipped to world window");
+            assert!(p.rect.top >= c.top && p.rect.top < c.top + c.height, "stacked label stays inside map clip");
+        }
+
+        // Zoomed & panned World Map: companions above the top edge or below the bottom edge
+        // must keep their natural off-screen projected Y so the clip window culls them rather
+        // than pinning their labels onto the viewport border.
+        let mut panned = world(3.0, [0.5, 0.5], vec![marker(10, [0.5, 0.5], false)]);
+        {
+            let w = panned.world.as_mut().unwrap();
+            w.companions = vec![
+                (0x201, [0.5, 0.05], "NorthScout".into(), false),
+                (0x202, [0.5, 0.95], "SouthScout".into(), false),
+                (0x203, [0.5, 0.5], "ScoutA".into(), false),
+                (0x204, [0.5, 0.5], "ScoutB".into(), false),
+            ];
+            w.companion_font = 2;
+        }
+        run(&mut ui, Some(panned), &mut t).unwrap();
+        let by_name = |want: &str| {
+            t.pieces
+                .iter()
+                .find(|p| p.tile == clip && matches!(&p.look, Look::Text { string, .. } if string == want))
+                .unwrap_or_else(|| panic!("missing companion piece {want}"))
+        };
+        let north = by_name("NorthScout");
+        let south = by_name("SouthScout");
+        let scout_a = by_name("ScoutA");
+        let scout_b = by_name("ScoutB");
+        let c = north.clip.expect("clipped to world window");
+        assert!(north.rect.top + 24.0 <= c.top, "off-screen north companion must not clamp into top edge: top={}, clip.top={}", north.rect.top, c.top);
+        assert!(south.rect.top >= c.top + c.height, "off-screen south companion must not clamp into bottom edge: top={}, clip.bottom={}", south.rect.top, c.top + c.height);
+        assert!((scout_a.rect.top - scout_b.rect.top).abs() >= 20.0, "centered ScoutA & ScoutB still de-overlap");
     }
 
     #[test]
@@ -4336,5 +4465,84 @@ mod tests {
         assert!(orig_piece.rect.width > 100.0, "expected measured text width, got {}", orig_piece.rect.width);
         assert!(orig_piece.rect.left < center_x - 50.0, "left half should extend left of center: left={}, center={}", orig_piece.rect.left, center_x);
         assert!(orig_piece.rect.left >= clip.left && orig_piece.rect.left + orig_piece.rect.width <= clip.left + clip.width);
+    }
+
+    #[test]
+    fn radio_waveform_center_line_hides_only_when_trace_is_active() {
+        let mut ui = Ui::new();
+        let src = fnv_ui::MemSource::default().with(
+            r"menus\main\map_menu.xml",
+            r#"<menu name="MapMenu">
+              <rect name="GLOW_BRANCH">
+                <rect name="MM_MainRect">
+                  <rect name="MM_WaveformRect">
+                    <visible>1</visible>
+                    <image name="MM_Waveform"><visible>1</visible></image>
+                    <image name="MM_WaveformCenterLine"><visible>1</visible></image>
+                  </rect>
+                </rect>
+              </rect>
+            </menu>"#,
+        );
+        ui.load_menu(&src, r"menus\main\map_menu.xml").unwrap();
+        ui.update();
+
+        let on = radio(2, 0, Some(0));
+        assert!(matches!(on.pane, Pane::Wave { on: true }));
+        keep_lists(&mut ui, &on);
+        ui.update();
+        assert_eq!(at(&ui, WAVE_CENTER_LINE, "visible"), 0.0, "center line hides while live trace is active");
+
+        let off = radio(2, 0, None);
+        assert!(matches!(off.pane, Pane::Wave { on: false }));
+        keep_lists(&mut ui, &off);
+        ui.update();
+        assert_eq!(at(&ui, WAVE_CENTER_LINE, "visible"), 1.0, "center line restores when radio trace is off");
+    }
+
+    #[test]
+    fn outboard_text_scrollbar_gets_outside_clip_while_inboard_stays_clipped() {
+        let make_ui = |bar_x: f32| {
+            let mut ui = Ui::new();
+            let marker_name = list::MARKER;
+            let xml = format!(
+                r#"<menu name="MapMenu">
+                  <rect name="GLOW_BRANCH">
+                    <rect name="MM_MainRect">
+                      <rect name="MM_DataRect">
+                        <rect name="MM_DataTextRect">
+                          <clipwindow>1</clipwindow><width>400</width><height>200</height>
+                          <text name="MM_DataText"><clips>1</clips><string>Note</string></text>
+                          <rect name="MM_TextScrollbar">
+                            <x>{bar_x}</x><width>24</width><height>200</height>
+                            <image name="{marker_name}"><clips>1</clips><width>24</width><height>32</height></image>
+                          </rect>
+                        </rect>
+                      </rect>
+                    </rect>
+                  </rect>
+                </menu>"#
+            );
+            let src = fnv_ui::MemSource::default().with(r"menus\main\map_menu.xml", &xml);
+            ui.load_menu(&src, r"menus\main\map_menu.xml").unwrap();
+            ui.update();
+            ui
+        };
+
+        let mut outboard = make_ui(400.0);
+        unclip_outboard_text_scrollbar(&mut outboard);
+        let bar = resolve_tile(&outboard, TEXT_BAR).unwrap();
+        let marker = list::child(&outboard, bar, list::MARKER).unwrap();
+        let text = resolve_tile(&outboard, DATA_TEXT).unwrap();
+        assert_eq!(outboard.tile(bar).get(fnv_ui::input::OUTSIDE_CLIP), Some(&Value::Num(1.0)));
+        assert_eq!(outboard.tile(marker).get(fnv_ui::input::OUTSIDE_CLIP), Some(&Value::Num(1.0)));
+        assert_eq!(outboard.tile(text).get(fnv_ui::input::OUTSIDE_CLIP), None);
+
+        let mut inboard = make_ui(360.0);
+        unclip_outboard_text_scrollbar(&mut inboard);
+        let bar_in = resolve_tile(&inboard, TEXT_BAR).unwrap();
+        let marker_in = list::child(&inboard, bar_in, list::MARKER).unwrap();
+        assert_eq!(inboard.tile(bar_in).get(fnv_ui::input::OUTSIDE_CLIP), None);
+        assert_eq!(inboard.tile(marker_in).get(fnv_ui::input::OUTSIDE_CLIP), None);
     }
 }

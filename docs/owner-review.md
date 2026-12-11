@@ -123,7 +123,8 @@ the bullet and note the ruling in the spec it links to.
     ([camera §4.1](spec-notes/camera.md))
 11. **Scope sway.** Sways by `scopewobble.nif`, at most half of spread × 5.955°, halved
     unless you fired in the last 0.5 s (about 1° for a new character's sniper rifle).
-    The scope comes up 0.25 s after Block. ([weapon-scopes](spec-notes/weapon-scopes.md))
+    The scope comes up as Block is pressed, the zoom running behind it (#6972; was 0.25 s
+    later, at full zoom). ([weapon-scopes](spec-notes/weapon-scopes.md))
 12. **Blood on the screen when hurt.** ceil(lost/max × 25) splats for 20 s, at most 25,
     and it can cover the view in fights. Less? ([screen-splatter §4](spec-notes/screen-splatter.md))
 27. **NPCs use their stimpaks.** A hurt NPC (in a fight, or hit within the last 15 s) uses
@@ -183,17 +184,6 @@ the bullet and note the ruling in the spec it links to.
   rule otherwise for the old 0.4 drone, or for silence (or ducking) while marking.
   [docs/design/vats-mode.md](design/vats-mode.md) §4.
 
-- **The default gun crosshair: a big cross of bars, or the original's arrows (#5369).**
-  [observed: `engine/nvf-play/src/reticle.rs`] With a gun or a thrown weapon drawn, the
-  crosshair is by default NVForever's own: Dynamic crosshair on and Crosshair style
-  Cross (the Display rows on the Interface tab). That is four bars from
-  `interface\hud\target_{top,bottom,left,right}.dds`, each drawn 32 by 8 interface units
-  (about 36 by 9 pixels at 1080p). The original shows the plain `glow_crosshair.dds`
-  arrows in play [documented: `hudtemplates.xml`]. A player found ours "too big and
-  thick" (0.8.1). Choices, none built: (a) keep Cross as the default but draw the bars
-  at half size; (b) make Arrows (the original's picture, parting with the spread) the
-  default style; (c) turn Dynamic crosshair off by default; with any of them, (d) a
-  crosshair size row on the Interface tab. Until you rule, nothing changes.
 - **Does a StartCombat order end when the search gives up (#5126)?** [design conflict] Since
   36771e3f5 (#4990) an actor a script ordered to fight keeps the order after its party's
   complete searches find nothing, until StopCombat, death, disabling or unloading; its tests
@@ -204,6 +194,13 @@ the bullet and note the ruling in the spec it links to.
   searches, and survives everything shorter; then the two tests of 36771e3f5 change.
 
 ## Tier 2: movement and controls feel
+
+- **The closer aiming camera and how fast the camera moves between spots (#6799).**
+  [design, #6799] Gameplay › Camera's `aim-shoulder-camera` (the third-person camera
+  coming in over the shoulder while you aim) is a choice to make: ship it on or off?
+  And the camera's move between its spots (behind you, over the shoulder, the aiming
+  spot) now takes about 2 frames, close to a cut; about 0.4 s would glide instead, but
+  lag behind a quick aim. Which do you want?
 
 - **Harmless authored drops without Allow Falls (#2532).** [design, #2532]
   Use `fJumpFallHeightMin` (`SAFE_DROP_HEIGHT` fallback 600) as the per-link safety
@@ -348,6 +345,27 @@ the bullet and note the ruling in the spec it links to.
     ([actor-behaviour §5.1](design/actor-behaviour.md), `FOLLOW_STOP_INSET`)
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
+
+- **A companion's stray shots are forgiven like your own in a fight, Neutrals included
+  (#6310).** [design] A companion's hit on someone it is not fighting counts as your
+  friendly fire, judged by how that actor stands to you, always with the in-combat
+  allowances: an ally of yours never turns, a friend or a neutral bystander only after
+  more than 4 hits (iFriendHitCombatAllowed in FalloutNV.esm) within fFriendHitTimer, and then on
+  the companion alone. Companions also hold fire or step aside when anyone who would not
+  attack you is in the way. Your own hits still turn a neutral at once. Choices: (a) keep
+  it; (b) a neutral turns at a companion's first stray hit, as at yours. Observer check
+  6310-companion-stray-hits asks the original
+  ([provocation module notes](../crates/fnv-game/src/provocation.rs)).
+
+- **Sound occlusion: off by default, on the Sound tab, and voices muffled too (#6028).**
+  [design] Physics rays muffle placed sounds behind walls, floors and closed doors: up to
+  10.5 dB quieter through a 1 kHz low-pass. It is a new Sound tab row, Sound occlusion,
+  off by default and in no preset. Choices: (a) keep it there, off; (b) turn it on by
+  default; (c) move it to NVF Features (recommended if you count it as a gameplay change:
+  it changes how well you hear enemies behind cover). Lines said at a place are muffled
+  as well (a talking actor in a closed room); say if voices should stay clear instead.
+  The strength (10.5 dB, 1 kHz) is a first guess to tune by ear
+  ([audio §14.8](spec-notes/audio.md)).
 
 - **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take
   through the Quick Loot box is said as a script's AddItem says it: "Stimpak added" for
@@ -876,15 +894,20 @@ the bullet and note the ruling in the spec it links to.
     In NCR armour on the Legion route, every NCR soldier at Hoover Dam attacked: the
     player's enemy flag with NCRFactionNV (a crime, SetPCEnemyOfFaction) won over the
     friendship the armour's script sets up with ArmorNCRFactionNV, so nobody was fooled.
-    Ours now: such a flag does not count while the actor is also in a faction that is
-    the player's ally or friend (the disguise faction); only sniffers (the rangers, MPs,
+    Ours now, as the original showed at the Mojave Outpost (#6699): the first of an
+    actor's factions in its record's order that is flagged or the player's friend
+    decides. The dam soldiers the smoke test reads list ArmorNCRFactionNV first and are fooled; the Mojave
+    Outpost's gate troopers list NCRFactionNV first and attack a disguised murderer,
+    as they did in the original; only sniffers (the rangers, MPs,
     Captain Graham) within the disguise pulse's 25 ft, about 533 units, and in sight see
     through it, and then a fight they start blows the cover for the dam. A flag on the
     disguise faction itself (a murder seen while disguised) still counts. The soldiers
     it fools take the player for a friend, so a sniffer's alarm (a glimpse or a fight)
-    no longer turns them on the player. If the disguise now seems too
-    forgiving (it fools after any crime but one done in disguise), say so. Observer
-    check 173 asks the original. ([disguises §3, §4](spec-notes/disguises.md))
+    no longer turns them on the player. That answered check 173's question. The
+    dam's pre-battle engineers list NCRFactionNV first, so with smoke `ncr-disguise-dam`'s
+    stand-in flag (SetPCEnemyOfFaction NCRFactionNV) one now turns on the disguised
+    player (marked known there). Whether the Legion route sets that flag, or only lowers
+    the reputation, decides whether that happens in play: say if you have seen it. ([disguises §3, §4](spec-notes/disguises.md))
 
 80. **Scripts cannot disable the player (#2617).** On the Legion route the intake tower
     trigger VHDIntakeTowerLegionaryDespawnScript disables whoever walks in once the
@@ -1111,3 +1134,13 @@ Not a gameplay decision, and not needed before phase M5. The script host (an aut
 route with no compiler) runs either Lua or GECK/xNVSE-style script compiled by
 NVForever's own compiler. Hooks for ESP scripts are a third option.
 [code-mods](design/code-mods.md) §12.1, §17 item 8.
+
+## Launcher: the mod list on the game's command line (2026-12-10)
+
+Not a gameplay decision. The launcher gives the game its mod list as one `--mod-layer
+<folder>` per enabled mod. Windows caps a command line at 32,767 characters, which a list of
+roughly 300 to 400 mods under a usual path fills [hypothesis: estimated, not measured]. The launcher
+now refuses such a start with a message (#7248). The lasting fix is an engine change: a
+launch option that names a file holding the list (say `--mod-layers-file <path>`), written by
+the launcher before each start. Yes, or keep the refusal and the per-mod arguments?
+[launcher-mods](design/launcher-mods.md), umbrella #7235.

@@ -7,6 +7,7 @@ pub mod anim_blend;
 pub mod anim_play;
 pub mod authored;
 mod bc5_field;
+pub mod bone_overrides;
 pub mod camera_shot;
 pub mod data;
 pub mod env_map;
@@ -24,6 +25,7 @@ pub mod reflection_cube;
 pub mod reflection_room;
 pub mod release;
 pub mod room_rays;
+pub mod nif_data;
 pub mod nif_material;
 pub mod nif_spawn;
 pub mod skin_curvature;
@@ -35,6 +37,7 @@ pub mod tone_input;
 pub use data::{ArchivePlugin, GameData};
 pub use particles::{ParticleSystemDef, PreparedParticles};
 pub use model::{ModelCache, PreparedModel, PreparedShape};
+pub use nif_data::NifExtraData;
 pub use nif_material::{ambient_occlusion_opt_in, ambient_occlusion_opt_out, bend_shadows_opt_in, bend_shadows_opt_out, depth_equal, enable_foliage_canopy, fade_prepass, grass_edges, nif_material, soft_edges, NifMaterial, NifMaterialPlugin, AMBIENT_OCCLUSION_DEF, BEND_SHADOWS_DEF};
 pub use nif_spawn::{NifHidden, NifRoot, SpawnCtx, SpawnReport};
 pub use release::{AssetReleasePlugin, KeepLimits};
@@ -42,6 +45,9 @@ pub use release::{AssetReleasePlugin, KeepLimits};
 pub use pbr_field::reflect::{mount_pack_requested, seed_mount_pack, MOUNT_PACK_ENV};
 /// The terrain parallax's ground-pack test aid (pbr_field/ground.rs).
 pub use pbr_field::ground::{ground_pack_requested, seed_ground_pack, GroundPack, GROUND_DEPTH, GROUND_PACK_ENV};
-pub use texture::{TextureCache, ALPHA_HEIGHT_DEPTH};
+pub use texture::{TextureCache, TextureWarmer, ALPHA_HEIGHT_DEPTH};
 
 pub mod nif_surface_blend;
+
+#[cfg(test)]
+mod visual_bones_tests;

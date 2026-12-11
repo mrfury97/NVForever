@@ -82,7 +82,9 @@
 //!   `HoldLightShadowMaps::fade`, which scales the shadow term (`mix(1, shadow, fade)`).
 //! - **What casts**: the sun's layers (`sky::SHADOW_LAYER`, `sky::BODY_LAYER` and the
 //!   world's layer 0), so the player's body casts a lamp's shadow as it casts the sun's;
-//!   the first-person arms do not.
+//!   the first-person arms do not. A light of a seamless doors place in slot B or C casts
+//!   from that place's layer instead of 0 and goes back to it when it stops casting
+//!   ([`set_casting`], `place_layers.rs`) [design, #5771].
 //! - **Light fixtures cast none** ([`LightFixture`], [`skip_fixtures`]): the shapes of a
 //!   model named as a lamp, and of a light's own model, are taken out of every casting
 //!   light's maps, as is a small shape a light sits in or against. The game hangs its
@@ -191,6 +193,7 @@ use bevy::render::extract_resource::ExtractResourcePlugin;
 use bevy::transform::TransformSystems;
 
 use crate::lights::{MovingLight, SessionLight};
+use crate::place_layers::{PlaceLayered, Slot};
 
 /// `--light-shadows=<mode>`: the mode lamp shadows start in.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -804,11 +807,19 @@ impl LampShadowState {
         };
 
         // Keep the transients' reserve while there are lamps so a muzzle flash can use
-        // the existing texture.
-        let reserve = if self.slots.is_empty() { 0 } else { tune.transients as u32 };
-        self.capacity = resize_shadow_pool(self.capacity, &mut self.slots, &mut self.lamps, reserve, dt, &mut self.point_shrink);
+        // the existing texture. A transient casting now holds a slot of its own, which the
+        // reserve is for: counted once, not on top of it (#6611: a burst of fire took a room
+        // of 8 to 12, 576 MB more, and back after the shrink window). The alignment round-up
+        // is capped at the pool's steady-state ceiling (placed + transients) so e.g. 16 + 1
+        // does not round up to 20 or 8 + 2 to 12 (#6218).
+        let transients_held = self.slots.keys().filter(|&&e| self.lamps.get(&e).is_some_and(|s| s.transient)).count() as u32;
+        let lamps_held = self.slots.len() as u32 - transients_held;
+        let reserve = transient_reserve(lamps_held, transients_held, tune.transients as u32);
+        let near_cap = if far_side > 0 { tune.near as u32 } else { tune.lights as u32 } + tune.transients as u32;
+        self.capacity = resize_shadow_pool_capped(self.capacity, &mut self.slots, &mut self.lamps, reserve, near_cap, dt, &mut self.point_shrink);
         if far_side > 0 {
-            self.far_capacity = resize_shadow_pool(self.far_capacity, &mut self.far_slots, &mut self.lamps, 0, dt, &mut self.far_shrink);
+            let far_cap = tune.lights.saturating_sub(tune.near) as u32;
+            self.far_capacity = resize_shadow_pool_capped(self.far_capacity, &mut self.far_slots, &mut self.lamps, 0, far_cap, dt, &mut self.far_shrink);
         } else {
             self.far_capacity = 0;
             self.far_shrink = PoolShrinkHysteresis::default();
@@ -1039,7 +1050,17 @@ struct PoolShrinkHysteresis {
     peaks: VecDeque<(f64, u32)>,
 }
 
+/// Round `needed_count` up to `align`, without overshooting a steady-state `soft_cap`
+/// (e.g., 16 placed + 1 transient stays 17 instead of rounding to 20; 8 near + 2 transients
+/// stays 10 instead of 12). When `needed_count` itself exceeds `soft_cap` (fading-out lamps),
+/// normal alignment still applies (#6218).
+fn aligned_demand(needed_count: u32, align: u32, soft_cap: u32) -> u32 {
+    let rounded = needed_count.div_ceil(align) * align;
+    if soft_cap > 0 && needed_count <= soft_cap { rounded.min(soft_cap) } else { rounded }
+}
+
 /// Grow immediately, or give back whole groups of slots after a window of lower demand.
+#[cfg_attr(not(test), allow(dead_code))]
 fn hysteresis_room_timed(
     room: u32,
     needed_count: u32,
@@ -1047,7 +1068,18 @@ fn hysteresis_room_timed(
     dt_secs: f32,
     window: &mut PoolShrinkHysteresis,
 ) -> u32 {
-    let needed_rounded = needed_count.div_ceil(align) * align;
+    hysteresis_room_timed_capped(room, needed_count, align, 0, dt_secs, window)
+}
+
+fn hysteresis_room_timed_capped(
+    room: u32,
+    needed_count: u32,
+    align: u32,
+    soft_cap: u32,
+    dt_secs: f32,
+    window: &mut PoolShrinkHysteresis,
+) -> u32 {
+    let needed_rounded = aligned_demand(needed_count, align, soft_cap);
     if needed_rounded > room {
         window.elapsed_secs = Some(0.0);
         window.peaks.clear();
@@ -1102,6 +1134,7 @@ fn compact_slots_to_capacity(slots: &mut EntityHashMap<u32>, new_capacity: u32) 
     moved
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn resize_shadow_pool(
     room: u32,
     slots: &mut EntityHashMap<u32>,
@@ -1110,8 +1143,20 @@ fn resize_shadow_pool(
     dt: f32,
     window: &mut PoolShrinkHysteresis,
 ) -> u32 {
+    resize_shadow_pool_capped(room, slots, lamps, reserved, 0, dt, window)
+}
+
+fn resize_shadow_pool_capped(
+    room: u32,
+    slots: &mut EntityHashMap<u32>,
+    lamps: &mut EntityHashMap<LampState>,
+    reserved: u32,
+    soft_cap: u32,
+    dt: f32,
+    window: &mut PoolShrinkHysteresis,
+) -> u32 {
     // Demand is the number of occupied slots, including lamps still fading out.
-    let next_room = hysteresis_room_timed(room, slots.len() as u32 + reserved, POOL_ALIGN, dt, window);
+    let next_room = hysteresis_room_timed_capped(room, slots.len() as u32 + reserved, POOL_ALIGN, soft_cap, dt, window);
     // Recreating the pool discards the old maps. Keep them until its lamps finish fading.
     if next_room < room && slots.keys().any(|entity| {
         let lamp = &lamps[entity];
@@ -1126,6 +1171,13 @@ fn resize_shadow_pool(
         lamp.reslot = !lamp.fresh;
     }
     next_room
+}
+
+/// The slots kept free beyond those held, for the transients ([`SourceKind::transient`]):
+/// with lamps held, room for `cap` transients in all, less the `held` ones casting now
+/// (#6611); with none, nothing is kept (a flash in the open makes its own room).
+pub fn transient_reserve(lamps_held: u32, held: u32, cap: u32) -> u32 {
+    if lamps_held == 0 { 0 } else { cap.saturating_sub(held) }
 }
 
 /// Grow in groups of four to hold the highest slot and the other spot lights.
@@ -1655,9 +1707,32 @@ fn holding() -> bool {
     })
 }
 
-/// The layers a casting light draws its shadow casters from (the sun's, sky.rs).
-fn casting_layers() -> RenderLayers {
-    RenderLayers::from_layers(&[0, crate::sky::SHADOW_LAYER, crate::sky::BODY_LAYER])
+/// The layers a casting light draws its shadow casters from (the sun's, sky.rs): its place's
+/// layer (`place`: 0, or the place layer of a seamless doors place of slot B or C,
+/// `place_layers`) and the player's body's. The plain 0 wiped a slot-B or slot-C light's
+/// twin layers [design, #5771].
+fn casting_layers(place: usize) -> RenderLayers {
+    RenderLayers::from_layers(&[place, crate::sky::SHADOW_LAYER, crate::sky::BODY_LAYER])
+}
+
+/// The layers of the shapes whose changes mark the lamps' maps: every slot's place layer, so
+/// the shapes of a seamless doors place of slot B or C cast lamp shadows too [design,
+/// #5771], and the player's body's.
+fn shape_layers() -> RenderLayers {
+    RenderLayers::from_layers(&[Slot::A.place(), Slot::B.place(), Slot::C.place(), crate::sky::SHADOW_LAYER, crate::sky::BODY_LAYER])
+}
+
+/// A placed light starts (`cast`) or stops casting: [`CastingLight`] and the layers it draws
+/// its casters from ([`casting_layers`]), or neither: back on its place's twin of the world's
+/// layer in a seamless doors place of slot B or C (`placed`), else on no layers of its own, as
+/// before it cast. Taking the layers off a twin light put it on the default layer 0, where
+/// it lit the other place [design, #5771].
+fn set_casting(c: &mut EntityCommands, cast: bool, placed: Option<&PlaceLayered>) {
+    match (cast, placed) {
+        (true, _) => c.insert((CastingLight, casting_layers(placed.map_or(0, |p| p.0.place())))),
+        (false, Some(p)) => c.remove::<CastingLight>().insert(crate::place_layers::twin(p.0, &RenderLayers::default())),
+        (false, None) => c.remove::<(CastingLight, RenderLayers)>(),
+    };
 }
 
 /// The sides of the near and the far cube texture (0: no far texture) for a choice
@@ -1665,18 +1740,19 @@ fn casting_layers() -> RenderLayers {
 ///
 /// | Choice | Near | Far |
 /// |---|---|---|
-/// | Performance | 512 (1024 with Shadow resolution 4096) | none: one texture |
+/// | Performance | 512 (even with Shadow resolution 4096, #6218) | none: one texture |
 /// | Quality | 1024 | 512 |
 ///
 /// With a lamp close over a caster a 512 map's texels showed as blocks along its shadow's
 /// edge; such a lamp is a near one. A far lamp's shadow covers few pixels. A cube costs its
 /// side squared: Quality with every lamp at 1024 took 1.4 GB for 28 lamps with their
 /// static caches ([`cube_texture_mb`], logged), the near eight at 1024 and the rest at 512
-/// take 0.7 GB.
-pub fn cube_sides(choice: usize, directional: usize) -> (usize, usize) {
+/// take 0.7 GB. Performance stays at 512 at every directional shadow resolution so it never
+/// allocates more cube VRAM than Quality (#6218).
+pub fn cube_sides(choice: usize, _directional: usize) -> (usize, usize) {
     match choice {
         2 => (1024, 512),
-        _ => (if directional >= 4096 { 1024 } else { 512 }, 0),
+        _ => (512, 0),
     }
 }
 
@@ -1858,7 +1934,7 @@ fn shadow_lights(
     skinned: Query<Skinned, Without<NotShadowCaster>>,
     names: Query<&Name>,
     joints: Query<Ref<GlobalTransform>>,
-    (mut removed, every): (RemovedComponents<Mesh3d>, Query<EveryCaster, EveryCasterFilter>),
+    (mut removed, every, twins, staged): (RemovedComponents<Mesh3d>, Query<EveryCaster, EveryCasterFilter>, Query<&PlaceLayered>, crate::world::StagedHold),
     mut logged: Local<Option<Logged>>,
 ) {
     let _timed = Timed::start(0);
@@ -1888,14 +1964,16 @@ fn shadow_lights(
 
     // 1. Which lights cast: the placed ones (with grass fires and attached lights) up to
     // their cap; apart from them, the transients the camera sees, up to theirs within a
-    // shorter reach.
+    // shorter reach. Not the lights of the place staged behind a seamless door: nobody sees
+    // it, and at its own coordinates its lamps can be nearer the camera than the current
+    // place's, which would lose their shadows to them [design, #5771].
     // Sets: every light in the world is looked up in them a few times a frame.
     let (chosen, transients): (EntityHashSet, EntityHashSet) = match (tune, at) {
         (Some(t), Some(at)) if reach > 0.0 => {
             let mut placed: Vec<(Entity, (f32, f32))> = Vec::new();
             let mut quick: Vec<(Entity, (f32, f32))> = Vec::new();
             for (e, place, vis, _, point, spot, moving, _, _, casting, source) in &lights {
-                if !vis.get() {
+                if !vis.get() || crate::world::in_staged_place(&staged, e) {
                     continue;
                 }
                 let (range, intensity) = match (&point, &spot) {
@@ -2188,7 +2266,7 @@ fn shadow_lights(
     // a grid once more than a few shapes moved ([`LampGrid`]), and a lamp that draws in full
     // anyway (fresh or every face marked) and faces already marked are not tested again: a
     // reference toggled or faded in town changes thousands of shapes in a frame.
-    let layers = casting_layers();
+    let layers = shape_layers();
     if tune.is_none() {
         // Off: nothing is followed; switched on again, every caster is looked at anew.
         if state.seeded {
@@ -2710,14 +2788,8 @@ fn shadow_lights(
                 (s.shadow_depth_bias, s.shadow_normal_bias) = bias;
             }
         }
-        match (cast, casting) {
-            (true, false) => {
-                commands.entity(e).insert((CastingLight, casting_layers()));
-            }
-            (false, true) => {
-                commands.entity(e).remove::<(CastingLight, RenderLayers)>();
-            }
-            _ => {}
+        if cast != casting {
+            set_casting(&mut commands.entity(e), cast, twins.get(e).ok());
         }
     }
     if out.slots != state.slots {
@@ -2994,6 +3066,44 @@ mod tests {
         assert_eq!(app.world().resource::<PointLightShadowMap>().size, side);
     }
 
+    /// A placed light in a seamless doors place of slot B (#5771) that starts casting and
+    /// stops again ends on its place's layer 5, where `place_layers::tag` put it: the plain
+    /// casting layers put it on layer 0, and taking them off left it on the default layer 0,
+    /// lighting the other place.
+    #[test]
+    fn a_slot_b_light_that_starts_and_stops_casting_ends_on_its_place_layer() {
+        use crate::place_layers::PlaceRoot;
+        use crate::sky::{BODY_LAYER, SHADOW_LAYER};
+        use bevy::ecs::world::CommandQueue;
+        let mut world = World::new();
+        let mut tag = Schedule::default();
+        tag.add_systems(crate::place_layers::tag);
+        let root = world.spawn(PlaceRoot { slot: Slot::B }).id();
+        let light = world.spawn((PointLight::default(), ChildOf(root))).id();
+        let plain = world.spawn(PointLight::default()).id();
+        tag.run(&mut world);
+        assert_eq!(world.get::<RenderLayers>(light), Some(&RenderLayers::layer(5)));
+        let mut set = |world: &mut World, e: Entity, cast: bool| {
+            let mut queue = CommandQueue::default();
+            let placed = world.get::<PlaceLayered>(e).copied();
+            set_casting(&mut Commands::new(&mut queue, world).entity(e), cast, placed.as_ref());
+            queue.apply(world);
+            tag.run(world);
+        };
+        set(&mut world, light, true);
+        assert_eq!(world.get::<RenderLayers>(light), Some(&RenderLayers::from_layers(&[5, SHADOW_LAYER, BODY_LAYER])));
+        assert!(world.get::<CastingLight>(light).is_some());
+        set(&mut world, light, false);
+        assert_eq!(world.get::<RenderLayers>(light), Some(&RenderLayers::layer(5)));
+        assert!(world.get::<CastingLight>(light).is_none());
+        // Outside the places' roots (slot A as before): the world's layer while it casts, no
+        // layers of its own after.
+        set(&mut world, plain, true);
+        assert_eq!(world.get::<RenderLayers>(plain), Some(&RenderLayers::from_layers(&[0, SHADOW_LAYER, BODY_LAYER])));
+        set(&mut world, plain, false);
+        assert_eq!(world.get::<RenderLayers>(plain), None);
+    }
+
     #[test]
     fn the_choices_are_the_sun_shadows_rows_and_each_on_choice_is_tuned() {
         assert_eq!(CHOICES, crate::shadow_rate::SUN_SHADOW_CHOICES);
@@ -3186,9 +3296,17 @@ mod tests {
         assert_eq!(free_slot([3, 1, 0, 2].into_iter()), 4);
         assert_eq!(free_slot([1, 2].into_iter()), 0);
         assert_eq!(cube_sides(1, 2048), (512, 0));
-        assert_eq!(cube_sides(1, 4096), (1024, 0));
+        assert_eq!(cube_sides(1, 4096), (512, 0));
         assert_eq!(cube_sides(2, 2048), (1024, 512));
         assert_eq!(cube_sides(2, 4096), (1024, 512));
+        // #6218: Performance stays well under Quality's cube VRAM even at 4096 directional
+        // shadows, and aligned_demand does not round steady-state pools past their cap.
+        assert_eq!(aligned_demand(17, POOL_ALIGN, 17), 17);
+        assert_eq!(aligned_demand(10, POOL_ALIGN, 10), 10);
+        assert_eq!(aligned_demand(18, POOL_ALIGN, 17), 20);
+        let perf_peak = 2.0 * cube_texture_mb(cube_sides(1, 4096).0, aligned_demand(17, POOL_ALIGN, 17));
+        let qual_peak = 2.0 * (cube_texture_mb(cube_sides(2, 4096).0, aligned_demand(10, POOL_ALIGN, 10)) + cube_texture_mb(cube_sides(2, 4096).1, 24));
+        assert!(perf_peak < qual_peak, "Performance ({perf_peak:.1} MB) stays below Quality ({qual_peak:.1} MB)");
         // The near eight of 28 lamps at 1024 and the rest at 512, with their caches, against
         // all at 1024.
         let tiered = 2.0 * (cube_texture_mb(1024, 8) + cube_texture_mb(512, 20));
@@ -3299,6 +3417,33 @@ mod tests {
         state.spot_slots.clear();
         state.update_pool_capacities(mode, 0, 0, 10.0);
         assert_eq!(state.spot_capacity, 12, "keep room even when the spot pool is empty");
+    }
+
+    #[test]
+    fn transients_casting_use_their_reserve_and_do_not_grow_the_room() {
+        // #6611: 6 lamps and the Quality reserve of 2 make a room of 8; two muzzle flashes
+        // casting took it to 12 (counted in the slots and in the reserve).
+        assert_eq!(transient_reserve(6, 0, 2), 2);
+        assert_eq!(transient_reserve(6, 1, 2), 1);
+        assert_eq!(transient_reserve(6, 2, 2), 0);
+        assert_eq!(transient_reserve(6, 3, 2), 0, "more than the cap: no reserve, never negative");
+        assert_eq!(transient_reserve(0, 1, 2), 0, "no lamps: nothing kept");
+
+        let e = |n: u32| Entity::from_raw_u32(n).unwrap();
+        let mode = tuning(2);
+        let mut state = LampShadowState::default();
+        for n in 0..6 {
+            state.slots.insert(e(n), n);
+            state.lamps.insert(e(n), test_state(false, 0));
+        }
+        state.update_pool_capacities(mode, 0, 0, 0.0);
+        assert_eq!(state.capacity, 8, "6 lamps and the reserve of 2");
+        for n in 6..8 {
+            state.slots.insert(e(n), n);
+            state.lamps.insert(e(n), LampState { transient: true, ..test_state(true, 0) });
+        }
+        state.update_pool_capacities(mode, 0, 0, 0.1);
+        assert_eq!(state.capacity, 8, "the two flashes fill the reserve: no new texture");
     }
 
     #[test]
@@ -3913,5 +4058,33 @@ mod tests {
         let wall = Aabb::from_min_max(Vec3::new(-128.0, -8.0, -128.0), Vec3::new(128.0, 8.0, 128.0));
         assert_eq!(fixture_gap(Vec3::new(0.0, 12.0, 0.0), &Affine3A::IDENTITY, &wall), None);
         assert!(!is_fixture(Vec3::new(0.0, 12.0, 0.0), &Affine3A::IDENTITY, &wall));
+    }
+
+    /// #5771: the lights of the place staged behind a seamless door take none of the lamp
+    /// shadows' budget: nobody sees that place, and at its own coordinates its lamps can
+    /// stand nearer the camera than the current place's (the Bison Steve hotel's two floors
+    /// share theirs), which lost their shadows to them.
+    #[test]
+    fn the_staged_places_lights_take_none_of_the_shadow_budget() {
+        use crate::world::{StagedRoot, WorldRoot};
+        let mut sky = crate::sky::SkyState::default();
+        (sky.shadow_distance, sky.shadow_reach) = (4000.0, 1.0);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<PointLightShadowMap>()
+            .insert_resource(sky)
+            .add_plugins(LightShadowsPlugin(LightShadowMode::Quality));
+        let world = app.world_mut();
+        world.spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::default()));
+        let (current, staged) = (world.spawn(WorldRoot).id(), world.spawn(StagedRoot).id());
+        let mut lamp = |at: f32, root: Entity| {
+            let light = PointLight { range: 600.0, intensity: 1000.0, ..default() };
+            world.spawn((light, ShadowSource(SourceKind::Attached), GlobalTransform::from_translation(Vec3::new(0.0, 0.0, -at)), InheritedVisibility::VISIBLE, ChildOf(root))).id()
+        };
+        let (here, there) = (lamp(300.0, current), lamp(100.0, staged));
+        app.update();
+        let lamps = &app.world().resource::<LampShadowState>().lamps;
+        assert!(lamps.contains_key(&here), "the current place's lamp casts");
+        assert!(!lamps.contains_key(&there), "the staged place's, nearer, does not");
     }
 }

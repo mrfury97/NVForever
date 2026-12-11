@@ -11,7 +11,7 @@ use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
-use fnv_actor::locomotion::{choose, direction, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
+use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, Dir, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
 use fnv_nav::follow::{heading_delta, SPOT_TURN_RATE, SPOT_TURN_START};
 use nvf_assets::actor::{bind_clip, clip_binding, ClipSource, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer, PoseMask, MAX_LAYERS};
@@ -231,18 +231,7 @@ impl ClipSet {
     pub fn with_replacements_for_stances(&self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, paths: &[String], stances: &[&str]) -> (ClipSet, usize) {
         let mut set = self.clone();
         let mut n = 0;
-        let stances: Vec<String> = stances.iter().map(|s| s.to_ascii_lowercase()).collect();
-        for p in paths {
-            let p = p.replace('/', "\\");
-            let stem = p.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-            let stem = stem.strip_suffix(".kf").unwrap_or(&stem);
-            let Some(m) = Move::ALL.into_iter().find(|m| {
-                let group = m.group().to_ascii_lowercase();
-                stances.iter().any(|stance| stem == format!("{stance}{group}"))
-            }) else {
-                continue;
-            };
-            let path = format!("meshes\\{p}");
+        for (m, path) in replacement_files(paths, stances) {
             let Some(clip) = ctx.clip(&path) else { continue };
             let info = ClipInfo::from_parts(clip.start, clip.stop, &clip.text_keys, clip.accum_track());
             set.clips.insert(m, SetClip { bound: Arc::new(bind_move(skel, clip, m)), info, path });
@@ -396,6 +385,26 @@ impl ClipSet {
         let line = format!("{folder} {what}: {} of {} moves from hurt\\: {}", moves.len(), set.clips.len(), moves.join("; "));
         Some((set, line))
     }
+}
+
+/// The files among `paths` (script replacements, under meshes) that take a move of one of
+/// `stances` in [`ClipSet::with_replacements_for_stances`], with that move, as `meshes\…`
+/// paths: those it reads.
+pub fn replacement_files(paths: &[String], stances: &[&str]) -> Vec<(Move, String)> {
+    let stances: Vec<String> = stances.iter().map(|s| s.to_ascii_lowercase()).collect();
+    paths
+        .iter()
+        .filter_map(|p| {
+            let p = p.replace('/', "\\");
+            let stem = p.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+            let stem = stem.strip_suffix(".kf").unwrap_or(&stem);
+            let m = Move::ALL.into_iter().find(|m| {
+                let group = m.group().to_ascii_lowercase();
+                stances.iter().any(|stance| stem == format!("{stance}{group}"))
+            })?;
+            Some((m, format!("meshes\\{p}")))
+        })
+        .collect()
 }
 
 /// Apply the in-place policy for the selected move, including script replacements
@@ -778,9 +787,9 @@ impl Locomotion {
         let v = [self.velocity[0] / pace, self.velocity[1] / pace];
         let speed = v[0].hypot(v[1]);
         self.gait_speed += (speed - self.gait_speed) * (1.0 - (-dt.max(0.0) / GAIT_SMOOTHING).exp());
-        let mut choice = choose(|m| set.info(m), v, self.turn);
+        let (mut choice, dir) = choose_with_speed(|m| set.info(m), v, speed, self.turn);
         let cur = self.blend.cur.mv;
-        if let Some(kept) = held_gait(set, cur, choice.mv, v, self.gait_speed) {
+        if let Some(kept) = held_gait(set, cur, choice.mv, speed, dir, self.gait_speed) {
             choice = kept;
         }
         if choice.mv.is_moving() {
@@ -976,12 +985,12 @@ const GAIT_SMOOTHING: f32 = 0.2;
 
 /// The walk or run clip `cur` kept instead of `chosen`, when the two are the same move at
 /// the other gait and the smoothed speed `gait` has not gone [`GAIT_HYSTERESIS`] past the
-/// switch point; its rate for the speed of `v`.
-fn held_gait(set: &ClipSet, cur: Move, chosen: Move, v: [f32; 2], gait: f32) -> Option<Choice> {
+/// switch point; its rate for the unsmoothed `speed`.
+fn held_gait(set: &ClipSet, cur: Move, chosen: Move, speed: f32, dir: Option<Dir>, gait: f32) -> Option<Choice> {
     if !cur.is_moving() || !chosen.is_moving() || cur == chosen {
         return None;
     }
-    let dir = direction(v);
+    let dir = dir?;
     let (walk, run) = (Move::moving(dir, false), Move::moving(dir, true));
     if !((cur == walk && chosen == run) || (cur == run && chosen == walk)) {
         return None;
@@ -991,7 +1000,6 @@ fn held_gait(set: &ClipSet, cur: Move, chosen: Move, v: [f32; 2], gait: f32) -> 
         return None;
     }
     let switch = (w.speed * r.speed).sqrt();
-    let speed = v[0].hypot(v[1]);
     let keep = if cur == walk { gait < switch * GAIT_HYSTERESIS } else { gait > switch / GAIT_HYSTERESIS };
     let c = if cur == walk { w } else { r };
     keep.then(|| Choice { mv: cur, rate: (speed / c.speed).clamp(RATE_MIN, RATE_MAX) })
@@ -1088,6 +1096,7 @@ type ActorAnimParts = (
     Option<&'static mut crate::creature_stance::CreatureStance>,
     Option<&'static Name>,
     Option<&'static crate::talk_clips::TalkClip>,
+    Option<&'static crate::limbs::ActorRig>,
 );
 
 /// Actors posed in one task of [`drive`] on the compute pool.
@@ -1111,6 +1120,7 @@ pub fn drive(
     mut posed_this_frame: Option<ResMut<PosedActorsThisFrame>>,
     mut lod_state: Local<EntityHashMap<ActorLodState>>,
     mut frame: Local<u64>,
+    kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
 ) {
     let t0 = std::time::Instant::now();
     *frame = frame.wrapping_add(1);
@@ -1120,6 +1130,7 @@ pub fn drive(
     }
     let cam = camera.single().ok();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
+    let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     let mut items: Vec<_> = actors.iter_mut().collect();
     let mut jobs: Vec<(&mut ActorAnimItem, bool, f32)> = Vec::with_capacity(items.len());
     for it in &mut items {
@@ -1168,7 +1179,7 @@ pub fn drive(
         let mut c = ActorAnimCost::default();
         let (mut scratch, mut out) = (Vec::new(), Vec::new());
         for (item, written, eff_dt) in chunk.iter_mut() {
-            drive_one(item, *written, *eff_dt, now, &mut scratch, &mut out, &mut c);
+            drive_one(item, *written, *eff_dt, now, target_scale, &mut scratch, &mut out, &mut c);
         }
         (c, out)
     };
@@ -1194,9 +1205,14 @@ type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>
 /// One actor of [`drive`]: its clips chosen and blended and its bones sampled into
 /// `out` (written by the caller); `written` is [`BlendPlayer::written_since`] for a dead
 /// one. Only the actor's own components are touched.
-fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
-    let (_entity, lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk) = item;
-    let (flinch, seated, idle, name, talk) = (*flinch, *seated, *idle, *name, *talk);
+#[allow(clippy::too_many_arguments)]
+fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, target_scale: Option<(u32, f32)>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
+    let (_entity, lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig) = item;
+    let (flinch, seated, idle, name, talk, rig) = (*flinch, *seated, *idle, *name, *talk, *rig);
+    let dt = match (target_scale, rig) {
+        (Some((target, scale)), Some(rig)) if rig.reference == target => dt * scale,
+        _ => dt,
+    };
     // Set below for a standing actor's idle only.
     player.over_movement = 0;
     player.pose_only = None;
@@ -1734,7 +1750,7 @@ mod tests {
         assert!(step > 0.0);
         // The turn rate that goes with a step makes the chooser play the turn clips.
         let s = set();
-        let turn = |step: f32| choose(|m| s.info(m), [0.0; 2], -step / dt).mv;
+        let turn = |step: f32| fnv_actor::locomotion::choose(|m| s.info(m), [0.0; 2], -step / dt).mv;
         assert_eq!(turn(SPOT_TURN_RATE * dt), Move::TurnRight);
         assert_eq!(turn(-SPOT_TURN_RATE * dt), Move::TurnLeft);
     }
@@ -2020,6 +2036,37 @@ mod tests {
             s.clips.insert(m, SetClip { bound: bound.clone(), info: ClipInfo { duration, speed, foot_phase: 0.3, blend_time: 0.2 }, path: format!("mt{}.kf", m.group()) });
         }
         Arc::new(s)
+    }
+
+    #[test]
+    fn precomputed_gait_keeps_the_same_rate_at_hysteresis_edges() {
+        let mut set = (*set()).clone();
+        let mut run = set.clips[&Move::Forward].clone();
+        run.info.speed = 353.88;
+        set.clips.insert(Move::FastForward, run);
+        let walk = Move::Forward;
+        let run = Move::FastForward;
+        let switch = (set.info(walk).unwrap().speed * set.info(run).unwrap().speed).sqrt();
+        let upper = switch * GAIT_HYSTERESIS;
+        let lower = switch / GAIT_HYSTERESIS;
+        let fast_speed = switch.next_up();
+        let walk_speed = switch.next_down();
+
+        let (picked_fast, fast_dir) = choose_with_speed(|m| set.info(m), [0.0, fast_speed], fast_speed, 0.0);
+        assert_eq!(picked_fast.mv, run);
+        let kept_walk = held_gait(&set, walk, run, fast_speed, fast_dir, upper.next_down()).unwrap();
+        assert_eq!(kept_walk.mv, walk);
+        assert_eq!(kept_walk.rate.to_bits(), (fast_speed / set.info(walk).unwrap().speed).clamp(RATE_MIN, RATE_MAX).to_bits());
+        assert!(held_gait(&set, walk, run, fast_speed, fast_dir, upper).is_none());
+
+        let (picked_walk, walk_dir) = choose_with_speed(|m| set.info(m), [-0.0, walk_speed], walk_speed, 0.0);
+        assert_eq!(picked_walk.mv, walk);
+        let kept_run = held_gait(&set, run, walk, walk_speed, walk_dir, lower.next_up()).unwrap();
+        assert_eq!(kept_run.mv, run);
+        assert_eq!(kept_run.rate.to_bits(), (walk_speed / set.info(run).unwrap().speed).clamp(RATE_MIN, RATE_MAX).to_bits());
+        assert!(held_gait(&set, run, walk, walk_speed, walk_dir, lower).is_none());
+        assert!(held_gait(&set, run, Move::Idle, 0.0, None, lower).is_none());
+        assert!(held_gait(&set, run, Move::Backward, walk_speed, Some(Dir::Backward), lower).is_none());
     }
 
     // [design, #2352] Synthetic idle: an animated wing (node 1), head (0), and root

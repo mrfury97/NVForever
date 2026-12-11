@@ -38,7 +38,22 @@ NVFOREVER_HOME=<a folder of its own> nvforever --data <Data> --play --new-game \
 - Set `NVFOREVER_HOME` to a folder of its own: the game autosaves after travel, and early runs
   overwrote the player's own autosave slot.
 - Test aids the runs use: `NVF_PLAY_TEST_SCRIPT_MENUS=900`, `NVF_PLAY_AIDS_FROM_SCRIPTS=1`,
-  `NVF_PLAY_TEST_UNATTENDED=1` (and `NVF_PLAY_TEST_INTRO_SKIP=1` from a new game).
+  `NVF_PLAY_TEST_UNATTENDED=1` (and `NVF_PLAY_TEST_INTRO_SKIP=1` from a new game), and
+  `NVF_PLAY_TEST_MUTE=1` unless the caller's environment sets it (`0` to hear the games): the
+  output device plays silence while the sound runs on as heard (engine/nvf-play/src/audio_out.rs).
+
+The pilot's performance options can be used independently.
+
+- `--pilot-fast-voice` requires `--no-voice`. Each spoken response lasts 50 ms. The
+  dialogue runtime still begins and ends lines, emits their events and runs result scripts.
+- `--pilot-low-render` draws up to 15 frames per second during play and draws at the
+  usual cadence while a loading cover is up. Asset uploads and pipeline compilation
+  continue between draws. The player still moves and targets through the simulation.
+- `--pilot-speed N` accepts speeds from 1 to 12, including fractions. Above 1, the main
+  schedule runs multiple 1/60 s steps between render extractions. During loading it
+  runs one step per outer frame so the renderer and streamers can release the cover.
+  Pilot waits and deadlines use the fixed-step clock. The requested speed assumes
+  60 outer frames per second, so actual throughput depends on available CPU time.
 
 ## 3. What a step becomes
 
@@ -131,6 +146,19 @@ that stop a quest (`no_way_out`, `unreachable`, `never_came`, `chain_abandoned`)
 own trouble; each row says what was still done the headless way. With 217 chains and two games at
 once a full pass takes about a day; `--skip-fail` leaves out the 51 `fail-*` chains (a
 quest's failure paths).
+
+`batch.py --low-load` uses Vanilla graphics and a 320×180 window. It writes the
+rendering settings in its own `<home>/batch-low-load-<slot>` directory and runs both
+children at reduced process priority. An explicit `--size` chooses the window size.
+Use `--fast-voice`, `--low-render`, and `--speed N` to pass the individual engine
+options. `--fast` enables them together with `--low-load` at 2×. An explicit
+`--speed` overrides the combo's multiplier.
+
+`batch.py --reuse-process --chunk-size 16` groups chains that use the same start save.
+Each worker starts once, then restores that save between chains while keeping decoded
+assets and the renderer warm. The worker writes each report atomically. If it crashes or
+reaches a chain's wall-clock deadline, the batch records the affected chain and starts a
+fresh worker for the rest. Chains that need a new game get their own process.
 
 A mod list (Tale of Two Wastelands, #2761): `tools/smoke/pilot/mo2_merge.py --instance <MO2 folder>
 --profile <name> --out <folder>` writes the profile merged into a game folder of its own as hard

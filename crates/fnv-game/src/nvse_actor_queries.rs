@@ -112,6 +112,35 @@ mod tests {
         }
     }
 
+    /// A condition run on the linked reference runs on SetLinkedReference's link, as
+    /// GetLinkedRef and the package targets read it (#7058).
+    #[test]
+    fn a_condition_run_on_the_linked_reference_follows_set_linked_reference() {
+        use crate::cond::{Cmp, Condition, Operand, RunOn, IS_HORSE_STOLEN};
+        let f = fixture(); let mut g = game(&f);
+        let actor = FormId(0x301);
+        let c = Condition { cmp: Cmp::Eq, or: false, run_on: RunOn::LinkedReference, function: IS_HORSE_STOLEN, params: Vec::new(), rhs: Operand::Value(0.0) };
+        // The record links the actor to nothing.
+        assert_eq!(g.eval_conditions(std::slice::from_ref(&c), Some(actor), None, "test")[0].on, None);
+        g.jip2.links.insert(actor, FormId(0x310));
+        assert_eq!(g.eval_conditions(std::slice::from_ref(&c), Some(actor), None, "test")[0].on, Some(0x310));
+    }
+
+    /// A Use Weapon package whose target 2 is the linked reference shoots at
+    /// SetLinkedReference's link (#7058).
+    #[test]
+    fn a_use_weapon_package_at_the_linked_reference_follows_set_linked_reference() {
+        use crate::package::PackageType;
+        let mut f = fixture();
+        let package = FormId(0x842);
+        f.data.package_defs.insert(package, PackageDef { ty: PackageType::UseWeapon, target2: Some(Target { kind: TargetKind::LinkedReference, count_distance: 0 }), ..Default::default() });
+        let mut g = game(&f);
+        let actor = FormId(0x301);
+        assert!(g.package_weapon_use(actor, package).is_none(), "no linked reference: nobody to shoot");
+        g.jip2.links.insert(actor, FormId(0x310));
+        assert_eq!(g.package_weapon_use(actor, package).map(|u| u.target), Some(FormId(0x310)));
+    }
+
     #[test]
     fn package_target_keeps_omitted_self_and_explicit_empty_receiver_distinct_at_the_vm() {
         let f = fixture(); let mut g = game(&f);

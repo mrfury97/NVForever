@@ -72,9 +72,58 @@ fn set_wanted(on: bool) {
     bevy::render::view::window::NVF_HDR_SURFACE.store(on, Relaxed);
 }
 
+/// The window system the game window belongs to, as its handle says (#6667).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowSystem {
+    Windows,
+    Wayland,
+    /// An X11 window: an X11 desktop, or XWayland on a Wayland one.
+    X11,
+    Other,
+}
+
+impl WindowSystem {
+    fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
+        use wgpu::rwh::RawWindowHandle as H;
+        match handle.get_window_handle() {
+            H::Win32(_) | H::WinRt(_) => Self::Windows,
+            H::Wayland(_) => Self::Wayland,
+            H::Xlib(_) | H::Xcb(_) => Self::X11,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The corner text for HDR asked for on a window whose surface offers none, naming the likely
+/// reason for that window system [design, #6667]. An X11 window offers no HDR format at all
+/// [observed: a player's log, Linux X11 window, NVIDIA: only 8-bit sRGB formats offered].
+fn no_hdr_text(system: WindowSystem) -> &'static str {
+    match system {
+        WindowSystem::Windows => "HDR asked for, but this screen offers no HDR (Windows HDR off?)",
+        WindowSystem::X11 => "HDR asked for, but an X11 window offers no HDR (it needs a Wayland window)",
+        WindowSystem::Wayland => "HDR asked for, but this screen offers no HDR (HDR off in the desktop's display settings?)",
+        WindowSystem::Other => "HDR asked for, but this screen offers no HDR",
+    }
+}
+
+/// The start's line naming the window system on Linux, once (#6667).
+fn log_window_system(windows: Query<&bevy::window::RawHandleWrapper, With<bevy::window::PrimaryWindow>>, mut done: Local<bool>) {
+    if *done || !cfg!(target_os = "linux") {
+        return;
+    }
+    let Ok(handle) = windows.single() else { return };
+    *done = true;
+    let what = match WindowSystem::of(handle) {
+        WindowSystem::Wayland => "a Wayland window",
+        WindowSystem::X11 => "an X11 window (an X11 desktop, or XWayland)",
+        _ => "another kind",
+    };
+    info!("window: the game window is {what}");
+}
+
 /// The corner message that says what the screen shows, each time it changes after the start:
 /// HDR with its peak and paper white, SDR, or HDR asked for on a screen that offers none.
-fn announce(mut last: Local<Option<(bool, bool)>>, messages: Option<ResMut<nvf_play::corner_messages::CornerMessages>>) {
+fn announce(mut last: Local<Option<(bool, bool)>>, messages: Option<ResMut<nvf_play::corner_messages::CornerMessages>>, windows: Query<&bevy::window::RawHandleWrapper, With<bevy::window::PrimaryWindow>>) {
     let now = (on(), bevy::render::view::window::NVF_HDR_SURFACE_ACTIVE.load(Relaxed));
     if !bevy::render::view::window::NVF_HDR_SURFACE_DECIDED.load(Relaxed) || *last == Some(now) {
         return;
@@ -83,14 +132,14 @@ fn announce(mut last: Local<Option<(bool, bool)>>, messages: Option<ResMut<nvf_p
     *last = Some(now);
     let text = match now {
         (_, true) => format!("HDR on: scRGB, peak {} nits, paper white {} nits", peak_nits(), paper_nits()),
-        (true, false) => "HDR asked for, but this screen offers no HDR (Windows HDR off?)".to_string(),
+        (true, false) => no_hdr_text(windows.single().map(WindowSystem::of).unwrap_or(if cfg!(windows) { WindowSystem::Windows } else { WindowSystem::Other })).to_string(),
         (false, false) => "HDR off: SDR output".to_string(),
     };
     info!("hdr: {text}");
     if let Some(mut m) = messages {
         // At the start only when HDR was asked for; every change after it.
         if !first || now.0 {
-            m.push(nvf_play::script_events::Note { text, icon: None, seconds: Some(4.0) });
+            m.push(nvf_play::script_events::Note { text, seconds: Some(4.0), ..Default::default() });
         }
     }
 }
@@ -301,7 +350,7 @@ impl Plugin for HdrPlugin {
         if std::env::var("NVF_HDR").is_ok_and(|v| v.trim() == "1") {
             bevy::render::view::window::NVF_HDR_SURFACE.store(true, Relaxed);
         }
-        app.add_systems(Update, (mark_started, follow_monitor, announce));
+        app.add_systems(Update, (mark_started, follow_monitor, announce, log_window_system));
         crate::hdr_calibrate::add(app);
         bevy::asset::embedded_asset!(app, "hdr_expand.wesl");
         let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
@@ -500,6 +549,17 @@ mod tests {
         let out = expand([5.0, 2.5, 0.5], 3.0, 0.0, 6.0);
         let ratio = (out[0] - 1.0) / (out[1] - 1.0);
         assert!((ratio - 4.0 / 1.5).abs() < 1e-3, "{ratio}");
+    }
+
+    #[test]
+    fn no_hdr_text_names_the_window_system() {
+        use super::{no_hdr_text, WindowSystem};
+        assert!(no_hdr_text(WindowSystem::Windows).contains("Windows HDR off?"));
+        let x11 = no_hdr_text(WindowSystem::X11);
+        assert!(x11.contains("X11") && x11.contains("Wayland") && !x11.contains("Windows"), "{x11}");
+        let wayland = no_hdr_text(WindowSystem::Wayland);
+        assert!(wayland.contains("desktop") && !wayland.contains("Windows"), "{wayland}");
+        assert!(!no_hdr_text(WindowSystem::Other).contains("Windows"));
     }
 
     #[test]

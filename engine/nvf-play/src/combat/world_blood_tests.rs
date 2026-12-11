@@ -22,6 +22,10 @@ const BODY: FormId = FormId(0xb30);
 /// `blood_set` (or none), the weapon with its impact data set or without one; every
 /// impact sent.
 fn shoot(blood_set: Option<FormId>, weapon_set: bool) -> (Vec<ImpactFx>, u32) {
+    shoot_with(blood_set, weapon_set, false)
+}
+
+fn shoot_with(blood_set: Option<FormId>, weapon_set: bool, emp_immune: bool) -> (Vec<ImpactFx>, u32) {
     let mut a = app();
     let organic = IMPACT_MATERIALS.iter().position(|m| *m == "organic").unwrap();
     let mut forms = FxForms::default();
@@ -37,6 +41,9 @@ fn shoot(blood_set: Option<FormId>, weapon_set: bool) -> (Vec<ImpactFx>, u32) {
     a.insert_resource(crate::sfx::Sfx::new(forms));
     {
         let mut c = a.world_mut().resource_mut::<Combat>();
+        if emp_immune {
+            c.forms.weapons.get_mut(&GUN).expect("CriticalHitGun").resist = Some("EMP Resistance".into());
+        }
         let part = fnv_combat::data::BodyPart { severable_impact_dataset: blood_set, ..Default::default() };
         c.forms.body_parts.insert(BODY, BodyPartData { edid: None, model: None, parts: vec![part], ragdoll: None });
         // A roll that wins at any chance above 0.005 (the first of this seed is 0.004).
@@ -49,6 +56,9 @@ fn shoot(blood_set: Option<FormId>, weapon_set: bool) -> (Vec<ImpactFx>, u32) {
             phys.world.add_terrain(grid, &vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE]);
         }
         phys.world.update_queries();
+    }
+    if emp_immune {
+        query(&mut a, &format!("ref target\nlet target := StringToRef \"{:08X}\"\ntarget.SetAV EMPResist 100", TARGET.0));
     }
     query(&mut a, &format!("ref source\nlet source := StringToRef \"{:08X}\"\nsource.AddItem CriticalHitGun 10 1", SHOOTER.0));
     query(&mut a, &format!("ref source\nlet source := StringToRef \"{:08X}\"\nsource.FireWeapon CriticalHitGun", SHOOTER.0));
@@ -100,4 +110,11 @@ fn a_weapon_without_an_impact_data_set_still_splatters_the_parts_blood() {
     assert_eq!(splatters.len(), 1, "{impacts:?}");
     assert_eq!(splatters[0].impact, BLOOD);
     assert_eq!(sent, 1);
+}
+
+#[test]
+fn a_zero_damage_emp_immune_shot_leaves_no_world_blood_splatter() {
+    let (impacts, sent) = shoot_with(Some(BLOOD_SET), true, true);
+    assert!(!impacts.iter().any(|i| i.splatter), "100% EMP-immune 0-damage hit must not splatter floor blood: {impacts:?}");
+    assert_eq!(sent, 0);
 }

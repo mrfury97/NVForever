@@ -19,6 +19,9 @@ Paths compare without regard to case [decision: as the first slice, knvse-anim.m
 | GetAnimCurrentTime `path` | the sequence's offset plus the actor's clock [documented: "the sum of the offset field … and … GetGlobalAnimTime"]; a sequence starting to play (PlayAnimationPath, ActivateAnim, the blends) gets the offset that makes its time 0 [observed: knvse2, under 0.1 the frame after PlayAnimationPath] |
 | SetAnimCurrentTime `path time` | from the next frame, the offset that makes the current time `time` [documented; observed: knvse2, the same frame still reads the time from before, the next 1.5 and a frame] |
 
+- **First-person Pip-Boy device clip (`KnvseState::pipboy_sequence`, `#6916`):**
+  [design] While the first-person Pip-Boy arm clip is posed on `TAG_PIPBOY`, `anim_state.rs` publishes its sampled time to `Game::publish_pipboy_sequence` (`KnvseState::pipboy_sequence`) separately from the body's `AnimState::clip`, so `GetAnimCurrentTime` on that `.kf` reports the live device pose, `SetAnimCurrentTime` seeks it clamped to `[start, stop]` while held open, and `IsAnimPlayingAlt "PipBoy"` reads `1` across raising, held, and lowering ([hypothesis]: whether the original reads `1` during raising/lowering or only while held).
+
 ## 2. Weights, additive poses, text keys, attributes
 
 [design: pipboy.md §2, first-person script animations] The player's first-person

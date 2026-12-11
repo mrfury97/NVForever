@@ -4,8 +4,11 @@
 //! - several handlers for one event run **newest first** [observed: ev.order];
 //! - a handler that declares fewer parameters than the event passes never runs
 //!   [observed: ev.noparams, ev.oneparam]; NVForever logs why [decision];
-//! - registrations are not saved: a load starts with none [documented for the ragdoll
-//!   event; hypothesis for the others, jip-events.md §1].
+//! - registrations are not saved: `SetOnRagdollEventHandler` is flushed on load
+//!   [documented: GECK Wiki SetOnRagdollEventHandler], while other loaded-`SCPT`
+//!   handlers carry across same-session loads [hypothesis; design: excludes lambdas,
+//!   `CompileScript` handles, array filters, and dynamic `0xFF` ref filters;
+//!   jip-events.md §1].
 
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{Value, XVal};
@@ -25,6 +28,8 @@ pub const TRIGGER_PRESS_THRESHOLD: f32 = 30.0 / 255.0;
 /// Default `fAutoAimMaxDistance` when the load order lacks the GMST
 /// [documented: GECK wiki Auto Aim Settings, 1800].
 pub const DEFAULT_AUTO_AIM_MAX_DISTANCE: f64 = 1800.0;
+
+type CrosshairSensesSnap = (Option<FormId>, Option<FormId>, Option<u32>, u64);
 
 /// The JIP registrations of a session.
 #[derive(Debug, Clone, Default)]
@@ -50,7 +55,7 @@ pub struct JipEvents {
     /// Last `(crosshair_ref, crosshair_far, reticle_hit_bits, auto_aim_max_bits)`
     /// snapshot synced from `Senses`, so explicit `set_pc_target` calls are not
     /// overwritten on ticks when `Senses` has not changed.
-    last_crosshair_senses: (Option<FormId>, Option<FormId>, Option<u32>, u64),
+    last_crosshair_senses: CrosshairSensesSnap,
     /// ScriptWait: the waiting block of each script instance (one at a time
     /// [documented: ScriptWait]); not saved [hypothesis, as the registrations].
     pub waits: std::collections::HashMap<crate::game::InstKey, Waiting>,
@@ -70,13 +75,19 @@ pub struct JipEvents {
 }
 
 impl JipEvents {
-    /// Carry active main-loop registrar metadata across `Game::take_session`.
-    pub(crate) fn take_main_loop_registrars(
+    /// Carry active handler and main-loop registrar metadata across `Game::take_session`.
+    pub(crate) fn take_session_registrars(
         &self,
-        kept: &[MainLoop],
+        kept_handlers: &[JipHandler],
+        kept_main_loop: &[MainLoop],
     ) -> (std::collections::HashMap<u64, Arc<Registrar>>, u64) {
         let mut out = std::collections::HashMap::new();
-        for m in kept {
+        for h in kept_handlers {
+            if let Some(r) = self.registrars.get(&h.seq) {
+                out.insert(h.seq, Arc::clone(r));
+            }
+        }
+        for m in kept_main_loop {
             if let Some(r) = self.registrars.get(&m.seq) {
                 out.insert(m.seq, Arc::clone(r));
             }
@@ -84,15 +95,16 @@ impl JipEvents {
         (out, self.seq)
     }
 
-    /// Restore carried main-loop registrar metadata and advance `seq` so new
-    /// registrations in the restored `Game` never collide with carried `MainLoop.seq`.
-    pub(crate) fn restore_main_loop_registrars(
+    /// Restore carried handler and main-loop registrar metadata and advance `seq` so new
+    /// registrations in the restored `Game` never collide with carried `seq` values.
+    pub(crate) fn restore_session_registrars(
         &mut self,
         registrars: std::collections::HashMap<u64, Arc<Registrar>>,
         seq: u64,
     ) {
-        let max_kept = self.main_loop.iter().map(|m| m.seq).max().unwrap_or(0);
-        self.seq = self.seq.max(seq).max(max_kept);
+        let max_handler = self.handlers.iter().map(|h| h.seq).max().unwrap_or(0);
+        let max_main_loop = self.main_loop.iter().map(|m| m.seq).max().unwrap_or(0);
+        self.seq = self.seq.max(seq).max(max_handler).max(max_main_loop);
         self.registrars.extend(registrars);
     }
 }
@@ -321,6 +333,18 @@ impl Game<'_> {
             h.event == event && h.func == func && h.filters.len() >= filters.len() && h.filters.iter().zip(&filters).all(|(a, b)| filters_eq(a, b))
         };
         if add {
+            // Only latch `dialog_menu_queried` for explicit `DialogMenu` paths or explicit
+            // menu `1009` filters; unfiltered `OnMenuOpen`/`OnMenuClose` handlers must not
+            // force `DialogMenu` XML parsing in vanilla conversations [design, #6541].
+            if event == "menuclick" {
+                if let Some(XVal::Str(path)) = filters.first() {
+                    self.note_ui_path_queried(path);
+                }
+            } else if matches!(event.as_str(), "menuopen" | "menuclose")
+                && matches!(filters.first(), Some(XVal::Num(n)) if *n == f64::from(crate::game::menus::DIALOGUE))
+            {
+                self.note_dialog_menu_queried();
+            }
             if self.jip.handlers.iter().any(same) {
                 // `SetOnQuestStageEventHandler` returns 0 on duplicate registration
                 // [observed: 2026-11-24, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
@@ -404,9 +428,10 @@ impl Game<'_> {
         }
     }
 
-    /// Recheck session callbacks against the destination before they can dispatch [design].
-    pub(crate) fn put_main_loop(
+    /// Recheck session callbacks and restore JIP session handlers before they can dispatch [design].
+    pub(crate) fn put_jip_session(
         &mut self,
+        handlers: Vec<JipHandler>,
         mut callbacks: Vec<MainLoop>,
         mut registrars: std::collections::HashMap<u64, Arc<Registrar>>,
         seq: u64,
@@ -416,16 +441,18 @@ impl Game<'_> {
                 return true;
             }
             let registrar = registrars.remove(&m.seq);
+            let unit = self.handler_unit("JIP main-loop callback", &m.func);
             self.handler_failed_with_registrar(
-                "JIP main-loop callback".into(),
+                unit,
                 "cannot restore main-loop callback: original function script is unavailable".into(),
                 || Some(m.failure_context()),
                 registrar.as_deref(),
             );
             false
         });
+        self.jip.handlers = handlers;
         self.jip.main_loop = callbacks;
-        self.jip.restore_main_loop_registrars(registrars, seq);
+        self.jip.restore_session_registrars(registrars, seq);
     }
 
     /// Run the handlers of a JIP event, newest first; returns how many ran.
@@ -518,7 +545,7 @@ impl Game<'_> {
             match self.run_function(&h.func, Some(Value::Ref(speaker.0)), vec![arg], None, ctx) {
                 Ok(_) => ran += 1,
                 Err(error) => self.handler_failed_with_registrar(
-                    "JIP dialogtopic handler".into(),
+                    self.handler_unit("JIP dialogtopic handler", &h.func),
                     error,
                     || Some(h.failure_context(Some(speaker), 1)),
                     attempt.registrar.as_deref(),
@@ -540,7 +567,7 @@ impl Game<'_> {
             }
             match self.run_function(&h.func, on.map(|f| Value::Ref(f.0)), args.clone(), None, ctx) {
                 Ok(_) => ran += 1,
-                Err(error) => self.handler_failed_with_registrar(format!("JIP {event} handler"), error,
+                Err(error) => self.handler_failed_with_registrar(self.handler_unit(&format!("JIP {event} handler"), &h.func), error,
                     || Some(h.failure_context(on, args.len())), attempt.registrar.as_deref()),
             }
         }
@@ -658,6 +685,7 @@ impl Game<'_> {
         let buttons = self.jip2.told.pad.buttons | self.jip2.told.pad.held_buttons;
         let triggers = self.trigger_mask();
         self.jip_key_edges();
+        self.itr_key_gestures();
         self.control_edges(controls);
         self.button_edges(buttons);
         self.trigger_edges(triggers);
@@ -714,7 +742,7 @@ impl Game<'_> {
         }
     }
 
-    fn is_pc_target_actor(&self, r: FormId) -> bool {
+    pub(crate) fn is_pc_target_actor(&self, r: FormId) -> bool {
         r != FormId::PLAYER_REF
             && matches!(
                 crate::functions::base_of(self, r).and_then(|b| self.data.sig(b)).as_ref(),
@@ -742,10 +770,7 @@ impl Game<'_> {
         Some(candidate)
     }
 
-    /// Synchronize `SetOnPCTargetChangeEventHandler` (`pctargetchange`) against `Senses`
-    /// (`crosshair_far`, `crosshair_ref`, `reticle`, and `fAutoAimMaxDistance`) whenever
-    /// any of those inputs changed.
-    pub(crate) fn sync_pc_target(&mut self) {
+    fn crosshair_senses_snap(&self) -> (f64, CrosshairSensesSnap) {
         let max_dist = crate::combat::setting(self, "fAutoAimMaxDistance", DEFAULT_AUTO_AIM_MAX_DISTANCE);
         let snap = (
             self.senses.crosshair_ref,
@@ -753,6 +778,27 @@ impl Game<'_> {
             self.senses.reticle.and_then(|r| r.hit).map(f32::to_bits),
             max_dist.to_bits(),
         );
+        (max_dist, snap)
+    }
+
+    /// Read the player's current reticle/auto-aim actor without mutating state or firing
+    /// `pctargetchange`: uses `self.jip.pc_target` while `Senses` is unchanged (preserving
+    /// explicit `set_pc_target` calls), and falls back to `pc_target_from_senses` if
+    /// `Senses` or `fAutoAimMaxDistance` changed before the next `sync_pc_target` tick.
+    pub(crate) fn current_pc_target(&self) -> Option<FormId> {
+        let (max_dist, snap) = self.crosshair_senses_snap();
+        if snap == self.jip.last_crosshair_senses {
+            self.jip.pc_target
+        } else {
+            self.pc_target_from_senses(max_dist)
+        }
+    }
+
+    /// Synchronize `SetOnPCTargetChangeEventHandler` (`pctargetchange`) against `Senses`
+    /// (`crosshair_far`, `crosshair_ref`, `reticle`, and `fAutoAimMaxDistance`) whenever
+    /// any of those inputs changed.
+    pub(crate) fn sync_pc_target(&mut self) {
+        let (max_dist, snap) = self.crosshair_senses_snap();
         if snap == self.jip.last_crosshair_senses {
             return;
         }
@@ -767,7 +813,13 @@ impl Game<'_> {
     /// normalize to `None` [documented: SetOnPCTargetChangeEventHandler,
     /// docs/spec-notes/jip-events.md §2]. Returns how many handlers ran.
     pub fn set_pc_target(&mut self, target: Option<FormId>) -> usize {
+        self.jip.last_crosshair_senses = self.crosshair_senses_snap().1;
         let next = target.filter(|&r| self.is_pc_target_actor(r));
+        if let Some(n) = next.filter(|&n| self.is_valid_player_combat_target(n)) {
+            if self.awareness.player_hit_target.is_some_and(|(t, _)| t != n) {
+                self.awareness.player_hit_target = None;
+            }
+        }
         if next == self.jip.pc_target {
             return 0;
         }
@@ -962,7 +1014,7 @@ impl Game<'_> {
             let ctx = RunCtx { self_ref: Some(on), ..RunCtx::default() };
             if let Err(error) = self.run_function_with_seconds(&m.func, Some(Value::Ref(on.0)), Vec::new(), None, (ctx, Some(seconds))) {
                 self.handler_failed_with_registrar(
-                    "JIP main-loop callback".into(),
+                    self.handler_unit("JIP main-loop callback", &m.func),
                     error,
                     || Some(m.failure_context()),
                     registrar.as_deref(),

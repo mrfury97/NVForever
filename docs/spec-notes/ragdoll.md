@@ -354,6 +354,30 @@ run (saves are not built yet). A corpse whose reference a script disables or del
 **Guard.** A corpse more than 150 units under the terrain is put back 20 above it, at
 most three times.
 
+**Flung, torn, left in the sky** (#6140, 2026-12-07). A player's report: a Giant
+Radscorpion killed by a grenade on a steep slope, started 75 units inside it with four
+limbs cut off in the same frame, jumped about 1,400 then 3,700 units between three
+"fell through" lifts, left its loaded ground and, when that loaded again, was laid at rest
+in the air in a torn pose (trunk 3,097 units over its lowest bone) [observed: report
+log]. What changed, from reading the code [hypothesis for the cause of the jumps]:
+- A ragdoll taken out to be built again (its ground unloaded, a lift, its actor no longer
+  drawn: `PhysWorld::set_ragdoll_aside`) keeps its cut joints; before, it was built whole
+  and its limbs lying apart were pulled back onto it until dismemberment cut them again a
+  frame later. A plain removal (a cell reset, a revival, getting up) forgets them.
+- A pose a ragdoll was taken out of while still moving (`Ragdolls::falling`) starts
+  awake, not held at rest. With its lowest bone more than 100 units over what stands
+  under it, it is first set down to 20 over it.
+- A falling pose, a lifted one or a death pose with a joint not cut whose two pivots are
+  more than 100 units (times its scale) apart is torn: shown dead without its ragdoll as
+  a fresh death is (its death pose, or on its back, where its actor stands), never in the
+  torn pose. A pose stored at rest is not checked (cut limbs from before this run may lie
+  apart).
+- For 1 s after it starts again lifted or set down, its bodies move at most 1,200
+  units/s and turn at most 20 rad/s.
+Tests: fnv-phys `a_ragdoll_set_aside_is_built_again_with_its_cuts`,
+`a_torn_pose_shows_in_its_widest_joint_gap`, `a_ragdolls_speed_is_capped`; nvforever
+`a_falling_pose_high_over_the_ground_is_set_down_onto_it`.
+
 **Without its ragdoll** (#2347). A corpse whose ragdoll will not be built (bad data that
 breaks the build or makes no body) or that falls through the terrain a fourth time is never
 tried again, and is shown dead as a skeleton without a ragdoll is (`ragdoll::unbuilt`): a

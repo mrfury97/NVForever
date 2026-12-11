@@ -71,13 +71,14 @@ pub fn av_code(g: &Game, name: &str) -> Result<u16, String> {
     AV_NAMES.iter().position(|n| squash(n) == want).map(|i| i as u16).ok_or_else(|| format!("no actor value named {name:?}"))
 }
 
-/// While the host runs a guest's companion line or command, the guest's own value stands for
-/// the player's where the guest told it (`crate::coop_companions::Traits`).
+/// While the host runs a guest's talk (Party mode) or a guest's companion line or command,
+/// the guest's own value stands for the player's where the guest told it
+/// (`crate::coop_party`, `crate::coop_companions::Traits`).
 fn acting_value(g: &Game, actor: FormId, code: u16) -> Option<f64> {
     if actor != FormId::PLAYER_REF {
         return None;
     }
-    g.coop_party.acting_stats()?.get(&code).copied()
+    g.party.stats.as_ref().or_else(|| g.coop_party.acting_stats())?.get(&code).copied()
 }
 
 /// The permanent modifier of an actor value (ModActorValue, ForceActorValue).
@@ -92,13 +93,38 @@ fn world_special(g: &Game, actor: FormId, code: u16) -> Option<f64> {
 
 /// The base value: SetActorValue's number, else the record's or the formula's.
 fn base(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String> {
-    if let Some(v) = world_special(g, actor, code) {
-        return Ok(v - modifier(g, actor, code));
-    }
-    match g.extra.get(&actor).and_then(|e| e.actor_values.get(&code)).copied() {
+    match base_override(g, actor, code) {
         Some(v) => Ok(v),
         None => g.base_actor_value(actor, code),
     }
+}
+
+fn base_override(g: &Game, actor: FormId, code: u16) -> Option<f64> {
+    world_special(g, actor, code)
+        .map(|v| v - modifier(g, actor, code))
+        .or_else(|| g.extra.get(&actor)?.actor_values.get(&code).copied())
+}
+
+pub fn inspect_actor_value_base(g: &Game, actor: FormId, code: u16) -> Result<f64, String> {
+    match base_override(g, actor, code) {
+        Some(v) => Ok(v),
+        None => g.inspect_base_actor_value(actor, code),
+    }
+}
+
+fn damage_signed(code: u16, d: f64) -> f64 {
+    if crate::aid::grows(code) { d } else { -d }
+}
+
+pub fn inspect_actor_value(g: &Game, actor: FormId, code: u16) -> Result<f64, String> {
+    if let Some(v) = acting_value(g, actor, code) {
+        return Ok(v);
+    }
+    if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
+        return Ok(g.player.xp);
+    }
+    Ok(inspect_actor_value_base(g, actor, code)? + modifier(g, actor, code)
+        + temporary(g, actor, code) + damage_signed(code, damage(g, actor, code)))
 }
 
 /// The permanent value of an actor value (GetPermanentActorValue): base plus permanent
@@ -118,6 +144,13 @@ fn permanent(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String> {
 /// The permanent value of an actor value, 0 when it cannot be read.
 pub(crate) fn actor_value_base(g: &mut Game, actor: FormId, code: u16) -> f64 {
     permanent(g, actor, code).unwrap_or(0.0)
+}
+
+pub(crate) fn inspect_permanent_actor_value(g: &Game, actor: FormId, code: u16) -> f64 {
+    if let Some(v) = acting_value(g, actor, code) {
+        return v;
+    }
+    inspect_actor_value_base(g, actor, code).map(|v| v + modifier(g, actor, code)).unwrap_or(0.0)
 }
 
 /// Add `d` to an actor value's damage part (as DamageActorValue).
@@ -199,8 +232,11 @@ pub(crate) fn god_keeps_whole(g: &Game, actor: FormId, code: u16) -> bool {
 }
 
 fn set_damage_untold(g: &mut Game, actor: FormId, code: u16, d: f64) {
-    // God mode: the player's Action Points are not spent (their damage never grows).
-    if code == crate::actor_values::ACTION_POINTS && god_spares(g, actor, code) && d > damage(g, actor, code) {
+    // God mode: the player's Action Points are not spent and rads do not rise.
+    if matches!(code, crate::actor_values::ACTION_POINTS | crate::aid::RAD_LEVEL)
+        && god_spares(g, actor, code)
+        && d > damage(g, actor, code)
+    {
         return;
     }
     let e = g.extra.entry(actor).or_default();
@@ -281,7 +317,7 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }
-    Ok(permanent(g, actor, code)? + temporary(g, actor, code) - damage(g, actor, code))
+    Ok(permanent(g, actor, code)? + temporary(g, actor, code) + damage_signed(code, damage(g, actor, code)))
 }
 
 /// The current value within the range the game calculates with (S.P.E.C.I.A.L. 1–10,
@@ -354,13 +390,19 @@ pub(crate) fn shift_base(g: &mut Game, actor: FormId, code: u16, d: f64) -> Resu
     set_base(g, actor, code, v)
 }
 
-/// Make the current value exactly `v` with no modifier and no damage (the state a
-/// capture save reports: the runner's `given` of kind `actor_value`).
+/// Make the current value exactly `v` with no modifier and no damage (for growing meters
+/// such as rads and Hardcore needs, `v` sits in the damage pool with `base` at 0, matching
+/// vanilla save AV3 state).
 pub fn set_current(g: &mut Game, actor: FormId, code: u16, v: f64) -> Result<(), String> {
-    set_damage(g, actor, code, 0.0);
     if let Some(e) = g.extra.get_mut(&actor) {
         e.av_permanent.remove(&code);
     }
+    if crate::aid::grows(code) {
+        set_base(g, actor, code, 0.0)?;
+        set_damage(g, actor, code, v.max(0.0));
+        return Ok(());
+    }
+    set_damage(g, actor, code, 0.0);
     set_base(g, actor, code, v)
 }
 
@@ -516,6 +558,11 @@ pub fn damage_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     {
         return none();
     }
+    let amount = if code == crate::actor_values::HEALTH {
+        g.itr_health_damage(r, None, amount)
+    } else {
+        amount
+    };
     let is_limb = crate::actor_values::LIMB_CONDITIONS.contains(&code);
     let limb_before = if is_limb { Some(actor_value(g, r, code)?) } else { None };
     let mut d = damage(g, r, code) + amount;
@@ -556,7 +603,7 @@ pub fn restore_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     let r = ctx.subject()?;
     let code = a.code(0)?;
     if crate::aid::grows(code) {
-        shift_growing(g, r, code, -a.num(1)?.max(0.0))?;
+        shift_growing_or_base(g, r, code, -a.num(1)?.max(0.0))?;
         return none();
     }
     // Negative amounts restore by their magnitude [observed 2026-11-25:
@@ -566,11 +613,41 @@ pub fn restore_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     none()
 }
 
-/// Move a value that grows (rads, needs) by `by`, never below 0.
+/// Move a value that grows (rads, needs) through its damage modifier pool, never below 0
+/// and leaving the base actor value untouched [observed: vanilla 1.4.0.525 A/B save pairs
+/// record natural growing rads/needs meters in AV3 (`av_damage`),
+/// docs/spec-notes/save-files.md].
 pub(crate) fn shift_growing(g: &mut Game, r: FormId, code: u16, by: f64) -> Result<(), String> {
-    let now = actor_value(g, r, code)?;
-    let to = (now + by).max(0.0);
-    shift_base(g, r, code, to - now)
+    if code == crate::aid::RAD_LEVEL && by > 0.0 && god_spares(g, r, code) {
+        return Ok(());
+    }
+    let next = (damage(g, r, code) + by).max(0.0);
+    set_damage(g, r, code, next);
+    Ok(())
+}
+
+/// Move a growing value (rads, needs) for `RestoreActorValue` and aid/need ticks:
+/// positive deltas raise the damage pool (leaving `base` at 0), while negative deltas
+/// drain the damage pool first and only reduce a non-zero `base` (e.g. from `SetAV`,
+/// `.fos` AV2, or older pre-fix saves) if the damage pool is already empty.
+pub(crate) fn shift_growing_or_base(g: &mut Game, r: FormId, code: u16, by: f64) -> Result<(), String> {
+    if by >= 0.0 {
+        return shift_growing(g, r, code, by);
+    }
+    let cur_dmg = damage(g, r, code);
+    let take_dmg = (-by).min(cur_dmg);
+    if take_dmg > 0.0 {
+        set_damage(g, r, code, cur_dmg - take_dmg);
+    }
+    let rem = (-by) - take_dmg;
+    if rem > 0.0 {
+        let now = actor_value(g, r, code)?;
+        let drop = rem.min(now.max(0.0));
+        if drop > 0.0 {
+            shift_base(g, r, code, -drop)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn get_dead(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
@@ -581,7 +658,7 @@ pub fn get_dead(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 /// `actor.KillActor [killer] [limb] [cause]`: the actor dies at once; its OnDeath blocks
 /// run when the calling script has finished [hypothesis: `Game::on_death`], and the kill counts for GetDeadCount of its base (`Game::kill`,
 /// shared with combat deaths). The cause is what GetCauseofDeath then reads [documented:
-/// GECK wiki KillActor, "See GetCauseofDeath for death values"]. A limb given (≥ 0) is
+/// GECK wiki KillActor, "See GetCauseofDeath for death values"]. A valid body-part index is
 /// dismembered, on a dead actor too ("KillActor can be called on dead actors to dismember
 /// limbs" [documented: GECK wiki KillActor notes]); the engine, which knows the actor's
 /// body parts, does it (docs/spec-notes/dismemberment.md §5).
@@ -593,15 +670,17 @@ pub fn kill_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         g.knock_out(r, crate::unconscious::Cause::Essential, a.opt_form(0));
         return none();
     }
-    if g.kill(r, a.opt_form(0)) {
-        if let Ok(cause) = a.int(2) {
+    let killer = a.opt_form(0);
+    // BodyPart::location and GECK KillActor use indices 0 (torso) through 14 (weapon).
+    let limb = a.int(1).ok().filter(|location| (0..=14).contains(location) && r != FormId::PLAYER_REF);
+    let cause = a.int(2).ok();
+    if g.kill_scripted(r, killer, limb, cause) {
+        if let Some(cause) = cause {
             g.extra.entry(r).or_default().death_cause = Some(cause);
         }
     }
-    if let Ok(location) = a.int(1) {
-        if location >= 0 && g.is_dead(r) && r != FormId::PLAYER_REF {
-            g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: a.opt_form(0), explode: None });
-        }
+    if let Some(location) = limb.filter(|_| g.is_dead(r)) {
+        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None });
     }
     none()
 }
@@ -736,7 +815,7 @@ pub fn faction_rank(g: &Game, r: FormId, f: FormId) -> i32 {
     if let Some(&rank) = g.extra.get(&r).and_then(|e| e.factions.get(&f)) {
         return rank as i32;
     }
-    // SetBaseFactionRank's (`crate::nvse_jip11`).
+    // SetBaseFactionRank (session) / SetFactionRank (saved) base overrides.
     if let Some(rank) = factions_source(g, r).and_then(|s| g.base_rank_override(s, f)) {
         return rank.max(-1) as i32;
     }
@@ -753,17 +832,60 @@ pub fn get_faction_rank(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     Ok(Value::Num(faction_rank(g, r, a.form(0)?) as f64))
 }
 
-/// `AddToFaction` / `SetFactionRank`: the actor reference joins at the rank. Any
-/// negative rank leaves `GetInFaction == 0` while preserving the signed i8 rank for
-/// `GetFactionRank` (`SetFactionRank rF1 -5` reads `-5`, `GetInFaction == 0`) [observed:
-/// 2026-11-25, FNV 1.4.0.525, `w6d8_27_faction_rank_bounds_mod_remove_samefaction`:
-/// `rkNeg=-5 inNeg=0`].
-pub fn add_to_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    let r = ctx.subject()?;
+fn parse_faction_and_rank(a: &Args) -> Result<(FormId, i8), String> {
     let f = a.form(0)?;
     let rank = (a.num_or(1, 0.0) as i64).clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8;
+    Ok((f, rank))
+}
+
+/// `AddToFaction`: the actor reference joins at the rank without modifying its base
+/// form [documented: `schemas/script/notes.json` `AddToFaction`, "Affects only the
+/// reference, unlike SetFactionRank which affects the base form."]. Any negative rank
+/// leaves `GetInFaction == 0` while preserving the signed i8 rank for `GetFactionRank`
+/// (`SetFactionRank rF1 -5` reads `-5`, `GetInFaction == 0`) [observed: 2026-11-25,
+/// FNV 1.4.0.525, `w6d8_27_faction_rank_bounds_mod_remove_samefaction`: `rkNeg=-5
+/// inNeg=0`].
+pub fn add_to_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    let (f, rank) = parse_faction_and_rank(a)?;
     g.extra.entry(r).or_default().factions.insert(f, rank);
     forget_factions(g, r);
+    none()
+}
+
+/// `SetFactionRank`: sets the calling actor's rank in the faction on both the reference
+/// (when called on a reference) and its base factions source (`FormChanges::base_faction_ranks`),
+/// so later actors spawned from that base inherit the rank across saves [documented:
+/// `schemas/script/notes.json` `SetFactionRank`, "The rank is written to the actor's base
+/// object as well as the reference, so later actors spawned from that base already carry the
+/// faction and rank."]. Propagating the base override to already-placed existing sibling
+/// references is unverified against FNV [hypothesis]; applying the base override to unique
+/// non-player actors as well while keeping `PlayerRef` per-reference (via `extra` precedence)
+/// is a deliberate choice [design]. Any negative rank leaves `GetInFaction == 0` on the
+/// reference while preserving the signed i8 rank for `GetFactionRank` [observed: 2026-11-25,
+/// FNV 1.4.0.525, `w6d8_27_faction_rank_bounds_mod_remove_samefaction`: `rkNeg=-5 inNeg=0`];
+/// writing `rank.max(-1)` to the saved base override (guarded on `FACT` forms) and clearing
+/// any stale session `SetBaseFactionRank` entry matches `SetBaseFactionRank`'s negative-rank
+/// removal while letting `SetFactionRank` override an earlier `SetBaseFactionRank` in the
+/// same session [design].
+pub fn set_faction_rank(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    let (f, rank) = parse_faction_and_rank(a)?;
+    let is_ref = base_of(g, r).is_some();
+    if is_ref {
+        g.extra.entry(r).or_default().factions.insert(f, rank);
+    }
+    if g.data.sig(f) == Some(*b"FACT") {
+        if let Some(src) = resolve_factions_source(g, r) {
+            g.forms.base_faction_ranks.entry(src).or_default().insert(f, rank.max(-1));
+            g.other.jip11.base_ranks.remove(&(src, f));
+            forget_all_factions(g);
+            return none();
+        }
+    }
+    if is_ref {
+        forget_factions(g, r);
+    }
     none()
 }
 
@@ -859,6 +981,23 @@ pub fn get_is_playable_race(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value,
 
 #[cfg(test)]
 mod playable_race_tests;
+
+/// Calling actor's walk speed in units per second [documented: schemas/script/functions.json;
+/// <https://geckwiki.com/index.php?title=GetWalkSpeed>; hypothesis: docs/spec-notes/get-walk-speed.md].
+pub fn get_walk_speed(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let Some(actor) = ctx.subject().ok().filter(|&r| {
+        r == FormId::PLAYER_REF || (r.0 != 0 && g.def_following(r, |_| false).is_some())
+    }) else {
+        return Ok(Value::Num(0.0));
+    };
+    let base = crate::combat::setting(g, "fMoveBaseSpeed", 77.0);
+    let base = if base.is_finite() { base.max(0.0) } else { 0.0 };
+    let speed = base * g.move_speed_mult(actor) * g.leg_speed_mult(actor);
+    Ok(Value::Num(if speed.is_finite() && speed > 0.0 { speed } else { 0.0 }))
+}
+
+#[cfg(test)]
+mod walk_speed_tests;
 
 pub fn get_is_class(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
@@ -1114,13 +1253,27 @@ fn keeps<'a>(g: &'a Game) -> impl Iterator<Item = &'a FactionKeep> {
 
 /// The actor base that supplies `r`'s factions (its template chain's "Factions" source).
 fn factions_source(g: &Game, r: FormId) -> Option<FormId> {
-    if g.other.jip11.base_ranks.is_empty() {
+    if g.other.jip11.base_ranks.is_empty() && g.forms.base_faction_ranks.is_empty() {
         return None;
     }
-    base_of(g, r).map(|b| g.data.base_template_source(b, |d| d.template_factions))
+    resolve_factions_source(g, r)
 }
 
-/// SetBaseFactionRank changed a base: every kept faction list goes.
+/// Resolve the actor base that supplies `r`'s factions, whether `r` is a placed
+/// reference (via `base_of` and its "Factions" template chain) or already an actor base.
+fn resolve_factions_source(g: &Game, r: FormId) -> Option<FormId> {
+    if let Some(b) = base_of(g, r) {
+        let src = if g.data.actors.contains_key(&b) {
+            g.data.base_template_source(b, |d| d.template_factions)
+        } else {
+            g.template_source(b, r, |d| d.template_factions).map_or(b, |(id, _)| id)
+        };
+        return is_actor_base(g, src).then_some(src);
+    }
+    is_actor_base(g, r).then(|| g.data.base_template_source(r, |d| d.template_factions))
+}
+
+/// SetBaseFactionRank or SetFactionRank changed a base: every kept faction list goes.
 pub(crate) fn forget_all_factions(g: &Game) {
     for keep in keeps(g) {
         if let Ok(mut k) = keep.factions.write() {
@@ -1138,9 +1291,11 @@ fn factions_now(g: &Game, r: FormId) -> Vec<FormId> {
     if let Some(e) = g.extra.get(&r) {
         out.extend(e.factions.keys().copied());
     }
-    out.sort();
-    out.dedup();
-    out.retain(|&f| faction_rank(g, r, f) >= 0);
+    // In the records' order (the NPC_/CREA SNAM list), the run-time additions after: the
+    // order decides a faction enemy flag against a friendly faction
+    // ([`player_enemy_of_factions`]).
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|&f| seen.insert(f) && faction_rank(g, r, f) >= 0);
     out
 }
 
@@ -1196,6 +1351,12 @@ pub(crate) fn forget_relations(g: &Game) {
     }
 }
 
+/// Whether `id` (or its uncloned original) is an actor base form (`NPC_` / `CREA` / player).
+pub(crate) fn is_actor_base(g: &Game, id: FormId) -> bool {
+    let orig = g.unclone(id);
+    orig == FormId::PLAYER_BASE || g.data.actors.contains_key(&orig)
+}
+
 /// How the factions `mine` together stand towards actor `o`, combined as
 /// [`faction_relation`] does (0 neutral, 1 enemy, 2 ally, 3 friend). A media location
 /// controller's conditional faction asks this of the player (docs/spec-notes/audio.md §13).
@@ -1203,22 +1364,38 @@ pub fn factions_relation(g: &Game, mine: &[FormId], o: FormId) -> i64 {
     factions_between(g, mine, o, &factions_of(g, o))
 }
 
-/// Whether the player is an enemy of an actor in the factions `mine` by a faction enemy
-/// flag (SetPCEnemyOfFaction, a witnessed crime): one of `mine` is flagged, and none of
-/// the others is the player's ally or friend (`theirs`: the player's factions). A
-/// faction disguise makes such a faction the player's friend: the NCR armour's OnEquip
-/// makes PlayerFaction and ArmorNCRFactionNV friends, every NCR soldier is in
-/// ArmorNCRFactionNV too, and the disguise pulse takes sniffers near the player out of
-/// it, by its notes so that they may turn hostile to a player they think little of
-/// [observed: FalloutNV.esm's disguise scripts; hypothesis: the friendship outranks the
-/// flag, docs/spec-notes/disguises.md §3]. The flagged faction's own friendship does
-/// not count: a crime among the player's friends stays a crime.
+/// Whether the player is an enemy of an actor in the factions `mine` (in the actor's
+/// order, [`factions_of`]) by a faction enemy flag (SetPCEnemyOfFaction, a witnessed
+/// crime). The original reads it against the actor's other factions' reactions to the
+/// player's (`theirs`) [observed: the Mojave Outpost captures (#6699) and probes
+/// `w6d8_26_multifaction_precedence_and_disguise_override`, `w6d8p2_26_multifaction_swap_order`,
+/// disguises.md §3]:
+/// - another faction that is the player's **ally** keeps the peace, whatever the order;
+/// - else the **first** of the actor's factions that is either flagged or the player's
+///   friend decides: flagged first, an enemy; friend first, not. A disguised NCR trooper
+///   (NCRFactionNV before ArmorNCRFactionNV in its record) turns on the player flagged an
+///   enemy of NCRFactionNV, Ranger Ghost (ArmorNCRFactionNV first) stays a friend.
+///
+/// A flagged faction's own reaction does not count: a crime among the player's friends
+/// stays a crime.
 pub fn player_enemy_of_factions(g: &Game, mine: &[FormId], theirs: &[FormId]) -> bool {
     let enemy_of = &g.player.enemy_of;
     if enemy_of.is_empty() || !mine.iter().any(|f| enemy_of.contains(f)) {
         return false;
     }
-    !mine.iter().filter(|f| !enemy_of.contains(f)).any(|&x| theirs.iter().any(|&y| matches!(reaction(g, x, y), 2 | 3)))
+    let towards = |x: FormId, want: i64| theirs.iter().any(|&y| reaction(g, x, y) == want);
+    if mine.iter().any(|&x| !enemy_of.contains(&x) && towards(x, 2)) {
+        return false;
+    }
+    for &x in mine {
+        if enemy_of.contains(&x) {
+            return true;
+        }
+        if towards(x, 3) {
+            return false;
+        }
+    }
+    true
 }
 
 /// [`factions_relation`] with `o`'s factions given (`theirs`): reads no kept factions, so
@@ -1390,7 +1567,11 @@ flag!(set_ignore_friendly_hits, get_ignore_friendly_hits, ignore_friendly_hits);
 /// (with the level-to-player flag `level` is a thousandths multiplier of the player's
 /// level, `round(pc_level * level / 1000)`, kept within min and max when given)
 /// [observed 2026-11-25: `w6d7p2_11b_setlevel_pct_and_faction_rank_diff`]. On the player
-/// only the number changes, not the stats [documented: catalogue notes, "alters the
+/// the experience becomes the total for that level, (N − 1)((N − 2)/2 · `iXPBumpBase` +
+/// `iXPBase`) from the settings as they are now (550 at 3, 2500 at 6, 200 going down to
+/// 2; 6500 at 6 with `iXPBase` 1000), and no level-up menu opens; Max Health follows the
+/// level (5 a level, `combat`'s health formula) [observed: observer batch
+/// o37 on #6977]. Skills and other stats stay [documented: catalogue notes, "alters the
 /// level number but no stats"]. On another actor only the level changes too: its
 /// inventory is not rolled again [observed: capture ac1, 2026-10-18: three Stimpaks
 /// given to Easy Pete were still carried after SetLevel 7, and his item count stayed 8
@@ -1407,6 +1588,7 @@ pub fn set_level(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
             return none();
         }
         g.player.level = Some(level);
+        g.player.xp = crate::experience::xp_for_level(g, level);
         g.sync_player_level();
         return none();
     }
@@ -1465,10 +1647,13 @@ pub fn add_script_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     // still runs changes nothing, so a script adding it every frame does not restart it.
     if e.current_package == Some(p) && e.package_goal_met {
         e.package_goal_met = false;
+        e.package_reached = false;
         e.ai_reset = true;
     }
     e.script_package = Some(p);
-    if g.runs_packages() {
+    if g.hold_for_talk(r, Some(p)) {
+        // The speaker of a co-op conversation takes it up once the conversation closes.
+    } else if g.runs_packages() {
         g.set_package(r, Some(p));
     } else {
         g.extra.entry(r).or_default().current_package = Some(p);
@@ -1478,16 +1663,32 @@ pub fn add_script_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
 
 /// The script package is dropped and the actor chooses from its own list again: with
 /// one slot, a package added before the last AddScriptPackage does not come back
-/// [observed: od_08_script_packages, owner-decision-captures.md item 8].
+/// [observed: od_08_script_packages, owner-decision-captures.md item 8]. It also ends a
+/// flight a function started (`ForceFlee`), with or without a script package, and the
+/// actor chooses its package again; the combat AI's own morale flights stay [documented:
+/// GECK wiki RemoveScriptPackage, schemas/script/notes.json: "it cancels one a function
+/// started"; that morale flights stay is [design]].
 pub fn remove_script_package(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    let ended_flee = g.awareness.tactics.flights.get(&r).is_some_and(|f| f.forced);
+    if ended_flee {
+        g.end_flight(r);
+    }
     if let Some(e) = g.extra.get_mut(&r) {
-        e.script_package = None;
-        if !g.runs_packages() {
+        if let Some(p) = e.script_package.take() {
+            g.package_idle_stops.push((r, p));
+        }
+        // Chosen only for a held speaker: the choice draws a random roll, so single player must not make it.
+        let asked = if g.in_player_conversation(r) { g.select_package(r) } else { None };
+        if g.hold_for_talk(r, asked) {
+        } else if !g.runs_packages() {
             g.extra.entry(r).or_default().current_package = None;
         } else {
             g.evaluate_package(r);
         }
+    } else if ended_flee && g.runs_packages() {
+        // No extra entry yet (ForceFlee without AddScriptPackage): still choose again.
+        g.evaluate_package(r);
     }
     none()
 }
@@ -1515,7 +1716,7 @@ pub fn evaluate_package(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
 pub fn get_is_current_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let p = a.form(0)?;
-    yes(g.current_package(r) == Some(p))
+    yes(g.asked_package(r) == Some(p))
 }
 
 /// `GetActorValue Health` over `GetBaseActorValue Health`, 1.0 when the base is 0, with
@@ -1661,7 +1862,8 @@ fn disposition(g: &mut Game, actor: FormId, target: FormId) -> f64 {
     if let Some(v) = g.extra.get(&actor).and_then(|x| x.dispositions.get(&target)) {
         return *v;
     }
-    let base = g.base_data_def(actor).map_or(0, |d| d.disposition_base) as f64;
+    // Disposition Base is on the Traits tab, so the Traits source supplies it (#7059).
+    let base = g.traits_def(actor).map_or(0, |d| d.disposition_base) as f64;
     let cha = crate::actor_values::capped(crate::actor_values::CHARISMA, actor_value(g, target, crate::actor_values::CHARISMA).unwrap_or(5.0));
     let mult = crate::combat::setting(g, "fDispTargetCharMult", 10.0);
     (base + mult * (cha - 5.0)).clamp(0.0, 100.0).round()

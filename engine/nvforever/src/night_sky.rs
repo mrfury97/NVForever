@@ -949,13 +949,52 @@ mod tests {
             "moon: vec4<f32>,",
             "night: vec4<f32>,",
             "return get_world_from_local(instance_index)[3].xyz;",
-            "let to_moon = night_centre(in.instance_index) + sky.moon.xyz - view.world_position.xyz;",
-            "let own = pbr_input.material.base_color.rgb * sky.params.x;",
-            "add += night_moon(select(own, vec3(1.0), sky.params.w > 1.5), dir, to_moon);",
-            "let dir = normalize(in.world_position.xyz - night_centre(in.instance_index));",
+            "let to_moon = night_centre(instance_index) + sky.moon.xyz - view.world_position.xyz;",
+            "return night_moon(select(own, vec3(1.0), sky.params.w > 1.5), dir, to_moon);",
+            "add += night_moon_part(in.instance_index, pbr_input.material.base_color.rgb * sky.params.x, dir);",
+            "let dir = normalize(world_position - night_centre(instance_index));",
         ] {
             assert!(s.contains(line), "sky.wesl must hold `{line}` (night_sky.rs mirrors it)");
         }
         assert_eq!((AIR_A, AIR_B), (0.025, 11.0));
+    }
+
+    /// The part of `s` from the first `from` on to the first `to` after it.
+    fn between<'a>(s: &'a str, from: &str, to: &str) -> &'a str {
+        let start = s.find(from).unwrap_or_else(|| panic!("sky.wesl holds `{from}`"));
+        let rest = &s[start..];
+        let end = rest.find(to).unwrap_or_else(|| panic!("sky.wesl holds `{to}` after `{from}`"));
+        &rest[..end]
+    }
+
+    /// #6478: the fragment's Physical branch (taken while the clearness is above 0, which it
+    /// is whenever Physical lighting is on) returns before the display-value path, so each of
+    /// the three terms must be in that branch too, in the part it belongs to: the twinkle on
+    /// the additive stars, the glow on the atmosphere dome, the moonlight on the clouds.
+    #[test]
+    fn the_physical_branch_takes_all_three_terms() {
+        let s = include_str!("sky.wesl").replace("\r\n", "\n");
+        let fragment = &s[s.find("fn fragment(").expect("sky.wesl's fragment function")..];
+        let physical = between(fragment, "if clearness > 0.0 {", "return out;");
+        let stars = between(physical, "ALPHA_MODE_ADD {", "} else if");
+        assert!(stars.contains("a *= night_star_factor(in.instance_index, in.world_position.xyz, a);"), "{stars}");
+        let dome = between(physical, "} else if sky.params.w > 1.5 {", "} else if sky.params.w > 0.5 {");
+        assert!(dome.contains("sky_rad += night_moon_part(in.instance_index, vec3(1.0), dir);"), "{dome}");
+        let dome_end = dome.rfind("sky_rad += night_moon_part").unwrap();
+        assert!(dome[dome_end..].contains("out.color = vec4(sky_rad, 1.0);"), "the glow is added before the dome's colour is written");
+        let clouds = between(physical, "} else if sky.params.w > 0.5 {", "} else {");
+        assert!(
+            clouds.contains("cloud_rad += night_moon_part(in.instance_index, pbr_input.material.base_color.rgb * sky.params.x, dir);"),
+            "{clouds}"
+        );
+        // The display-value path after the branch keeps all three.
+        let display = &fragment[fragment.find("if clearness > 0.0 {").unwrap() + physical.len()..];
+        assert!(display.contains("add += night_moon_part("), "the display-value path's glow and moonlight");
+        assert!(display.contains("a *= night_star_factor("), "the display-value path's twinkle");
+        // The helpers keep the row-off guards: nothing is added with the row off.
+        let moon_part = between(&s, "fn night_moon_part(", "\n}\n");
+        assert!(moon_part.contains("if sky.night.w <= 0.0 {"), "{moon_part}");
+        let star_factor = between(&s, "fn night_star_factor(", "\n}\n");
+        assert!(star_factor.contains("sky.params.z < 0.5 && sky.night.x > 0.0"), "{star_factor}");
     }
 }

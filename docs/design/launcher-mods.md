@@ -14,12 +14,112 @@ The rules for the Mods page and for a start without `--mo2` are in
 [mod-manager.md](../spec-notes/mod-manager.md).
 This note does not add facts about the original game.
 
-While the manager is being built, the page opens with a notice saying so (#5644): it stays over
-the page until OK is clicked, and the launcher version it was clicked in is kept as
-`[Launcher] ModsNoticeSeen` in NVForever.ini, so a new version shows it once more.
-
 No settings row is added. If one is added later it follows
 [settings-page.md](https://github.com/LootJunkieAzza/NVForever/blob/main/docs/design/settings-page.md) §0.
+
+## The page layout
+
+The Mods page follows Mod Organizer 2's arrangement, as the maintainer suggested on
+[#3122](https://github.com/LootJunkieAzza/NVForever/pull/3122). The layout and ideas
+come from MO2; its code does not. Only this page changes.
+
+- **Two panes.** The mod list is on the left and a set of tabs is on the right. A splitter
+  divides them, and the launcher remembers where it was left.
+- **Toolbar.** Above the list: the profile switch, Save, Apply, Refresh and a menu. Every
+  other profile action is on the Profile tab.
+- **Mod list.** One table row per mod, with these columns:
+  - Mod: a tick box and the mod's name.
+  - Type: read from the mod's files (data, game-root or both), or `linked` for a folder
+    added in place. Mod Organizer 2's own `meta.ini` at the top of a folder is not a
+    game-root file, and it is not counted in conflicts either. A folder with no plugin, no
+    archive and no file below a folder the game reads in `Data` (`meshes`, `sound`,
+    `interface`, `nvse` and the like) is marked "no game files".
+  - Tags: the mod's own labels, kept in a launcher-side file that follows a
+    renamed mod.
+  - Conflicts: how many other mods this one wins and loses files against.
+
+  Priority and plugin count are optional columns. Priority counts from 0 at the top (as MO2
+  numbers it [hypothesis: to confirm on a running MO2]); a higher number sits lower and wins. A locked mod or a mod with a problem gets
+  an icon, and the details are in its tooltip. Separators are written as MO2's
+  `Name_separator`. They can collapse, and dragging one moves its group with it. Dragging
+  works only while the list is in priority order.
+- **Search.** The search box matches name, type, tag and note. A filter list beside it
+  picks All, On, Off, Conflicts or Has plugin.
+- **Tabs.**
+  - Plugins: the load order and backups. Each row shows its mod index in hex, counted only
+    over the plugins that load (on, found, readable and not left out for their masters), as the form IDs in a
+    save use it; a plugin that does not load, or one past the 255th, shows a dash.
+  - Conflicts: which mod wins each file.
+  - Overwrite: every file below the launcher home's `overwrite` folder, with its size and a
+    **Make a mod from it** button that moves them into a new mod at the bottom of the list, the
+    highest priority, where its files win. The game does not load this folder, so until then its files
+    win over no mod [design: only Make a mod reads `<home>/overwrite`; the engine writes into
+    the mods folder itself, `engine/nvf-play/src/script.rs`].
+  - Downloads: the archives kept in the launcher home's `downloads` folder, with their size
+    and the mod each one made. A copy of an archive (or of a single file installed by itself,
+    such as a plugin) is put there after its install succeeds; one of another size under the
+    same name replaces the kept one, and one of the same size is taken as the same archive.
+    The copy runs off the UI thread: the tab shows how far it is with a bar, the Mods toolbar
+    shows its percentage, and closing the window while it runs asks first. When the launcher
+    closes itself meanwhile (Close the launcher when the game starts, or the other launcher
+    started by an update or a roll back), it asks whether to close now, losing the copy, or
+    when the copy ends. Nothing is downloaded from the internet. **Install…** opens the
+    installer with it again, and **Remove** deletes the kept copy after a second click (the
+    mods it made stay).
+  - Saves.
+  - Tools: outside programs the player adds by file picker (a program, a `.sh` file or an
+    AppImage), each with its own arguments and starting folder. A path inside the game
+    folder is stored relative to it; a path that is gone says "not found" and **Locate…**
+    sets it again. **Run** starts the program beside the launcher. Programs see the game
+    folder's `Data` as it is: the mod list's layers are not visible to them yet. Nothing is
+    downloaded, bundled or looked for online. Such a program (xEdit, for one) may write into
+    `Data`: that is the player's choice of program, as the maintainer decided on #5315
+    (2026-12-07); NVForever itself still writes nothing into the game folder. So the first
+    **Run** of each program shows a notice saying it may change files in `Data`, with **Run
+    it** and **Cancel**; once a program has started it is not asked about again, unless its
+    path changes (`tools-ack.txt`).
+  - Profile: the name box and Add profile, then the profiles as a list: a left click picks
+    one, a double click loads it, and Load, Open folder, Duplicate, Rename and Delete act on
+    the picked one (right-click a profile for the same menu).
+  - FAQ, Resources and Log.
+
+  A tab whose feature has not landed yet says so.
+- **Buttons.** Install mod…, Add staged mod… and Catch new files. Dropping a file on
+  the list still installs it. No button reorders mods or plugins automatically. Off
+  Windows, Install mod… opens the desktop's own file dialog (kdialog, zenity or yad, started as
+  a program; it asks for an archive) and installs the pick; when none of them is installed or it
+  fails, a small box opens where a full path (an archive or a folder) is typed or pasted, and OK
+  installs it as a pick would [design]. The zenity and yad options are [observed] from their own
+  `--help`; kdialog's are [hypothesis] (`docs/design/launcher.md`).
+- **An install runs in the background** (#5396). Unpacking an archive (Quick Install's OK
+  or Manual) and copying a mod into the mods folder (OK, the wizard's Install, Manual's
+  OK, the loose-file question, the folder pick) run on a thread of their own. A strip
+  above the page names the archive or mod, the step (unpacking, the archive inside,
+  copying) and a bar: bytes against the total when it is known, a moving bar for an
+  outside unpacker (7z, unar, unrar, bsdtar) or a nested archive, and the file being
+  copied. Files are unpacked, and files of 64 MiB and up copied, 1 MiB at a time, so the
+  bar moves and **Stop** works inside one big archive file; smaller files keep the
+  system's fast copy.
+  - The rest of the page is off meanwhile, a second install is refused, and Play,
+    Co-Op and the benchmark wait (finishing an install writes the lists and
+    `plugins.txt`). An update of the launcher waits too.
+  - **Stop** ends the step at the next piece, file or entry, kills an outside unpacker,
+    removes the temporary folder (the wizard and Manual keep theirs for another try)
+    and what was copied into the mods folder, and puts back a mod of that name it was
+    replacing (it went to `recycle` first). When something cannot be removed or put
+    back, the message names it. An outside tool's listing is not stopped; it is short.
+  - Closing the window asks first, like a running copy into Downloads; the
+    launcher's own closes (update, roll back) wait the same way. Quit anyway stops the
+    install and closes once it has: an unpack waits at most 3 s, a copy until its undo
+    is done. A partly unpacked copy can stay in the system's temporary folder.
+  - A copy is made in `mods/.nvf-installing/` and renamed into place, so a crash or a
+    kill never leaves a half-made mod folder. A mod being replaced moves into `recycle`
+    only once the new copy is complete, after a journal is written; a launcher start puts
+    it back if the swap was cut off, and removes dead copies
+    ([mod-folders.md](mod-folders.md), "Folders that are never mods").
+
+The page is `mods_page` in `src/app.rs`; the tabs, the split and the log's line count are
+its constants there.
 
 ## A profile is a name and two lists
 
@@ -62,7 +162,7 @@ The profile save does not write the game folder, `Documents\My Games\FalloutNV`,
 or the original game's plugin list. That is the install rule
 ([install-layout.md](https://github.com/LootJunkieAzza/NVForever/blob/main/docs/design/install-layout.md)).
 
-**Apply** writes the launcher home's `plugins.txt` and `mod-order.txt`. The same two files are written when the mod list or the load order changes, with no profile open and without pressing **Save** [design]. That write does not make a backup. A dated copy is made only when **Save backup** is pressed. Those home files are what the next launch of the launcher reads. The game process does not read `mod-order.txt`. When the launcher starts the game it passes each enabled folder as `--mod-layer`, lowest priority first. An open profile is updated as well and still overrides the home lists when that profile is opened. **Save**
+**Apply** writes the launcher home's `plugins.txt` and `mod-order.txt`. The same two files are written when the mod list or the load order changes, with no profile open and without pressing **Save** [design]. That write does not make a backup. A dated copy is made only when **Save backup** is pressed. Those home files are what the next launch of the launcher reads. The game process does not read `mod-order.txt`. When the launcher starts the game it passes each enabled folder as `--mod-layer`, lowest priority first. On Windows a command line holds at most 32,767 characters [documented: Microsoft's CreateProcessW reference], and each enabled mod adds its folder's full path, so a long list (some 300 to 400 mods under a usual path [hypothesis: estimated from the path lengths, not measured]) would not start: the launcher counts the line first and, when it is too long, says so and does not start the game (`launch::check_command_line`; the benchmark's start too) [design]. An open profile is updated as well and still overrides the home lists when that profile is opened. **Save**
 writes the profile's six text files and **Load** reads them. None of them link or copy
 files into the game `Data` folder. The game still reads a plugin, an archive, or a loose file that was installed in `Data`. The facts of what the game process then reads are in
 [launcher-mod-visibility.md](../spec-notes/launcher-mod-visibility.md).

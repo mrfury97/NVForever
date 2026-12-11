@@ -4,7 +4,7 @@ import package::render::{
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
         sample_shadow_map, sample_shadow_map_pcss, nvf_spot_shadow_layer,
-        nvf_sample_shadow_cubemap_soft, nvf_point_texel_scale,
+        nvf_sample_shadow_cubemap_soft, nvf_sample_directional_pcss, nvf_point_texel_scale,
     }
 };
 
@@ -55,14 +55,19 @@ fn fetch_point_shadow(
 }
 
 // NVForever held light shadow maps: the same, not held to 0 (`nvf_weigh_shadow`).
+// #6218: short-circuit to lit (1.0) when weight is 0 so faded-out lamps skip shadow fetches.
 fn nvf_fetch_point_shadow_weighed(
     light_id: u32,
     frag_position: vec4<f32>,
     surface_normal: vec3<f32>,
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
+    let weight = nvf_shadow_weight(light_id);
+    if (weight <= 0.0) {
+        return 1.0;
+    }
     let shadow = nvf_fetch_point_shadow_unfaded(light_id, frag_position, surface_normal, frag_coord_xy);
-    return nvf_weigh_shadow(light_id, shadow);
+    return 1.0 - weight * (1.0 - shadow);
 }
 
 // NVForever held light shadow maps: Bevy's spot shadow, by its weight, 0..1.
@@ -77,6 +82,7 @@ fn fetch_spot_shadow(
 }
 
 // NVForever held light shadow maps: the same, not held to 0 (`nvf_weigh_shadow`).
+// #6218: short-circuit to lit (1.0) when weight is 0 so faded-out lamps skip shadow fetches.
 fn nvf_fetch_spot_shadow_weighed(
     light_id: u32,
     frag_position: vec4<f32>,
@@ -84,8 +90,12 @@ fn nvf_fetch_spot_shadow_weighed(
     near_z: f32,
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
+    let weight = nvf_shadow_weight(light_id);
+    if (weight <= 0.0) {
+        return 1.0;
+    }
     let shadow = nvf_fetch_spot_shadow_unfaded(light_id, frag_position, surface_normal, near_z, frag_coord_xy);
-    return nvf_weigh_shadow(light_id, shadow);
+    return 1.0 - weight * (1.0 - shadow);
 }
 
 // NVForever held light shadow maps: Bevy's `fetch_point_shadow`, renamed.
@@ -281,15 +291,37 @@ fn sample_directional_cascade(
     let array_index = i32((*light).depth_texture_base_index + cascade_index);
     let texel_size = (*cascade).texel_size;
 
-    // If soft shadows are enabled, use the PCSS path.
-    if ((*light).soft_shadow_size > 0.0) {
-        return sample_shadow_map_pcss(
+    // Physical lighting contact-hardening PCSS on Cascades 0 & 1 (world-unit orthographic
+    // blocker search + Vogel-disk PCF with receiver-plane depth bias); Cascades 2+ keep the
+    // standard filter [design: cost]. The Fast shadow filter (`Hardware2x2`, the settings
+    // page's "Fast" row) keeps the plain filter on every cascade, soft size or not [design,
+    // #6076]: the row is the cheap choice, and the soft path costs up to 25 taps a fragment.
+    @if(!SHADOW_FILTER_METHOD_HARDWARE_2X2)
+    if ((*light).soft_shadow_size > 0.0 && cascade_index < 2u) {
+        let m = (*cascade).clip_from_world;
+        let rx = vec3<f32>(m[0].x, m[1].x, m[2].x);
+        let ry = vec3<f32>(m[0].y, m[1].y, m[2].y);
+        let rz = vec3<f32>(m[0].z, m[1].z, m[2].z);
+        let z_per_unit = length(rz);
+        let lu = rx / max(length(rx), 1e-7);
+        let lv = -ry / max(length(ry), 1e-7);
+        let lz = rz / max(z_per_unit, 1e-7);
+        let n_dot_l = dot(surface_normal, lz);
+        var dz_dtexel = vec2<f32>(0.0);
+        if (n_dot_l > 0.05) {
+            let scale = -z_per_unit * texel_size / max(n_dot_l, 0.25);
+            dz_dtexel = vec2<f32>(dot(surface_normal, lu), dot(surface_normal, lv)) * scale;
+        }
+        return nvf_sample_directional_pcss(
             light_local.xy,
             light_local.z,
             array_index,
             frag_coord_xy,
             texel_size,
+            z_per_unit,
+            dz_dtexel,
             (*light).soft_shadow_size,
+            cascade_index,
         );
     }
 

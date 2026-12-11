@@ -51,53 +51,63 @@ fn source_script(id: u32, edid: &str, body: &str) -> Vec<u8> {
 }
 
 /// Build a synthetic plugin with `ROBOT` (reusing the test world's placed creature
-/// `ROBOT_REF`) optionally carrying a `CRBrahminScript`-style `OnActivate` + `GameMode`
-/// script, a push `IDLE` form, and a generic `GREETING` line (to prove that calling plain
-/// `Activate` on a name-only creature never opens a conversation).
+/// `ROBOT_REF`) optionally carrying a synthetic `OnActivate` + `GameMode` script (the
+/// kind of script `CRBrahminScript` is), a shove `IDLE` form, and a generic `GREETING`
+/// line (to prove that calling plain `Activate` on a name-only creature never opens a
+/// conversation).
 fn plugin(with_on_activate: bool) -> Vec<u8> {
     let hedr = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x2000u32.to_le_bytes()].concat();
     let mut out = record(b"TES4", 0, 1, &[sub(b"HEDR", hedr)]);
 
     // Global counter incremented by OnActivate.
-    let glob = record(b"GLOB", BRAHMIN_COUNT, 0, &[sub(b"EDID", *b"TestBrahminCount\0"), sub(b"FNAM", *b"s"), sub(b"FLTV", 0.0f32.to_le_bytes())]);
+    let glob = record(b"GLOB", BRAHMIN_COUNT, 0, &[sub(b"EDID", *b"TestNudgeTally\0"), sub(b"FNAM", *b"s"), sub(b"FLTV", 0.0f32.to_le_bytes())]);
     out.extend(grup(*b"GLOB", 0, &glob));
 
-    // Push idle form (`Loose1stPBrahminPush`-equivalent) with a `.kf` MODL path.
-    let idle = record(b"IDLE", PUSH_IDLE, 0, &[sub(b"EDID", *b"TestBrahminPushIdle\0"), sub(b"MODL", *b"characters\\_male\\idleanims\\brahminpush.kf\0")]);
+    // A shove idle form of our own with a `.kf` MODL path.
+    let idle = record(b"IDLE", PUSH_IDLE, 0, &[sub(b"EDID", *b"TestShoveIdle\0"), sub(b"MODL", *b"characters\\_male\\idleanims\\testshove.kf\0")]);
     out.extend(grup(*b"IDLE", 0, &idle));
 
-    // Script modeled on CRBrahminScript (#3669):
-    // - OnActivate by player on a living brahmin while sneaking with weapon away:
-    //   arms a 0.8 s timer.
-    // - Otherwise (standing, weapon out, or dead): calls plain `Activate`.
-    // - GameMode plays the push idle and at 0.8 s calls `player.PushActorAway me 1`.
+    // A synthetic script of our own for the mechanism of #3669 (vanilla creatures such as
+    // the brahmin carry an OnActivate block of this kind):
+    // - OnActivate bumps a counter. When the player activates a living creature while
+    //   sneaking with the weapon away, it arms a short delayed shove; in every other case
+    //   it falls back to plain `Activate`.
+    // - GameMode, once armed, has the player play the shove idle, waits half a second and
+    //   then pushes the creature away.
     let script_body = "\
-string_var sSrc
-short iState
-float fTimer
-ref rSelf
+string_var sNote
+short nPhase
+short bReady
+float fWait
+ref rMe
 Begin OnActivate
-  set TestBrahminCount to TestBrahminCount + 1
-  if GetDead == 0 && IsActionRef player == 1 && player.IsSneaking == 1 && player.IsWeaponOut == 0
-    if iState == 0
-      set iState to 1
-      set fTimer to 0.8
+  set TestNudgeTally to TestNudgeTally + 1
+  set bReady to 0
+  if player.IsWeaponOut == 0
+    if player.IsSneaking == 1
+      if GetDead == 0 && IsActionRef player == 1
+        set bReady to 1
+      endif
     endif
-  else
+  endif
+  if bReady == 0
     Activate
+  elseif nPhase == 0
+    set fWait to 0.5
+    set nPhase to 1
   endif
 End
 Begin GameMode
-  if iState == 1
-    player.PlayIdle TestBrahminPushIdle
-    set iState to 2
-  elseif iState == 2
-    set fTimer to fTimer - GetSecondsPassed
-    if fTimer <= 0
-      set rSelf to GetSelf
-      player.PushActorAway rSelf 1
-      set iState to 0
+  if nPhase == 2
+    set fWait to fWait - GetSecondsPassed
+    if fWait <= 0
+      set nPhase to 0
+      set rMe to GetSelf
+      player.PushActorAway rMe 2
     endif
+  elseif nPhase == 1
+    set nPhase to 2
+    player.PlayIdle TestShoveIdle
   endif
 End
 ";
@@ -209,7 +219,7 @@ fn sneaking_weapon_away_pushes_brahmin_down_and_it_gets_up() {
     assert!(runtime(&mut app, |rt| rt.game.dialogue.is_none()), "must not open dialogue");
     assert!(app.world().resource::<HudMessage>().text().is_empty(), "must not show 'nothing to say'");
 
-    // Run GameMode ticks: first plays the push idle, then 0.8 s later PushActorAway knocks it down.
+    // Run GameMode ticks: first plays the shove idle, then 0.5 s later PushActorAway knocks it down.
     let mut saw_idle = false;
     let mut knocked_down = false;
     for _ in 0..80 {
@@ -223,7 +233,7 @@ fn sneaking_weapon_away_pushes_brahmin_down_and_it_gets_up() {
         }
     }
     assert!(saw_idle, "GameMode must play the brahmin push idle");
-    assert!(knocked_down, "PushActorAway must knock the brahmin down after 0.8 s");
+    assert!(knocked_down, "PushActorAway must knock the brahmin down after the 0.5 s wait");
 
     // Advance until the brahmin gets back up.
     let mut stood_up = false;

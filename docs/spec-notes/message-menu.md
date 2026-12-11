@@ -174,11 +174,15 @@ default, §4 stands. The panels of the other script menus (§4's placeholder) st
     chooses the first row [design: Up as Down]; Enter with none chosen answers the first
     button, as §4's box [design: not captured]. §4's box keeps its first row chosen.
   - **An empty title is 14 x 38** (`visible` 0), so the text stands at y 43 and the box
-    keeps the title's room (167 high for one line and one button): the title, empty,
-    written one space wide (font 6's space advances 14) and one line high (its tallest
-    glyph, 38) (`draw::measure_written`) [observed: the title's values; hypothesis: the
-    rule]. Other empty texts of the tiled menus (the files', mods') are written 0 x 0, as
-    before [design: not captured].
+    keeps the title's room (167 high for one line and one button): every empty `<text>`
+    tile in a tiled menu is measured one space wide and one line high (its font's
+    tallest glyph) via `draw::measure_written` [observed: hud_menus capture 2026-10-31
+    for `MM_Title` (font 6) `14 x 38`; Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 +
+    JIP LN 57.30 + JohnnyGuitar 5.28, 2026-12-08, `GSDocMitchellHouse`, pure vanilla
+    `FalloutNV.esm`, isolated staging copy prepared via `fnvtool bsa extract` and
+    `tools/capture/text_metrics_probe.py`: `P6856_EmptyText` (font 3)
+    `w=14.000000 h=31.000000`, matching `P6856_FullText` (`A`, font 3)
+    `w=14.000000 h=31.000000`].
   - A box replaced by one alike in every word is a new box: it opens with no row chosen
     (`MessagePanel::showing`, the queued box's serial).
   - **Font 2's texts** (the message, the rows' "Ok") stand 16 under their tile's top, a

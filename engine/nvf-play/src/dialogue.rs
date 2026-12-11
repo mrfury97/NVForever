@@ -48,7 +48,10 @@
 //! - **Leaving.** Tab says goodbye: it picks the offered Goodbye choice that does nothing
 //!   but leave (`Game::choice_only_leaves`: no script, nothing offered after it), never a
 //!   companion's Wait or a workbench, which carry the Goodbye flag too (#6090); when every
-//!   Goodbye offered does something, Tab leaves without choosing one. A chosen line
+//!   Goodbye offered at a topic list does something, Tab leaves it without choosing one;
+//!   at a line's own choices Tab is then refused, as where none is offered (#7006: Doc
+//!   Mitchell's last choices all lead to the farewell whose end script opens his door, so
+//!   breaking off there soft-locked a new game). A chosen line
 //!   with the Goodbye flag is said on this screen like the lines before it, the player
 //!   held, and ends the conversation when it is over [owner statement 2026-11-11, issue
 //!   #2157: the last line of a conversation must hold the player like the rest; said in
@@ -65,7 +68,8 @@
 //!   when it is over [hypothesis, as before]. At a topic list (the top level)
 //!   without a Goodbye choice, Tab leaves it and a log line names the actor (#1595: Julie
 //!   Farkas's top level has no Goodbye in the data) [design]; at a line's own choices
-//!   without one Tab is refused (a forced conversation; a log line says so).
+//!   without a Goodbye that only leaves Tab is refused (a forced conversation; a log line
+//!   says so): the player chooses, and the chosen line's scripts run.
 //! - **The views.** The rules are here; a view only shows them and asks. The hand-built
 //!   menu's buttons and the menu drawn from its file (`crate::tiles::dialog_menu`) both come
 //!   back through [`ViewInput`]: hover, pick, a step and skip, held to the list they were for
@@ -87,7 +91,8 @@
 //!   choice (0-based, as `fnvtool dialogue talk`'s `index`), a topic's Editor ID or hex
 //!   FormID picks that topic, any other text picks the choice that reads so (ignoring
 //!   case; a part of it if only one choice contains it; quotes force text), `leave`
-//!   leaves as Tab does, `skip` skips the response being said, and `break` presses
+//!   leaves as Tab does (and breaks off where Tab is refused), `tab` presses Tab as the
+//!   player does (refused where the player's is), `skip` skips the response being said, and `break` presses
 //!   Shift+Tab (which does something only with the debug switch).
 //!
 //! `NVF_PLAY_TEST_TALK_DELAY=<seconds>` (default [`AID_CHOOSE_SECONDS`]) is how long the
@@ -146,6 +151,8 @@ pub enum Step {
     Skip,
     /// Leave as Tab does (the Goodbye choice), else break off.
     Leave,
+    /// Tab as the player presses it: refused where the player's is (#7006).
+    Tab,
     /// Shift+Tab: breaks the conversation off if the debug switch allows it.
     Break,
 }
@@ -169,6 +176,7 @@ fn parse_step(s: &str) -> Step {
     }
     match s.to_ascii_lowercase().as_str() {
         "leave" => Step::Leave,
+        "tab" => Step::Tab,
         "skip" => Step::Skip,
         "break" => Step::Break,
         _ => match s.parse::<usize>() {
@@ -246,7 +254,7 @@ pub fn pick(step: &Step, offers: &[Offer]) -> Result<usize, String> {
                 _ => Err(format!("{s:?} is part of several choices (offered: {})", listed(offers))),
             }
         }
-        Step::Skip | Step::Leave | Step::Break => Err("not a choice".into()),
+        Step::Skip | Step::Leave | Step::Tab | Step::Break => Err("not a choice".into()),
     }
 }
 
@@ -275,14 +283,14 @@ pub fn speech_challenge_tag(name: &str, chance: f64) -> String {
 // ---- reading the conversation -----------------------------------------------------------
 
 /// A dialogue text as it is shown (the dialogue menu's line and choices, subtitles):
-/// without the acting notes in braces, "{Sadly - her dog died}Okay." reading "Okay."
-/// [owner statement 2026-10-11: the original shows no `{…}` content, Ringo's caravan
-/// question shows no "{questioning}"; observed: 5,634 of FalloutNV.esm's response
-/// texts carry such a note, 4,617 of them at the start]. A note the data closes with
-/// ")" instead of "}" ("{KAI-zar)Caesar awaits!", 4 texts) ends there, one never closed
-/// runs to the end, and a stray "}" goes [design]. Square brackets stay: "[SUCCEEDED]",
-/// "[FAILED]" and "[You hear static.]" are shown by the original [owner statement
-/// 2026-10-11 names only braces]. The spaces left around a note are closed up.
+/// without the acting notes in braces, "{Gloomy}Fine." reading "Fine." (an example of
+/// our own) [owner statement 2026-10-11: the original shows no `{…}` content, the
+/// acting note on Ringo's caravan question is not shown; observed: 5,634 of
+/// FalloutNV.esm's response texts carry such a note, 4,617 of them at the start]. A note
+/// the data closes with ")" instead of "}" (4 texts) ends there, one never closed runs
+/// to the end, and a stray "}" goes [design]. Square brackets stay: the "[SUCCEEDED]"
+/// and "[FAILED]" tags and bracketed stage lines are shown by the original [owner
+/// statement 2026-10-11 names only braces]. The spaces left around a note are closed up.
 pub fn shown_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -654,15 +662,17 @@ enum Act {
 /// its index; `Game::choice_only_leaves`); at a topic list without one (`topic_list`),
 /// leave it, so no top level traps the player [design, #1595: Julie Farkas's top level
 /// has no Goodbye in the data; observer check 12 asks whether the original's Tab leaves
-/// any topic list]; where Goodbye choices are offered but each does something (`goodbye`:
-/// a companion's Wait, its workbench, a farewell that sets a stage), break off rather
-/// than run one [design, #6090: Tab is the way out, not an order]; else, forced, break
-/// off, or be refused (a line's own choices without a Goodbye: a forced conversation).
-fn resolve(act: Act, leave: Option<usize>, goodbye: bool, topic_list: bool) -> Act {
+/// any topic list], also where its Goodbyes each do something (a companion's Wait, its
+/// workbench), so none is run [design, #6090: Tab is the way out, not an order]; at a
+/// line's own choices without one, forced (the aids), break off, else be refused: a
+/// forced conversation, whose choices may all lead to a line the quest needs (#7006: Doc
+/// Mitchell's last three choices all end in the farewell 0x001057E7, whose end script
+/// opens his door; breaking off there skipped it) [design; observer check 298 asks the
+/// original].
+fn resolve(act: Act, leave: Option<usize>, topic_list: bool) -> Act {
     match (act, leave) {
         (Act::Leave { .. }, Some(i)) => Act::Choose(i),
         (Act::Leave { .. }, None) if topic_list => Act::LeaveTopicList,
-        (Act::Leave { .. }, None) if goodbye => Act::BreakOff,
         (Act::Leave { force: true }, None) => Act::BreakOff,
         (a, _) => a,
     }
@@ -967,6 +977,7 @@ pub(crate) fn input(
                         (Act::Leave { force: true }, "test aid")
                     }
                     Some(Step::Leave) => (Act::Leave { force: true }, "test aid"),
+                    Some(Step::Tab) => (Act::Leave { force: false }, "test aid (Tab)"),
                     Some(step) => match pick(&step, &offered) {
                         Ok(i) => {
                             info!("test aid NVF_PLAY_TEST_TALK: step {step:?} picks choice {i}");
@@ -1046,9 +1057,9 @@ pub(crate) fn input(
     if let Some((act, by)) = act {
         let leave = offered.iter().position(|o| o.only_leaves);
         let goodbye = offered.iter().any(|o| o.goodbye);
-        let act = resolve(act, leave, goodbye, conv.topic_list);
+        let act = resolve(act, leave, conv.topic_list);
         match act {
-            Act::LeaveTopicList | Act::BreakOff if goodbye => {
+            Act::LeaveTopicList if goodbye => {
                 info!("dialogue: {by} leaves {}: every Goodbye offered does something (a command, a script), so none is chosen (#6090)", conv.actor)
             }
             Act::LeaveTopicList => info!("dialogue: {by} leaves {}'s topic list, which offers no Goodbye (#1595: the data's or a condition's gap)", conv.actor),
@@ -1060,6 +1071,7 @@ pub(crate) fn input(
                 Act::Skip => ("skip", None, (!g.skip_response()).then(|| "nothing to skip".to_string())),
                 Act::BreakOff => ("break_off", None, (!g.end_dialogue()).then(|| "no conversation".to_string())),
                 Act::LeaveTopicList => ("leave", None, (!g.end_dialogue()).then(|| "no conversation".to_string())),
+                Act::Leave { .. } if goodbye => ("leave", None, Some("a line's own choices, whose every Goodbye does something (a script, a line after it): choose one (#7006)".to_string())),
                 Act::Leave { .. } => ("leave", None, Some("this conversation offers no goodbye".to_string())),
             })
         });
@@ -1160,19 +1172,18 @@ mod tests {
     fn tab_leaves_a_topic_list_without_goodbye() {
         let tab = Act::Leave { force: false };
         // A Goodbye choice that only leaves: Tab picks it, at the top level or not.
-        assert_eq!(resolve(tab, Some(2), true, true), Act::Choose(2));
-        assert_eq!(resolve(tab, Some(0), true, false), Act::Choose(0));
-        // #1595: Julie Farkas's top level offers none; Tab still leaves it.
-        assert_eq!(resolve(tab, None, false, true), Act::LeaveTopicList);
-        // #6090: a companion's top level, whose Goodbyes all give orders: left, none run.
-        assert_eq!(resolve(tab, None, true, true), Act::LeaveTopicList);
-        // A line's own choices whose Goodbyes all do something: broken off, none run.
-        assert_eq!(resolve(tab, None, true, false), Act::BreakOff);
-        // A line's own choices without one: a forced conversation, Tab is refused...
-        assert_eq!(resolve(tab, None, false, false), tab);
+        assert_eq!(resolve(tab, Some(2), true), Act::Choose(2));
+        assert_eq!(resolve(tab, Some(0), false), Act::Choose(0));
+        // #1595: Julie Farkas's top level offers none; Tab still leaves it. #6090: a
+        // companion's top level, whose Goodbyes all give orders: left, none run.
+        assert_eq!(resolve(tab, None, true), Act::LeaveTopicList);
+        // A line's own choices with no Goodbye that only leaves (none, or each does
+        // something: #7006, Doc Mitchell's last choices, all leading to the farewell that
+        // opens his door): a forced conversation, Tab is refused and nothing is cut...
+        assert_eq!(resolve(tab, None, false), tab);
         // ...unless forced (the aids), which break off.
-        assert_eq!(resolve(Act::Leave { force: true }, None, false, false), Act::BreakOff);
-        assert_eq!(resolve(Act::Choose(1), None, false, true), Act::Choose(1), "other acts pass through");
+        assert_eq!(resolve(Act::Leave { force: true }, None, false), Act::BreakOff);
+        assert_eq!(resolve(Act::Choose(1), None, true), Act::Choose(1), "other acts pass through");
     }
 
     #[test]
@@ -1197,7 +1208,7 @@ mod tests {
                 TalkScript { at: 3.0, after: None, who: Some("SunnyREF".into()), steps: vec![] },
             ]
         );
-        assert_eq!(parse_talks("1:*=Break|skip").unwrap()[0].steps, vec![Step::Break, Step::Skip]);
+        assert_eq!(parse_talks("1:*=Break|skip|tab").unwrap()[0].steps, vec![Step::Break, Step::Skip, Step::Tab]);
         // The debug switch is off unless it is given a value that is not a "no".
         assert!(!debug_switch(None));
         for off in ["", "0", "off", "FALSE", " no "] {
@@ -1245,21 +1256,21 @@ mod tests {
 
     #[test]
     fn acting_notes_in_braces_are_not_shown() {
-        assert_eq!(shown_text("{questioning}You know how to play Caravan?"), "You know how to play Caravan?");
-        assert_eq!(shown_text("{Sadly - her dog died}Okay. Well... good luck to you."), "Okay. Well... good luck to you.");
+        assert_eq!(shown_text("{curious}Seen any geckos lately?"), "Seen any geckos lately?");
+        assert_eq!(shown_text("{Tired - long walk}Right. See you around."), "Right. See you around.");
         // In the middle and at the end; the spaces around a note close up.
-        assert_eq!(shown_text("Look alive, {beat} guys. {Stern}"), "Look alive, guys.");
-        assert_eq!(shown_text("[FAILED] {Angered, cutting the player off}Enough."), "[FAILED] Enough.");
+        assert_eq!(shown_text("Keep moving, {pause} folks. {Firm}"), "Keep moving, folks.");
+        assert_eq!(shown_text("[FAILED] {Annoyed, interrupting}No."), "[FAILED] No.");
         // A note closed by a parenthesis, a stray brace, a note never closed.
-        assert_eq!(shown_text("{Angered}What are you doing standing around, whelp? {KAI-zar)Caesar awaits!"), "What are you doing standing around, whelp? Caesar awaits!");
-        assert_eq!(shown_text("{thrilled}}It is? It will?"), "It is? It will?");
+        assert_eq!(shown_text("{Gruff}Where's the shipment, pal? {SHIP-ment)Bring it here!"), "Where's the shipment, pal? Bring it here!");
+        assert_eq!(shown_text("{pleased}}Really? Truly?"), "Really? Truly?");
         assert_eq!(shown_text("Wait {unfinished"), "Wait");
         // Square brackets stay; text without notes is unchanged but for its ends.
-        assert_eq!(shown_text("[You hear static.]"), "[You hear static.]");
-        assert_eq!(shown_text("  Howdy.  "), "Howdy.");
-        assert_eq!(shown_text("{Laughs}"), "");
+        assert_eq!(shown_text("[A radio hums.]"), "[A radio hums.]");
+        assert_eq!(shown_text("  Hello there.  "), "Hello there.");
+        assert_eq!(shown_text("{Coughs}"), "");
         // A choice's row reads without its note too.
-        assert_eq!(row_label("{lie} I'm with the NCR.", "TopicLie", None), "I'm with the NCR.");
+        assert_eq!(row_label("{lie} I sell brooms.", "TopicLie", None), "I sell brooms.");
     }
 
     fn list(lines: u32, topics: &[u32]) -> ListId {

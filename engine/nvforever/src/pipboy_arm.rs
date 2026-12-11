@@ -120,7 +120,9 @@ fn install_screen_and_pointer(app: &mut App) {
         (claim_screen, follow_pointer).chain()
             .in_set(nvf_play::pipboy::PointerSet)
             .before(nvf_play::pipboy::flat_pointer),
-    );
+    )
+    // Before the body is posed, on the screen the last frame posed with the turn as it stands (`face_eye`).
+    .add_systems(Update, face_eye.before(nvf_play::player::BodySet));
 }
 
 impl Plugin for PipBoyArmPlugin {
@@ -326,6 +328,10 @@ pub(crate) struct Swapped {
     warned: bool,
     /// The buttons last logged as lit.
     lit: Option<String>,
+    /// Glow nodes/meshes whose `NifHidden` was temporarily cleared while raised, mapped to the
+    /// `NifHiddenRevision` observed when cleared so switching away or lowering restores `NifHidden`
+    /// only if no script has written bit 0 since [hypothesis, #6697].
+    cleared_glow_hidden: std::collections::HashMap<Entity, u64>,
     reported: bool,
 }
 
@@ -431,7 +437,7 @@ fn put_look(menus: &Handle<NifMaterial>, look: &ScreenLook, materials: &mut Asse
 /// give the shapes their own materials back otherwise, or when the rig was rebuilt. A copy
 /// is made once for each source, and no shared source material is touched.
 /// Returns whether an existing copy changed source [design: this file, #1803].
-fn wear_materials((on, eligible): (bool, impl Fn(Entity) -> bool), announce: bool, image: &Handle<Image>, parts: &mut Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, field: &mut StealthField, materials: &mut Assets<NifMaterial>, swapped: &mut Swapped) -> bool {
+fn wear_materials((on, eligible, projected): (bool, impl Fn(Entity) -> bool, Option<&crate::ui_project::BoundSurfaces>), announce: bool, image: &Handle<Image>, parts: &mut Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, field: &mut StealthField, materials: &mut Assets<NifMaterial>, swapped: &mut Swapped) -> bool {
     let find = |parts: &Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, part: PipBoyPart| parts.iter().find(|(e, p, _)| **p == part && eligible(*e)).map(|(e, _, m)| (e, m.0.clone()));
     let model_screen = find(parts, PipBoyPart::Screen);
     let model_glare = find(parts, PipBoyPart::Glare);
@@ -458,6 +464,9 @@ fn wear_materials((on, eligible): (bool, impl Fn(Entity) -> bool), announce: boo
         if let Some(original) = field.take_original(e, &own, materials) {
             own = original;
             if announce { info!("pipboy: the menus are on the screen drawn plain under the Stealth Boy"); }
+        }
+        if let Some(source) = projected.and_then(|surfaces| surfaces.underlying_material(e, &own)) {
+            own = source;
         }
         let menus = copy_of(&mut swapped.menus, &own, Some(image), materials, |source| menus_material(source, image.clone()));
         if let Ok((_, _, mut m)) = parts.get_mut(e) {
@@ -534,25 +543,35 @@ fn claim_screen(
     }
 }
 
+type PartVisibility<'a> = (
+    &'a mut Visibility,
+    Option<&'a mut BipedShape>,
+    Has<nvf_assets::NifHidden>,
+    Option<&'a crate::nif_mirror::NifHiddenRevision>,
+);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_screen(
+    mut commands: Commands,
     mut pip: ResMut<PipBoy>,
     screen: Option<Res<PipBoyScreen>>,
     body: Res<PlayerBody>,
     mut field: ResMut<StealthField>,
     mut parts: Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>,
-    mut visibility: Query<(&mut Visibility, Option<&mut BipedShape>, Has<nvf_assets::NifHidden>)>,
+    parents: Query<(Option<&ChildOf>, Option<&Name>)>,
+    mut visibility: Query<PartVisibility<'_>>,
     mask: Option<Res<FrameBipedMask>>,
     mut materials: ResMut<Assets<NifMaterial>>,
     mut swapped: Local<Swapped>,
     worn: Option<ResMut<MenusWorn>>,
+    projected: Option<Res<crate::ui_project::BoundSurfaces>>,
 ) {
     let Some(screen) = screen else { return };
     let model_has_screen = parts.iter().any(|(_, p, _)| *p == PipBoyPart::Screen);
     let mask = mask.as_deref().map_or(0, |mask| mask.0);
-    let eligible = |e| mask == 0 || !visibility.get(e).ok().and_then(|(_, shape, _)| shape).is_some_and(|shape| shape.hidden(mask));
+    let eligible = |e| mask == 0 || !visibility.get(e).ok().and_then(|(_, shape, _, _)| shape).is_some_and(|shape| shape.hidden(mask));
     // [design: this file] Compare Copied.source after resolving any Stealth Boy copy.
-    if wear_materials((screen.on_model, eligible), pip.warming.is_none(), &screen.image, &mut parts, &mut field, &mut materials, &mut swapped) {
+    if wear_materials((screen.on_model, eligible, projected.as_deref()), pip.warming.is_none(), &screen.image, &mut parts, &mut field, &mut materials, &mut swapped) {
         pip.invalidate_warm();
     }
     if let Some(mut worn) = worn {
@@ -579,16 +598,74 @@ pub(crate) fn show_screen(
         }
     }
     // The glows and the lit copy of the screen (hidden while the menus are on it).
+    let glow_parent_name = |page: Page| match page {
+        Page::Stats => "statsglow",
+        Page::Items => "itemsglow",
+        Page::Data => "dataglow",
+    };
+    let on_arm = pip.on_arm();
     let mut lit: [bool; 3] = default();
+    let mut keep_unhidden: std::collections::HashSet<Entity> = default();
     for (e, p, _) in &parts {
         let shown = match *p {
             PipBoyPart::Glow(page) => glow_lit(&pip, page),
             PipBoyPart::ScreenLit => !screen.on_model,
             _ => continue,
         };
+        // [observed: fnvtool bsa extract + fnvtool nif decode --schema schemas/nif on
+        // Fallout - Meshes.bsa meshes/pipboy3000/pipboyarm.nif and
+        // meshes/pipboy3000/pipboyarmfemale.nif, 2026-12-08: StatsGlow, ItemsGlow, and DataGlow
+        // NiNode flags 0x80010 and NiTriStrips flags 0x8000e all have hidden bit 0 clear].
+        // [hypothesis, #6697] Mods that call `SetNifBlockFlag` on `StatsGlow`/`ItemsGlow`/`DataGlow`
+        // while the Pip-Boy is lowered leave `NifHidden` + `Visibility::Hidden` on the parent
+        // `NiNode`. Temporarily clear `NifHidden` on the lit page's glow ancestor/mesh while the
+        // Pip-Boy is raised and restore `NifHidden` when switching pages or lowering only if no
+        // script wrote bit 0 in the meantime (live original-game `SetNifBlockFlag` verification
+        // pending).
+        if let (PipBoyPart::Glow(page), true, true) = (*p, shown, on_arm) {
+            let want_name = glow_parent_name(page);
+            let mut cur = e;
+            while let Ok((parent, _)) = parents.get(cur) {
+                let Some(parent) = parent else { break };
+                let anc = parent.parent();
+                if let Ok((_, Some(name))) = parents.get(anc) {
+                    if name.as_str().eq_ignore_ascii_case(want_name) {
+                        if let Ok((mut av, _, anc_hidden, anc_rev)) = visibility.get_mut(anc) {
+                            let rev = anc_rev.map_or(0, |r| r.0);
+                            if swapped.cleared_glow_hidden.get(&anc).is_some_and(|&saved| saved != rev) {
+                                swapped.cleared_glow_hidden.remove(&anc);
+                            }
+                            if anc_hidden {
+                                commands.entity(anc).remove::<nvf_assets::NifHidden>();
+                                swapped.cleared_glow_hidden.insert(anc, rev);
+                            }
+                            if swapped.cleared_glow_hidden.contains_key(&anc) {
+                                keep_unhidden.insert(anc);
+                            }
+                            av.set_if_neq(Visibility::Inherited);
+                        }
+                        break;
+                    }
+                }
+                cur = anc;
+            }
+        }
         let want = if shown { Visibility::Inherited } else { Visibility::Hidden };
-        if let Ok((mut v, shape, nif_hidden)) = visibility.get_mut(e) {
-            let want = if shape.is_some() && nif_hidden { Visibility::Hidden } else { want };
+        if let Ok((mut v, shape, nif_hidden, mesh_rev)) = visibility.get_mut(e) {
+            let rev = mesh_rev.map_or(0, |r| r.0);
+            if swapped.cleared_glow_hidden.get(&e).is_some_and(|&saved| saved != rev) {
+                swapped.cleared_glow_hidden.remove(&e);
+            }
+            let unhide_mesh = matches!(*p, PipBoyPart::Glow(_)) && shown && on_arm;
+            let keep_nif_hidden = nif_hidden && !unhide_mesh;
+            if nif_hidden && !keep_nif_hidden {
+                commands.entity(e).remove::<nvf_assets::NifHidden>();
+                swapped.cleared_glow_hidden.insert(e, rev);
+            }
+            if unhide_mesh && swapped.cleared_glow_hidden.contains_key(&e) {
+                keep_unhidden.insert(e);
+            }
+            let want = if shape.is_some() && keep_nif_hidden { Visibility::Hidden } else { want };
             if !shape.is_some_and(|mut shape| shape.remember_visibility(want)) {
                 v.set_if_neq(want);
             }
@@ -597,6 +674,20 @@ pub(crate) fn show_screen(
             }
         }
     }
+    swapped.cleared_glow_hidden.retain(|&entity, &mut saved_rev| {
+        if keep_unhidden.contains(&entity) {
+            return true;
+        }
+        if let Ok((mut v, shape, _, cur_rev)) = visibility.get_mut(entity) {
+            if cur_rev.map_or(0, |r| r.0) == saved_rev {
+                commands.entity(entity).insert(nvf_assets::NifHidden);
+                if !shape.is_some_and(|mut shape| shape.remember_visibility(Visibility::Hidden)) {
+                    v.set_if_neq(Visibility::Hidden);
+                }
+            }
+        }
+        false
+    });
     // Said on each change, from the glows' visibility as set here (what is drawn from it is
     // for a shot to show). Nothing while no glow is on.
     if pip.warming.is_none() && lit.contains(&true) {
@@ -838,10 +929,76 @@ impl DeviceVisibility<'_, '_> {
 type PointerPoseInputs<'w, 's> = (Query<'w, 's, Ref<'static, GlobalTransform>>, DeviceVisibility<'w, 's>);
 type TouchPointerInput<'w> = (Option<Res<'w,nvf_play::pipboy::PointerPresentationChanged>>, Option<Res<'w,nvf_play::pad::pointer::PadPointer>>, Option<ResMut<'w,nvf_play::pipboy::touch_items::TouchItems>>, Option<Res<'w,nvf_play::ui_pointer::TouchUiCapture>>);
 
+/// The live Pip-Boy's arm is turned until its screen faces the eye (`GlanceFace`): the screen's posed normal
+/// against the ray to the eye, a step each frame, logged now and then. It turns while the arm comes up too, all
+/// the way each frame, so that the screen already faces the eye when the arm is in view.
+///
+/// Run before the body is posed (`nvf_play::player::BodySet`), on the screen as the last frame's propagation
+/// placed it: that pose was made with the turn as it stands, so each step answers the turn it measured. Read
+/// after the body was posed (in `PointerSet`), the screen was a frame behind the turn, and the arm coming up,
+/// turned all the way each frame on a reading a frame old, swung between the ends of its range: the first
+/// reading up was anywhere from 9 to 56 degrees off, the arm thrown out of the view as it came up
+/// [design: NVForever's smoke pipboy-glance-equip-holds-arm, 2026-12-08, a reading each frame].
+#[allow(clippy::too_many_arguments)]
+fn face_eye(
+    pip: Res<PipBoy>,
+    face: Option<ResMut<nvf_play::pipboy::glance::GlanceFace>>,
+    glance: Option<Res<nvf_play::pipboy::glance::Glance>>,
+    screen: Option<Res<PipBoyScreen>>,
+    cams: Query<&GlobalTransform, With<PlayerCamera>>,
+    parts: PointerParts<'_, '_>,
+    (globals, visibility): PointerPoseInputs<'_, '_>,
+    binds: Res<Assets<SkinnedMeshInverseBindposes>>,
+    mut settle: Local<FaceSettle>,
+) {
+    let (Some(mut face), Some(screen)) = (face, screen) else { return };
+    // As the pointer: the model's screen only, while the Pip-Boy or the glance is open.
+    if nvf_play::pipboy::pointer_source(pip.frame, screen.on_model) != nvf_play::pipboy::PointerSource::Device || (!pip.open() && !glance.as_deref().is_some_and(|g| g.open())) {
+        return;
+    }
+    let Ok(at) = cams.single() else { return };
+    let up = pip.phase == nvf_play::pipboy::Phase::Up;
+    let turning = pip.live && (up || pip.phase == nvf_play::pipboy::Phase::Raising);
+    let mask = visibility.mask();
+    let screen = parts.iter().find(|(_, p, ..)| **p == PipBoyPart::Screen);
+    let screen_shape = screen.filter(|(.., shape)| !shape.is_some_and(|s| s.hidden(mask))).and_then(|(_, _, mesh, gt, skin, _)| {
+        let joints: Option<Vec<Mat4>> = skin.and_then(|s| {
+            let inv = binds.get(&s.inverse_bindposes)?;
+            s.joints.iter().zip(inv.iter()).map(|(j, ib)| globals.get(*j).ok().map(|g| g.to_matrix() * *ib)).collect()
+        });
+        Posed::new(&mesh.0, joints.as_deref(), gt.to_matrix())
+    });
+    // A screen spawned since the last look (the arm rebuilt for a change of clothes, `player_body::ensure_body`)
+    // has not been placed yet: its transform and its bones' are the identity until the frame's propagation, so
+    // its triangles lie about the world's origin. It is not measured until it is posed (`FaceSettle`).
+    let fresh = screen.is_some_and(|(_, _, _, gt, skin, ..)| gt.is_added() || skin.is_some_and(|s| s.joints.iter().any(|j| globals.get(*j).is_ok_and(|g| g.is_added()))));
+    let admitted = settle.admit(screen.map(|(e, ..)| e), screen_shape.is_some() && !fresh);
+    match screen_shape.filter(|_| turning && admitted).and_then(|s| Some((s.middle()?, s.normal()))) {
+        Some((centre, normal)) if normal.length_squared() > 1e-12 && centre.distance(at.translation()) < FACE_REACH => {
+            let to_eye = (at.translation() - centre).normalize_or_zero();
+            let normal = if normal.dot(to_eye) < 0.0 { -normal } else { normal };
+            let rot = at.rotation();
+            let view = |v: Vec3| [v.dot(rot * Vec3::X), v.dot(rot * Vec3::Y), v.dot(rot * Vec3::Z)];
+            let (mut next, angle) = if up { nvf_play::pipboy::glance::face_step(*face, view(normal), view(to_eye), 0.35) } else { nvf_play::pipboy::glance::face_step_within(*face, view(normal), view(to_eye), 1.0, 1.3) };
+            // The screen's middle in the arm's frame about the eye: x right, y ahead (the view's -z), z up.
+            let c = view(centre - at.translation());
+            next.centre = [c[0], -c[2], c[1]];
+            if next != *face {
+                *face = next;
+            }
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if up && FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(90) {
+                info!("pipboy glance: the screen's normal is {angle:.1} degrees off the ray to the eye (the arm turned {:.0} degrees yaw, {:.0} pitch; the view looks {:.0} degrees up; the screen's middle {:.0} right, {:.0} ahead, {:.0} up)", face.yaw.to_degrees(), face.pitch.to_degrees(), (at.rotation() * Vec3::NEG_Z).y.clamp(-1.0, 1.0).asin().to_degrees(), next.centre[0], next.centre[1], next.centre[2]);
+            }
+        }
+        _ if !turning && *face != nvf_play::pipboy::glance::GlanceFace::default() => *face = default(),
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn follow_pointer(
     pip: Res<PipBoy>,
-    face: Option<ResMut<nvf_play::pipboy::glance::GlanceFace>>,
     glance: Option<Res<nvf_play::pipboy::glance::Glance>>,
     screen: Option<ResMut<PipBoyScreen>>,
     cams: Query<(Entity, &Camera, &GlobalTransform, &bevy::camera::RenderTarget), With<PlayerCamera>>,
@@ -851,7 +1008,7 @@ fn follow_pointer(
     binds: Res<Assets<SkinnedMeshInverseBindposes>>,
     mouse: nvf_play::pad::ActionButtons<MouseButton>,
     mut aid: ResMut<PipBoyAid>,
-    (mut aid_over, mut settle): (Local<Option<Page>>, Local<FaceSettle>),
+    mut aid_over: Local<Option<Page>>,
     mut out: MessageWriter<PipBoyInput>,
     (changed, pad_pointer, mut touch, overlay): TouchPointerInput<'_>,
     #[cfg(any(target_os = "android", test))] mut geometry: Option<ResMut<crate::touch::pipboy_model::Geometry>>,
@@ -935,41 +1092,6 @@ fn follow_pointer(
             Some((*p, shape, touch_visible))
         })
         .collect();
-    // The live Pip-Boy's arm is turned until its screen faces the eye (`GlanceFace`): the screen's posed normal
-    // against the ray to the eye, a step each frame, logged now and then.
-    if let Some(mut face) = face {
-        // It turns while the arm comes up too, so that the screen already faces the eye when the arm is in view.
-        let up = pip.phase == nvf_play::pipboy::Phase::Up;
-        let turning = pip.live && (up || pip.phase == nvf_play::pipboy::Phase::Raising);
-        let screen_shape = posed.iter().find(|(p, ..)| *p == PipBoyPart::Screen).map(|(_, s, _)| s);
-        // A screen spawned since the last look (the arm rebuilt for a change of clothes, `player_body::ensure_body`)
-        // has not been placed yet: its transform and its bones' are the identity until the frame's propagation, so
-        // its triangles lie about the world's origin. It is not measured until it is posed (`FaceSettle`).
-        let screen = parts.iter().find(|(_, p, ..)| **p == PipBoyPart::Screen);
-        let fresh = screen.is_some_and(|(_, _, _, gt, skin, ..)| gt.is_added() || skin.is_some_and(|s| s.joints.iter().any(|j| globals.get(*j).is_ok_and(|g| g.is_added()))));
-        let admitted = settle.admit(screen.map(|(e, ..)| e), screen_shape.is_some() && !fresh);
-        match screen_shape.filter(|_| turning && admitted).and_then(|s| Some((s.middle()?, s.normal()))) {
-            Some((centre, normal)) if normal.length_squared() > 1e-12 && centre.distance(at.translation()) < FACE_REACH => {
-                let to_eye = (at.translation() - centre).normalize_or_zero();
-                let normal = if normal.dot(to_eye) < 0.0 { -normal } else { normal };
-                let rot = at.rotation();
-                let view = |v: Vec3| [v.dot(rot * Vec3::X), v.dot(rot * Vec3::Y), v.dot(rot * Vec3::Z)];
-                let (mut next, angle) = if up { nvf_play::pipboy::glance::face_step(*face, view(normal), view(to_eye), 0.35) } else { nvf_play::pipboy::glance::face_step_within(*face, view(normal), view(to_eye), 1.0, 1.3) };
-                // The screen's middle in the arm's frame about the eye: x right, y ahead (the view's -z), z up.
-                let c = view(centre - at.translation());
-                next.centre = [c[0], -c[2], c[1]];
-                if next != *face {
-                    *face = next;
-                }
-                static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if up && FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(90) {
-                    info!("pipboy glance: the screen's normal is {angle:.1} degrees off the ray to the eye (the arm turned {:.0} degrees yaw, {:.0} pitch; the view looks {:.0} degrees up; the screen's middle {:.0} right, {:.0} ahead, {:.0} up)", face.yaw.to_degrees(), face.pitch.to_degrees(), (at.rotation() * Vec3::NEG_Z).y.clamp(-1.0, 1.0).asin().to_degrees(), next.centre[0], next.centre[1], next.centre[2]);
-                }
-            }
-            _ if !turning && *face != nvf_play::pipboy::glance::GlanceFace::default() => *face = default(),
-            _ => {}
-        }
-    }
     #[cfg(any(target_os = "android", test))]
     if let Some(geometry) = geometry.as_deref_mut() {
         use crate::touch::pipboy_model::ButtonTarget;
@@ -1292,7 +1414,7 @@ pub(crate) mod tests {
         app.init_resource::<StealthField>().init_resource::<Assets<NifMaterial>>().init_resource::<Reported>().insert_resource(Announce(true)).insert_resource(On(false, Handle::default())).add_systems(
             Update,
             |on: Res<On>, announce: Res<Announce>, mut reported: ResMut<Reported>, mut parts: Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, mut field: ResMut<StealthField>, mut materials: ResMut<Assets<NifMaterial>>, mut swapped: Local<Swapped>| {
-                wear_materials((on.0, |_| true), announce.0, &on.1, &mut parts, &mut field, &mut materials, &mut swapped);
+                wear_materials((on.0, |_| true, None), announce.0, &on.1, &mut parts, &mut field, &mut materials, &mut swapped);
                 reported.0 = swapped.reported;
             },
         );
@@ -1456,7 +1578,7 @@ pub(crate) mod tests {
         copy.extension.refract = true;
         let copy = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(copy);
         app.world_mut().get_mut::<MeshMaterial3d<NifMaterial>>(glare).unwrap().0 = copy.clone();
-        app.world_mut().resource_mut::<StealthField>().keep_original(glare, own_glare.clone());
+        app.world_mut().resource_mut::<StealthField>().keep_original(glare, own_glare.clone(), copy.clone());
         app.world_mut().insert_resource(On(true, Handle::default()));
         app.update();
         let materials = app.world().resource::<Assets<NifMaterial>>();
@@ -1626,5 +1748,72 @@ pub(crate) mod tests {
         app.world_mut().resource_mut::<PipBoy>().frame = Frame::Device;
         app.update();
         assert!(refreshed(&app));
+    }
+
+    #[test]
+    fn glow_parent_nif_hidden_clears_when_pipboy_raises_and_switches_pages() {
+        let mut app = App::new();
+        app.init_resource::<PipBoy>()
+            .init_resource::<PlayerBody>()
+            .init_resource::<StealthField>()
+            .init_resource::<Assets<NifMaterial>>()
+            .insert_resource(PipBoyScreen { image: Handle::default(), camera: Entity::PLACEHOLDER, on_model: true, pointer: None, scale: 1.0 })
+            .add_systems(Update, show_screen);
+
+        let world = app.world_mut();
+        let stats_node = world.spawn((Name::new("StatsGlow"), Visibility::Inherited)).id();
+        let items_node = world.spawn((Name::new("ItemsGlow"), nvf_assets::NifHidden, Visibility::Hidden)).id();
+        let data_node = world.spawn((Name::new("DataGlow"), nvf_assets::NifHidden, Visibility::Hidden)).id();
+        let stats_mesh = world.spawn((PipBoyPart::Glow(Page::Stats), MeshMaterial3d::<NifMaterial>::default(), Visibility::Inherited, ChildOf(stats_node))).id();
+        let items_mesh = world.spawn((PipBoyPart::Glow(Page::Items), MeshMaterial3d::<NifMaterial>::default(), Visibility::Inherited, ChildOf(items_node))).id();
+        let hidden_sibling = world.spawn((Name::new("ItemsGlowAux"), nvf_assets::NifHidden, Visibility::Hidden, ChildOf(items_node))).id();
+        let data_mesh = world.spawn((PipBoyPart::Glow(Page::Data), MeshMaterial3d::<NifMaterial>::default(), Visibility::Inherited, ChildOf(data_node))).id();
+
+        // While down, pre-existing parent NifHidden on ItemsGlow/DataGlow stays intact.
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(items_node).is_some());
+        assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Hidden);
+        assert!(app.world().get::<nvf_assets::NifHidden>(hidden_sibling).is_some());
+
+        // Raised on ITEMS: ItemsGlow parent clears NifHidden and unhides; hidden sibling stays hidden.
+        app.world_mut().resource_mut::<PipBoy>().phase = Phase::Up;
+        app.world_mut().resource_mut::<PipBoy>().page = Page::Items;
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(items_node).is_none());
+        assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Inherited);
+        assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Inherited);
+        assert!(app.world().get::<nvf_assets::NifHidden>(hidden_sibling).is_some());
+        assert_eq!(*app.world().get::<Visibility>(hidden_sibling).unwrap(), Visibility::Hidden);
+        assert_eq!(*app.world().get::<Visibility>(stats_mesh).unwrap(), Visibility::Hidden);
+        assert_eq!(*app.world().get::<Visibility>(data_mesh).unwrap(), Visibility::Hidden);
+
+        // Switch to DATA: DataGlow parent clears NifHidden and unhides; ItemsGlow restores NifHidden.
+        app.world_mut().resource_mut::<PipBoy>().page = Page::Data;
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(data_node).is_none());
+        assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Inherited);
+        assert_eq!(*app.world().get::<Visibility>(data_mesh).unwrap(), Visibility::Inherited);
+        assert!(app.world().get::<nvf_assets::NifHidden>(items_node).is_some());
+        assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Hidden);
+        assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Hidden);
+
+        // Lower: DataGlow restores its original NifHidden + Visibility::Hidden; hidden sibling untouched.
+        app.world_mut().resource_mut::<PipBoy>().phase = Phase::Down;
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(items_node).is_some());
+        assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Hidden);
+        assert!(app.world().get::<nvf_assets::NifHidden>(data_node).is_some());
+        assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Hidden);
+        assert!(app.world().get::<nvf_assets::NifHidden>(hidden_sibling).is_some());
+
+        // Reopen on ITEMS: ItemsGlow unhides cleanly again while DataGlow and hidden sibling stay hidden.
+        app.world_mut().resource_mut::<PipBoy>().phase = Phase::Up;
+        app.world_mut().resource_mut::<PipBoy>().page = Page::Items;
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(items_node).is_none());
+        assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Inherited);
+        assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Inherited);
+        assert!(app.world().get::<nvf_assets::NifHidden>(data_node).is_some());
+        assert!(app.world().get::<nvf_assets::NifHidden>(hidden_sibling).is_some());
     }
 }

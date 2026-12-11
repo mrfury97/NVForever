@@ -1,0 +1,177 @@
+//! Per-package loading decisions and config values in the anchored engine home.
+
+use fnv_codemod::{ConfigKey, ConfigValue};
+use fnv_vfs::anchored::{AnchoredDir, PackageIdentity};
+use std::{
+    ffi::OsStr,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+// Match fnv_codemod's config reader.
+const INI: &str = "codemods.ini";
+const MAX_INI_BYTES: usize = 256 * 1024;
+const MAX_TEXT_BYTES: usize = 4096;
+const ENABLED: &str = "CodeMods";
+const APPROVED: &str = "CodeModPermissions";
+
+pub(super) struct Home {
+    pub(super) path: PathBuf,
+    identity: PackageIdentity,
+}
+
+impl Home {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            identity: AnchoredDir::open(path)?.identity()?,
+        })
+    }
+
+    fn anchor(&self) -> io::Result<AnchoredDir> {
+        let dir = AnchoredDir::open(&self.path)?;
+        if dir.identity()? != self.identity {
+            return Err(io::Error::other("code-mod settings directory changed"));
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn read(&self) -> io::Result<Ini> {
+        Ini::read(&self.anchor()?)
+    }
+
+    pub(super) fn edit(&self, edits: &[(&str, &str, &str)]) -> io::Result<Ini> {
+        let anchor = self.anchor()?;
+        let mut ini = Ini::read(&anchor)?;
+        for &(section, key, value) in edits {
+            ini.set(section, key, value);
+        }
+        if ini.0.len() > MAX_INI_BYTES {
+            return Err(io::Error::other("code-mod settings are too large"));
+        }
+        fnv_install::guard_write(&self.path.join(INI), None).map_err(io::Error::other)?;
+        anchor.publish(OsStr::new(INI), |file| file.write_all(ini.0.as_bytes()))?;
+        Ok(ini)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Ini(String);
+
+impl Ini {
+    fn read(dir: &AnchoredDir) -> io::Result<Self> {
+        match dir.open_file(OsStr::new(INI), true) {
+            Ok((file, meta)) => {
+                let bytes = fnv_codemod::read_bounded_handle(file, meta, MAX_INI_BYTES)?;
+                String::from_utf8(bytes)
+                    .map(|text| Self(text.trim_start_matches('\u{feff}').to_owned()))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn get(&self, section: &str, key: &str) -> Option<&str> {
+        let mut inside = false;
+        self.0
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.starts_with('[') {
+                    inside = header(line) == Some(section);
+                }
+                if !inside {
+                    return None;
+                }
+                let (k, value) = line.split_once('=')?;
+                (k.trim() == key).then(|| value.trim())
+            })
+            .last()
+    }
+
+    fn set(&mut self, section: &str, key: &str, value: &str) {
+        let mut lines: Vec<_> = self.0.lines().collect();
+        let at = lines
+            .iter()
+            .rposition(|line| header(line.trim()) == Some(section));
+        let assignment = format!("{key}={value}");
+        if let Some(at) = at {
+            let end = lines[at + 1..]
+                .iter()
+                .position(|line| line.trim().starts_with('['))
+                .map_or(lines.len(), |n| at + 1 + n);
+            let last_key = lines[at + 1..end]
+                .iter()
+                .rposition(|line| line.split_once('=').is_some_and(|(k, _)| k.trim() == key));
+            if let Some(index) = last_key {
+                lines[at + 1 + index] = &assignment;
+            } else {
+                lines.insert(end, &assignment);
+            }
+            self.0 = lines.join("\n") + "\n";
+        } else {
+            if !self.0.is_empty() && !self.0.ends_with('\n') {
+                self.0.push('\n');
+            }
+            self.0.push_str(&format!("[{section}]\n{assignment}\n"));
+        }
+    }
+
+    pub(super) fn enabled(&self, id: &str, permissions: &str) -> bool {
+        self.get(ENABLED, id) == Some("1") && self.get(APPROVED, id) == Some(permissions)
+    }
+
+    pub(super) fn enable(home: &Home, id: &str, approved: Option<&str>) -> io::Result<Self> {
+        if let Some(permissions) = approved {
+            home.edit(&[(ENABLED, id, "1"), (APPROVED, id, permissions)])
+        } else {
+            home.edit(&[(ENABLED, id, "0")])
+        }
+    }
+
+    pub(super) fn value(&self, id: &str, key: &str, row: &ConfigKey) -> String {
+        self.get(id, key)
+            .and_then(|text| validated_text(row, text))
+            .unwrap_or_else(|| display(&row.default))
+    }
+}
+
+fn header(line: &str) -> Option<&str> {
+    line.strip_prefix('[')?.strip_suffix(']')
+}
+
+pub(crate) fn display(value: &ConfigValue) -> String {
+    match value {
+        ConfigValue::Float(v) => v.to_string(),
+        ConfigValue::Int(v) => v.to_string(),
+        ConfigValue::Bool(v) => v.to_string(),
+        ConfigValue::Text(v) => v.clone(),
+    }
+}
+
+pub(super) fn validated_text(row: &ConfigKey, text: &str) -> Option<String> {
+    match &row.default {
+        ConfigValue::Float(_) => {
+            let v = text.trim().parse::<f64>().ok()?;
+            let below = matches!(row.min, Some(ConfigValue::Float(min)) if v < min);
+            let above = matches!(row.max, Some(ConfigValue::Float(max)) if v > max);
+            (v.is_finite() && !below && !above).then(|| v.to_string())
+        }
+        ConfigValue::Int(_) => {
+            let v = text.trim().parse::<i64>().ok()?;
+            let below = matches!(row.min, Some(ConfigValue::Int(min)) if v < min);
+            let above = matches!(row.max, Some(ConfigValue::Int(max)) if v > max);
+            (!below && !above).then(|| v.to_string())
+        }
+        ConfigValue::Bool(_) => match text {
+            "true" | "1" => Some("true".into()),
+            "false" | "0" => Some("false".into()),
+            _ => None,
+        },
+        ConfigValue::Text(_) => {
+            (text.len() <= MAX_TEXT_BYTES && text.trim() == text && !text.contains(['\r', '\n']))
+                .then(|| text.to_owned())
+        }
+    }
+}

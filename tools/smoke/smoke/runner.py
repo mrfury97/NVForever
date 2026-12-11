@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .expect import Outcome, check_forbid, check_one, check_order, clean
+from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
@@ -27,6 +27,11 @@ AID_PREFIXES = ("NVF_PLAY_TEST_", "NVF_PLAY_DEBUG_", "NVF_PLAY_AIDS_")
 # before the world can take them (engine/nvf-play/src/pause.rs WorldAidClock). Set for
 # every `--play` launch; a scenario can set it to "0" for the old clock.
 FROM_SCRIPTS = "NVF_PLAY_AIDS_FROM_SCRIPTS"
+# Every game launch plays silence (the owner, 2026-12-05: the tests start with the game
+# muted): the game gives its output device zeros while every sound still plays, ends, is
+# logged and is measured as heard (engine/nvf-play/src/audio_out.rs). `run --audible`
+# (Env.audible) leaves it out; a scenario can set it to "0" to be heard.
+MUTE = "NVF_PLAY_TEST_MUTE"
 OWNER = "smoke-owner.txt"
 
 
@@ -482,6 +487,7 @@ class Verdict:
     failures: list[Outcome] = field(default_factory=list)
     xpass: list[str] = field(default_factory=list)  # known-failing marks that now pass
     manual: str = ""
+    xpass_note: str = ""  # said beside each pass to drop (the scenario's `xpass_note`)
     reason: str = ""  # for SKIP / launch errors
 
 
@@ -491,8 +497,11 @@ def judge(s: Scenario, lines: list[str], exit_code: int | None, launch_error: st
     if launch_error:
         outs.append(Outcome(False, None, "launch", launch_error))
     elif exit_code != s.exit:
-        outs.append(Outcome(False, None, "exit", f"exit code {exit_code}, want {s.exit}",
+        known = reason_on(s.exit_known_failing, platform) if exit_code == s.known_exit else None
+        outs.append(Outcome(False, known, "exit", f"exit code {exit_code}, want {s.exit}",
                             context=[ln for ln in lines if "error" in ln.lower() or "panicked" in ln][-3:]))
+    elif reason_on(s.exit_known_failing, platform):
+        outs.append(Outcome(True, reason_on(s.exit_known_failing, platform), "ok", f"exit code {s.exit}"))
     outs += [check_one(e, lines, platform) for e in s.expect]
     for seq in s.order:
         outs += check_order(seq, lines, platform)
@@ -501,7 +510,7 @@ def judge(s: Scenario, lines: list[str], exit_code: int | None, launch_error: st
     known = [o for o in outs if not o.ok and o.known]
     xpass = [o.label for o in outs if o.ok and o.known]
     status = "FAIL" if hard else ("KNOWN" if known else "PASS")
-    return Verdict(s.name, status, hard + known, xpass, s.manual)
+    return Verdict(s.name, status, hard + known, xpass, s.manual, xpass_note=s.xpass_note)
 
 
 def read_lines(path: Path) -> list[str]:
@@ -520,6 +529,8 @@ class Env:
     fnvtool: Path | None
     say: object = print
     masters: list[str] = field(default_factory=list)
+    # `run --audible`: the games are heard (no MUTE).
+    audible: bool = False
 
 
 LOCKED_NOTE = ("the Windows session was locked (LogonUI.exe running): frames wait 300-500 ms to be shown "
@@ -548,11 +559,14 @@ def aid_free_environ(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def game_env(launch: Launch) -> dict[str, str]:
-    """The test aids a game launch runs with: its own, and FROM_SCRIPTS on for `--play`."""
+def game_env(launch: Launch, audible: bool = False) -> dict[str, str]:
+    """The test aids a game launch runs with: its own, FROM_SCRIPTS on for `--play`, and
+    MUTE on unless the run is `audible`."""
     env = dict(launch.env)
     if "--play" in launch.args:
         env.setdefault(FROM_SCRIPTS, "1")
+    if not audible:
+        env.setdefault(MUTE, "1")
     return env
 
 
@@ -658,7 +672,7 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
     started = time.monotonic()
     if launch.kind == GAME:
         aids = {}
-        for key, value in game_env(launch).items():
+        for key, value in game_env(launch, env.audible).items():
             expanded = expand_game_value(value)
             if expanded is None:
                 return None, f"{key}: needs {value}", 0.0
@@ -818,7 +832,7 @@ def report(v: Verdict, launch: Launch, secs: float | None, log: Path, say=print,
             for c in o.context[:context]:
                 say(f"        > {c}")
     for x in v.xpass:
-        say(f"      now passes, drop its known_failing: {x!r}")
+        say(f"      now passes, drop its known_failing: {x!r}" + (f" ({v.xpass_note})" if v.xpass_note else ""))
     if v.manual and v.status != "PASS":
         say(f"      by hand: {v.manual}")
 

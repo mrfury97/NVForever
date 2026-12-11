@@ -522,7 +522,7 @@ fn cosave_inspect_and_convert_remaps_plugins_and_0xff_and_roundtrips() {
         1
     );
     assert_eq!(
-        converted.report.skipped["cosave_showoff_aux_timer: GameSnapshot does not persist aux timers"],
+        converted.report.skipped["cosave_showoff_aux_timer: SOAT time_a/time_b field order unobserved"],
         1
     );
     assert_eq!(converted.report.skipped["cosave_chunk: 0x00002200/JPGF v1 unmapped"], 1);

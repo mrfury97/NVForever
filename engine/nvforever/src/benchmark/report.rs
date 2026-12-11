@@ -206,6 +206,11 @@ pub enum Process {
 pub struct Frame {
     pub duration_ns: u64,
     pub main_thread_ms: Option<f32>,
+    /// The part of `main_thread_ms` between two runs of the main schedule: the render
+    /// thread handoff, extraction and window events. Absent in reports written before this
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_wait_ms: Option<f32>,
     pub render_thread_ms: Option<f32>,
     pub surface_wait_ms: Option<f32>,
     pub loaded_cells: usize,
@@ -378,8 +383,8 @@ impl Report {
                 out.push('\n');
             }
         }
-        out.push_str("\n## Engine timings and memory\n\n| Preset | Scene | Main ms | Render ms | GPU wall ms | GPU samples | Peak cells | Peak entities | Peak VRAM MiB | Upscaler |\n");
-        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+        out.push_str("\n## Engine timings and memory\n\n| Preset | Scene | Main ms | Extract wait ms | Render ms | GPU wall ms | GPU samples | Peak cells | Peak entities | Peak VRAM MiB | Upscaler |\n");
+        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
         for preset in &self.presets {
             for scene in &preset.scenes {
                 let main = average(
@@ -387,6 +392,12 @@ impl Report {
                         .frames
                         .iter()
                         .filter_map(|f| f.main_thread_ms.map(f64::from)),
+                );
+                let extract = average(
+                    scene
+                        .frames
+                        .iter()
+                        .filter_map(|f| f.extract_wait_ms.map(f64::from)),
                 );
                 let render = average(
                     scene
@@ -411,10 +422,11 @@ impl Report {
                 let upscaler = &scene.conditions;
                 let _ = writeln!(
                     out,
-                    "| {} | {} | {} | {} | {} | {} | {cells} | {entities} | {vram} | {} |",
+                    "| {} | {} | {} | {} | {} | {} | {} | {cells} | {entities} | {vram} | {} |",
                     escape(&preset.name),
                     escape(&scene.path.id),
                     num(main),
+                    num(extract),
                     num(render),
                     num(gpu),
                     scene.gpu_samples.len(),
@@ -731,6 +743,7 @@ mod tests {
                             frames: vec![Frame {
                                 duration_ns,
                                 main_thread_ms: Some(1.0),
+                                extract_wait_ms: None,
                                 render_thread_ms: None,
                                 surface_wait_ms: None,
                                 loaded_cells: 25,

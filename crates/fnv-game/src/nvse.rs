@@ -193,7 +193,7 @@ fn form_of(v: Option<XVal>) -> XVal {
     }
 }
 
-fn as_form(v: Option<&XVal>) -> Option<FormId> {
+pub(crate) fn as_form(v: Option<&XVal>) -> Option<FormId> {
     match v? {
         XVal::Ref(0) => None,
         XVal::Ref(r) => Some(FormId(*r)),
@@ -251,7 +251,9 @@ fn weapon_field(name: &str) -> Option<(&'static str, &'static str)> {
         "getweaponrumbleleftmotor" => ("DNAM", "rumble_left_motor_strength"),
         "getweaponrumblerightmotor" => ("DNAM", "rumble_right_motor_strength"),
         "getweaponrumblewavelength" => ("DNAM", "rumble_wavelength"),
-        "getweaponsightfov" => ("DNAM", "sight_fov"),
+        // FOSE / NVSE aliases `GetSightFOV` / `SetSightFOV` for `WEAP` `DNAM/sight_fov`
+        // [documented: GECK Wiki GetWeaponSightFOV / SetWeaponSightFOV (aliases GetSightFOV / SetSightFOV); schemas/script/functions.json].
+        "getsightfov" | "getweaponsightfov" => ("DNAM", "sight_fov"),
         "getweaponsightusage" => ("DNAM", "sight_usage"),
         "getweaponskill" => ("DNAM", "skill"),
         "getweaponspread" => ("DNAM", "spread"),
@@ -346,6 +348,62 @@ impl Game<'_> {
             XVal::Num(n) if n.is_finite() => Some((n.trunc() as i64 as u64 & 0xFF) as u8),
             _ => None,
         }
+    }
+
+    /// Session `DNAM/flags2` override for a `WEAP` (clone-first, original fallback),
+    /// from `SetWeaponFlag` (bits 8-31), `SetWeaponFlags2`, or `SetWeaponLongBursts`.
+    /// Returns `None` for non-weapons, absent edits, or non-finite values [design, #5680].
+    pub fn weapon_flags2_override(&self, weapon: FormId) -> Option<u32> {
+        let original = self.unclone(weapon);
+        if self.data.sig(original) != Some(*b"WEAP") {
+            return None;
+        }
+        let key = "DNAM/flags2";
+        let value = self.field_overrides.get(&(weapon, key.into()))
+            .or_else(|| self.field_overrides.get(&(original, key.into())))?;
+        match value {
+            XVal::Num(n) if n.is_finite() => Some((n.trunc() as i64 as u64 & 0xFFFF_FFFF) as u32),
+            _ => None,
+        }
+    }
+
+    /// Session `DNAM/sight_fov` override for a `WEAP` (clone-first, original fallback),
+    /// from `SetSightFOV` / `SetWeaponSightFOV` [documented: GECK Wiki GetWeaponSightFOV /
+    /// SetWeaponSightFOV (aliases GetSightFOV / SetSightFOV); schemas/script/functions.json;
+    /// design: #6867]. Returns `None` for non-weapons, absent edits, or non-finite values,
+    /// leaving unmodded weapons unchanged.
+    pub fn weapon_sight_fov_override(&self, weapon: FormId) -> Option<f32> {
+        let original = self.unclone(weapon);
+        if self.data.sig(original) != Some(*b"WEAP") {
+            return None;
+        }
+        let key = "DNAM/sight_fov";
+        let value = self.field_overrides.get(&(weapon, key.into()))
+            .or_else(|| self.field_overrides.get(&(original, key.into())))?;
+        match value {
+            XVal::Num(n) if n.is_finite() => Some(*n as f32),
+            _ => None,
+        }
+    }
+
+    /// Session `MOD3` scope-model path override for a `WEAP` (clone-first, original
+    /// fallback), from `SetScopeModelPath` or `RemoveScopeModelPath` (which stores an
+    /// empty string). Returns `None` for non-weapons or absent edits [design, #5680].
+    pub fn weapon_scope_model_override(&self, weapon: FormId) -> Option<&str> {
+        let original = self.unclone(weapon);
+        if self.data.sig(original) != Some(*b"WEAP") {
+            return None;
+        }
+        for key in ["MOD3/", "MOD3/model"] {
+            if let Some(XVal::Str(s)) = self
+                .field_overrides
+                .get(&(weapon, key.into()))
+                .or_else(|| self.field_overrides.get(&(original, key.into())))
+            {
+                return Some(s.as_str());
+            }
+        }
+        None
     }
 
     /// Effective `DNAM/flags1` bitmask for a `WEAP` (session override first, else
@@ -569,6 +627,7 @@ const NVSE_DISPATCHERS: &[NvseDispatchFn] = &[
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg4::call(g, ctx, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg5::call(g, ctx, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg6::call(g, ctx, name, subject, args) },
+    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::drivables::call(g, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg7::call(g, ctx, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg8::call(g, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg9::call(g, name, subject, args) },
@@ -1200,3 +1259,89 @@ mod w6d11_listremoventh_tests;
 #[cfg(test)]
 #[path = "nvse_dispatch_tests.rs"]
 mod dispatch_tests;
+
+#[cfg(test)]
+mod sight_fov_tests {
+    use super::*;
+    use crate::data::GameData;
+    use crate::game::{Game, GameConfig};
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+    fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + data.len());
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn record(sig: &[u8; 4], fid: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + body.len());
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&fid.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn grup(label: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + body.len());
+        out.extend_from_slice(b"GRUP");
+        out.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+        out.extend_from_slice(label);
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn get_and_set_sight_fov_override_weap_dnam_and_ignore_non_weapons() {
+        const WEAP_ID: u32 = 0x0001_0001;
+        const MISC_ID: u32 = 0x0001_0002;
+        let mut dnam = vec![0u8; 204];
+        // WEAP DNAM sight_fov sits at offset 28 (f32) in the FNV schema.
+        dnam[28..32].copy_from_slice(&45.0f32.to_le_bytes());
+        let mut weap_body = Vec::new();
+        weap_body.extend(sub(b"EDID", b"SyntheticRifle\0"));
+        weap_body.extend(sub(b"DNAM", &dnam));
+        let misc_body = sub(b"EDID", b"SyntheticMisc\0");
+
+        let mut raw = Vec::new();
+        raw.extend(record(b"TES4", 0, &sub(b"HEDR", &[0u8; 12])));
+        raw.extend(grup(b"WEAP", &record(b"WEAP", WEAP_ID, &weap_body)));
+        raw.extend(grup(b"MISC", &record(b"MISC", MISC_ID, &misc_body)));
+
+        let plugin = Plugin::parse(&raw, "SyntheticTest.esp".into()).unwrap();
+        let plugins = [plugin];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let world = World::new(&forms, &refs, SimConfig::default());
+        let mut g = Game::new(&data, world, GameConfig::default());
+        let ctx = RunCtx::default();
+
+        assert_eq!(g.weapon_sight_fov_override(FormId(WEAP_ID)), None);
+        assert_eq!(g.weapon_sight_fov_override(FormId(MISC_ID)), None);
+
+        let before = call(&mut g, &ctx, "getsightfov", None, &[XVal::Ref(WEAP_ID)]);
+        assert_eq!(before, Some(Ok(XVal::Num(45.0))));
+
+        let _ = call(&mut g, &ctx, "setsightfov", None, &[XVal::Num(72.5), XVal::Ref(WEAP_ID)]);
+        assert_eq!(g.weapon_sight_fov_override(FormId(WEAP_ID)), Some(72.5));
+        assert_eq!(call(&mut g, &ctx, "getsightfov", None, &[XVal::Ref(WEAP_ID)]), Some(Ok(XVal::Num(72.5))));
+        assert_eq!(call(&mut g, &ctx, "getweaponsightfov", None, &[XVal::Ref(WEAP_ID)]), Some(Ok(XVal::Num(72.5))));
+        assert_eq!(g.weapon_sight_fov_override(FormId(MISC_ID)), None);
+    }
+}

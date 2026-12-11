@@ -34,6 +34,17 @@ script error in the console and the script goes on [hypothesis].
 Every one returns 0. What a script's command asks of the engine (quit, save, load, close
 the menus) is taken the same frame, as a typed console line's is.
 
+**A menu shown and closed in the same frame never opens** (#6144) [observed: capture jobs
+`o37d_menu_closed_6144` and `o37g_menu_closed2_6144`, save nvftest, 2026-12-09; MenuMode and
+JIP `GetActiveMenuMode` read every frame after the script]. `player.ShowRepairMenu` alone
+opens the repair services menu, MenuMode 1058, from the next frame on; Chet's
+`ShowBarterMenu` opens 1053 the same way. Followed in the same script run by
+`con_CloseAllMenus`, or by JIP's `CloseActiveMenu`, neither menu ever showed: MenuMode and
+GetActiveMenuMode read 0 in every one of the next 40 frames. `ShowRepairMenu` in one frame
+and `con_CloseAllMenus` in the next: 1058 is open in between and closed from the frame
+after. NVForever does the same (`Game::drop_undrawn_menus`: requests the engine has not
+drawn go; a drawn menu closes with the console's CloseAllMenus).
+
 ## 2. The base actor's animation list (4)
 
 `AddAnimation name baseActor`, `DelAnimation name baseActor`, `DelAnimations baseActor`,

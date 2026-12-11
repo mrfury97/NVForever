@@ -28,12 +28,43 @@ Plain-language notes for `crates/fnv-game/src/nvse_hud.rs` and the control funct
   spot is not valid [documented]. In game, aimed at the ground or sky, it had 3 entries
   [observed: hud1]. NVForever takes the point from the engine's crosshair ray; a headless run
   has no ray and gives ar_Null.
-- [design] `GetReticleRange [filter:int] [maxRange:float]` accepts the call shape
-  reported in #3580. The published crosshair reading supplies the distance. A positive
-  second argument caps that distance. The first argument is accepted for compatibility
-  and the published reading is shared across filter values. Omitted or nonpositive
-  limits use the uncapped reading. A missing hit still returns `-1`.
-  The GECK Wiki export listed zero parameters.
+- `GetReticleRange [filter:int] [maxRange:float]` (the GECK Wiki export listed zero
+  parameters [documented: GECK wiki GetReticleRange]; call shape reported in `#3580` /
+  `#5468`):
+  - **Observed origin, miss, `maxRange`, and `filter` parity `[observed]`:**
+    1. Distance is measured from `PlayerREF`'s base position to the target point
+       (`g0=37.3996` when aiming 75° down at Goodsprings ground, vs ~118.6 units from eye;
+       `r19_0=114.6`, `g19_0=121.403`).
+    2. When `maxRange` is **omitted** (`GetReticleRange`, `GetReticleRange 0`,
+       `GetReticleRange 19`), an open-sky miss returns **`-1`** (`r0=-1`, `rf0=-1`,
+       `rf19=-1`, matching `GetReticlePos` `posSz=-1`).
+    3. When `maxRange` is **explicitly provided** (`GetReticleRange filter maxRange`), a
+       miss does **not** return `-1`: if no hit occurs within `maxRange` (open sky,
+       distant horizon `h19_300=318.894`, ground `g19_30=92.6209`, or interior
+       `af19_50=112.418`), or for `maxRange == 0` (`r19_0=114.6`, `g19_0=121.403`) or
+       `maxRange < 0` (`r19_m1=113.637`), it resolves the endpoint
+       `ret.start + ret.dir * maxRange` and returns `distance(player_pos, endpoint)`.
+    4. `filter` `0` and `6` hit actors (`a0=124.723`, `af0_300=124.723`, `af6_300=124.723`),
+       whereas `filter` `8` and `19` skip actors to hit geometry behind them
+       (`af8_300=282.912`, `af19_300=282.912`, `af19_1000=363.476`).
+    [observed: 2026-12-09, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 +
+    JIP LN NVSE 57.30 (`5730`), 10 official base masters, isolated clean-room staging
+    copy (read-only `PrintToConsole` probe; zero writes to game install or Saves; no
+    DLL, PDB, or third-party source consulted), start `GSDocMitchellHouse` (`0x00103DF9`)
+    → `Player.MoveTo` Goodsprings map marker (`0x000CDF51`, exterior) aiming at open sky
+    (`SetAngle X -75, Z 0`), ground (`SetAngle X 75, Z 0`), and horizontal terrain
+    (`SetAngle X 0, Z 0`), then `Player.MoveTo` `DocMitchellRef` (`0x00104C0F`, interior
+    `GSDocMitchellHouse`, `Player` at `(1200, 1600, 7360)`, restrained `DocMitchellRef`
+    at `(1300, 1600, 7360)` with wall behind), committed probe
+    `w6_reticle_range_miss_and_filter` (`tools/capture/nvse/catalogs/wave6_reticle_range.json`):
+    `PROBE|w6_reticle_range_miss_and_filter|sky(posSz=-1,r0=-1,rf0=-1,rf19=-1,r19_300=411.467,r0_300=411.467,r19_1000=1110.72,r19_0=114.6,r19_m1=113.637)|gnd(g0=37.3996,g19_300=37.3996,g19_30=92.6209,g0_30=92.6209,g19_0=121.403,gf19=37.3996,gf0=37.3996)|hor(z=0,h0=2815.34,h19_300=318.894,h0_300=318.894,h19_5000=2815.34)|int(cr=1,sit=3,a0=124.723,af0_300=124.723,af19_300=282.912,af6_300=124.723,af8_300=282.912,af19_50=112.418,af0_50=112.418,af19_1000=363.476)`].
+  - **NVForever design choices `[design]`:** Routing `filter` `8 | 19` through
+    `CastKind::CameraClearance` (which also excludes dynamic clutter) and unprobed filter
+    codes through `CastKind::World`; falling back to `ret.start` when `PlayerREF` has no
+    world position; returning `-1.0` when `g.senses.reticle` is `None`; and in headless
+    runs without a lent physics caster, falling back to `ret.hit` (when `maxRange` is
+    omitted or `d <= maxRange` for `maxRange > 0`) before using
+    `ret.start + ret.dir * maxRange`.
 - `GetReticleTargetLimb [maxRange]` reads -1 with no actor in the crosshair [observed:
   hud1; observed: 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas
   1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 10 official base masters, `#3678` / PR `#3679`

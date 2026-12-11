@@ -10,7 +10,7 @@ use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::combat::HitInfo;
 use fnv_game::game::{Game, GameConfig, RunCtx};
-use fnv_game::nif_blocks::{SceneEdit, SceneNode};
+use fnv_game::nif_blocks::{ModelView, SceneEdit, SceneNode};
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
@@ -398,4 +398,51 @@ fn get_angles_between_points_and_get_angle_ex_match_observed_jip() {
     assert_eq!(glob, "25.00 0.00 315.00");
     let loc = s(&mut g, "PlayerREF.GetAngleEx fX fY fZ 1\nlet sOut := sv_Construct \"%.2f %.2f %.2f\" fX fY fZ\nSetFunctionValue sOut");
     assert_eq!(loc, "-18.25 17.39 42.19");
+}
+
+#[test]
+fn material_property_value_routes_player_first_and_third_person_models() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.scene.use_separate_player_models();
+    let mat_1p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.8, 1.0];
+    let mat_3p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.4, 1.0];
+    g.scene.set_tree_for(
+        FormId::PLAYER_REF,
+        ModelView::FirstPerson,
+        vec![node("Scene Root", None, [0.0; 3], [0.0; 3], None), node("LensMesh:0", Some(0), [0.0; 3], [0.0; 3], Some(mat_1p))],
+    );
+    g.scene.set_tree_for(
+        FormId::PLAYER_REF,
+        ModelView::ThirdPerson,
+        vec![node("Scene Root", None, [0.0; 3], [0.0; 3], None), node("LensMesh:0", Some(0), [0.0; 3], [0.0; 3], Some(mat_3p))],
+    );
+
+    // First-person active: routes Get/SetMaterialPropertyValue to the 1P model without
+    // touching the 3P model.
+    g.senses.first_person = true;
+    assert!((n(&mut g, "PlayerREF.GetMaterialPropertyValue \"LensMesh:0\" 7") - 0.8).abs() < 1e-6);
+    assert_eq!(n(&mut g, "PlayerREF.SetMaterialPropertyValue \"LensMesh:0\" 7 0.25"), 0.0);
+    assert!((n(&mut g, "PlayerREF.GetMaterialPropertyValue \"LensMesh:0\" 7") - 0.25).abs() < 1e-6);
+    let edits = g.scene.take_edits();
+    assert_eq!(edits, [SceneEdit::ForModel {
+        view: ModelView::FirstPerson,
+        edit: Box::new(SceneEdit::Material { r: FormId::PLAYER_REF, node: "LensMesh:0".into(), id: 7, v: 0.25 }),
+    }]);
+
+    // Third-person active: routes Get/SetMaterialPropertyValue to the 3P model while
+    // preserving the 1P value.
+    g.senses.first_person = false;
+    assert!((n(&mut g, "PlayerREF.GetMaterialPropertyValue \"LensMesh:0\" 7") - 0.4).abs() < 1e-6);
+    assert_eq!(n(&mut g, "PlayerREF.SetMaterialPropertyValue \"LensMesh:0\" 7 0.6"), 0.0);
+    assert!((n(&mut g, "PlayerREF.GetMaterialPropertyValue \"LensMesh:0\" 7") - 0.6).abs() < 1e-6);
+    let edits = g.scene.take_edits();
+    assert_eq!(edits, [SceneEdit::ForModel {
+        view: ModelView::ThirdPerson,
+        edit: Box::new(SceneEdit::Material { r: FormId::PLAYER_REF, node: "LensMesh:0".into(), id: 7, v: 0.6 }),
+    }]);
+
+    // Switching back to 1P still reads back the 1P edit.
+    g.senses.first_person = true;
+    assert!((n(&mut g, "PlayerREF.GetMaterialPropertyValue \"LensMesh:0\" 7") - 0.25).abs() < 1e-6);
 }

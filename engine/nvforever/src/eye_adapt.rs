@@ -31,14 +31,14 @@ use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId,
-    ColorTargetState, ColorWrites, Extent3d, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipelineDescriptor, ShaderStages, TextureDimension, TextureFormat, TextureUsages,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutId, Buffer, BufferId, BufferInitDescriptor, BufferUsages,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, ShaderStages, TextureDimension, TextureFormat, TextureUsages, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::texture::GpuImage;
 use bevy::render::view::ExtractedView;
-use bevy::render::{RenderApp, RenderStartup};
+use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use fnv_world::imagespace::{HDR_EYE_ADAPT_SPEED, HDR_TARGET_LUM};
 
 /// The average log2 luminance below which a picture is brightened, at Target LUM 1.4
@@ -134,12 +134,15 @@ impl Plugin for EyeAdaptPlugin {
         app.add_plugins(AutoExposurePlugin).init_resource::<EyeCurve>().add_systems(PostUpdate, follow_target_lum);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         // Before the post-processing, where Bevy's auto exposure reads the mask.
-        render_app.add_systems(RenderStartup, init_mask_pipelines).add_systems(
-            Core3d,
-            // FSR restores the depth prepass to display resolution before this
-            // mask meters the complete screen.
-            mask_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass).after(crate::upscaler::sgsr2::sgsr2_pass),
-        );
+        render_app
+            .add_systems(RenderStartup, init_mask_pipelines)
+            .add_systems(Render, prune_mask_bind_groups.in_set(RenderSystems::PrepareBindGroups))
+            .add_systems(
+                Core3d,
+                // FSR restores the depth prepass to display resolution before this
+                // mask meters the complete screen.
+                mask_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass).after(crate::upscaler::sgsr2::sgsr2_pass),
+            );
     }
 }
 
@@ -330,6 +333,48 @@ fn follow_target_lum(
     }
 }
 
+/// 2-slot ping-pong bind-group cache cleared whenever `scope` changes or the pass is inactive.
+struct PingPongCache<S, K, T> {
+    scope: Option<S>,
+    slots: [Option<(K, T)>; 2],
+    next_slot: usize,
+}
+
+impl<S, K, T> Default for PingPongCache<S, K, T> {
+    fn default() -> Self {
+        Self { scope: None, slots: [None, None], next_slot: 0 }
+    }
+}
+
+impl<S: Copy + PartialEq, K: Copy + PartialEq, T> PingPongCache<S, K, T> {
+    fn clear(&mut self) {
+        self.scope = None;
+        self.slots = [None, None];
+        self.next_slot = 0;
+    }
+
+    fn get_or_insert_with(&mut self, scope: S, key: K, create: impl FnOnce() -> T) -> &T {
+        if self.scope != Some(scope) {
+            self.scope = Some(scope);
+            self.slots = [None, None];
+            self.next_slot = 0;
+        }
+        let slot_idx = match self.slots.iter().position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key)) {
+            Some(idx) => idx,
+            None => {
+                let idx = self.slots.iter().position(Option::is_none).unwrap_or_else(|| {
+                    let i = self.next_slot;
+                    self.next_slot = (i + 1) & 1;
+                    i
+                });
+                self.slots[idx] = Some((key, create()));
+                idx
+            }
+        };
+        &self.slots[slot_idx].as_ref().unwrap().1
+    }
+}
+
 /// The mask pass's layouts (single-sampled and multisampled depth) and pipelines.
 #[derive(Resource)]
 struct MaskPipelines {
@@ -340,6 +385,8 @@ struct MaskPipelines {
     /// change. A new buffer every frame was GPU memory made and freed every frame, one of
     /// the per-frame allocations behind the night stalls (#897).
     params: Option<([f32; 4], Buffer)>,
+    /// 2-slot ping-pong cache for the depth-prepass bind group (cleared on size/mode/buffer/layout change or camera removal).
+    bind_groups: PingPongCache<(bool, Extent3d, BufferId, BindGroupLayoutId), TextureViewId, BindGroup>,
 }
 
 fn init_mask_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
@@ -360,7 +407,19 @@ fn init_mask_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscr
         }),
         ..default()
     };
-    commands.insert_resource(MaskPipelines { layouts: [layout(false), layout(true)], base, ids: HashMap::default(), params: None });
+    commands.insert_resource(MaskPipelines {
+        layouts: [layout(false), layout(true)],
+        base,
+        ids: HashMap::default(),
+        params: None,
+        bind_groups: PingPongCache::default(),
+    });
+}
+
+fn prune_mask_bind_groups(mut pipelines: ResMut<MaskPipelines>, views: Query<(), (With<AutoExposure>, With<ViewPrepassTextures>)>) {
+    if views.is_empty() {
+        pipelines.bind_groups.clear();
+    }
 }
 
 /// Draw the metering mask: per mask pixel the share of the world (not the sky dome) in
@@ -374,9 +433,18 @@ fn mask_pass(
     mut ctx: RenderContext,
 ) {
     let (exposure, prepass, extracted) = view.into_inner();
-    let Some(multi) = crate::ssao::depth_multisampled(prepass) else { return };
-    let Some(depth) = prepass.depth_only_view() else { return };
-    let Some(mask) = images.get(&exposure.metering_mask) else { return };
+    let Some(multi) = crate::ssao::depth_multisampled(prepass) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
+    let Some(depth) = prepass.depth_only_view() else {
+        pipelines.bind_groups.clear();
+        return;
+    };
+    let Some(mask) = images.get(&exposure.metering_mask) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
     let id = match pipelines.ids.get(&multi) {
         Some(id) => *id,
         None => {
@@ -392,7 +460,10 @@ fn mask_pass(
             id
         }
     };
-    let Some(pipeline) = cache.get_render_pipeline(id) else { return };
+    let Some(pipeline) = cache.get_render_pipeline(id) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
     // Bevy's infinite reverse-depth projection keeps the near plane here.
     let near = extracted.clip_from_view.w_axis.z;
     let params = [crate::sky::SKY_DEPTH_FROM, near, SKY_WEIGHT, 0.0];
@@ -401,9 +472,16 @@ fn mask_pass(
         let buffer = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("eye_mask_params"), contents: &bytes, usage: BufferUsages::UNIFORM });
         pipelines.params = Some((params, buffer));
     }
-    let Some((_, buffer)) = pipelines.params.as_ref() else { return };
+    let pipelines = &mut *pipelines;
+    let Some((_, buffer)) = pipelines.params.as_ref() else {
+        pipelines.bind_groups.clear();
+        return;
+    };
     let layout = cache.get_bind_group_layout(&pipelines.layouts[multi as usize]);
-    let bg = device.create_bind_group("eye_mask", &layout, &BindGroupEntries::sequential((depth, buffer.as_entire_binding())));
+    let scope = (multi, prepass.size, buffer.id(), layout.id());
+    let bg = pipelines.bind_groups.get_or_insert_with(scope, depth.id(), || {
+        device.create_bind_group("eye_mask", &layout, &BindGroupEntries::sequential((depth, buffer.as_entire_binding())))
+    });
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = bevy::render::diagnostic::RecordDiagnostics::time_span(&diagnostics, ctx.command_encoder(), "nvf_eye_mask");
@@ -417,7 +495,7 @@ fn mask_pass(
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
     }
     span.end(ctx.command_encoder());
@@ -426,6 +504,29 @@ fn mask_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_pong_cache_reuses_two_views_and_clears_on_scope_or_reset() {
+        let mut cache = PingPongCache::<(bool, u32, u32), u32, u32>::default();
+        let mut builds = 0u32;
+        let scope_a = (false, 1080, 1);
+
+        assert_eq!(*cache.get_or_insert_with(scope_a, 10, || { builds += 1; 100 }), 100);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 11, || { builds += 1; 101 }), 101);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 10, || panic!("expected ping-pong hit")), 100);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 11, || panic!("expected ping-pong hit")), 101);
+        assert_eq!(builds, 2);
+
+        // Resize / MSAA / buffer / layout scope change drops both slots immediately.
+        let scope_b = (true, 1080, 1);
+        assert_eq!(*cache.get_or_insert_with(scope_b, 10, || { builds += 1; 200 }), 200);
+        assert!(cache.slots[1].is_none());
+        assert_eq!(builds, 3);
+
+        // Explicit clear (inactive pass / camera despawn) drops all cached handles.
+        cache.clear();
+        assert!(cache.scope.is_none() && cache.slots.iter().all(Option::is_none));
+    }
 
     #[test]
     fn lifts_only_dark_pictures() {

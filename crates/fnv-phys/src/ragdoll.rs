@@ -290,6 +290,32 @@ fn damping(v: f32) -> f32 {
     }
 }
 
+/// The widest gap between the two pivots of a joint not in `cut`, game units, with the
+/// ragdoll's bones in the poses `nodes` (game space, in body order; a missing one skips its
+/// joints) at actor scale `scale`, and the joint's index: a whole pose holds every joint's
+/// pivots within a few units, a torn one (#6140) has them hundreds or thousands apart.
+/// `None` without a joint to measure.
+pub fn widest_joint_gap(data: &Ragdoll, scale: f32, cut: &[usize], nodes: &[Option<Iso>]) -> Option<(usize, f32)> {
+    let f = scale.max(1e-3);
+    let body = |i: usize| {
+        let node = nodes.get(i).copied().flatten()?;
+        let mut local = data.bodies.get(i)?.object.body_transform;
+        local.translation = local.translation.map(|v| v * f);
+        Some(node.compose(&local))
+    };
+    data.joints
+        .iter()
+        .enumerate()
+        .filter(|(ji, _)| !cut.contains(ji))
+        .filter_map(|(ji, j)| {
+            let (a, b) = (body(j.a)?, body(j.b)?);
+            let (p, q) = (a.apply(j.pivot_a.map(|v| v * f)), b.apply(j.pivot_b.map(|v| v * f)));
+            let gap = (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f32>().sqrt();
+            gap.is_finite().then_some((ji, gap))
+        })
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+}
+
 /// Whether a stored constraint's pivots (and a spring's length) are finite once scaled
 /// by `s`: a NaN pivot in a joint would poison every body of the ragdoll.
 pub fn joint_is_finite(j: &RagdollJoint, s: f32) -> bool {
@@ -390,10 +416,28 @@ pub fn cone_joints(j: &RagdollJoint, s: f32) -> Vec<GenericJoint> {
 
 impl PhysWorld {
     /// Add (or replace) the ragdoll of actor `s.form_id`: a dynamic body per ragdoll body
-    /// at its bone's pose, joined by the ragdoll's constraints.
+    /// at its bone's pose, joined by the ragdoll's constraints. The joints dismemberment
+    /// cut stay cut: those of the ragdoll it replaces, or of one set aside
+    /// ([`PhysWorld::set_ragdoll_aside`]).
     pub fn add_ragdoll(&mut self, s: &RagdollStart) -> RagdollReport {
         let nodes: Vec<Option<Iso>> = (0..s.ragdoll.bodies.len()).map(|i| s.nodes.get(i).copied()).collect();
-        self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), Vec::new(), &nodes, s.velocity, s.asleep, false)
+        let cut = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| r.cut.clone())).unwrap_or_default();
+        let cut = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
+        self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
+    }
+
+    /// Take actor `form_id`'s ragdoll out of the world to build it again later (its ground
+    /// unloaded, or it is lifted out of the terrain): as [`PhysWorld::remove_ragdoll`], but
+    /// the joints dismemberment cut stay cut in the next [`PhysWorld::add_ragdoll`] (#6140:
+    /// built again whole, a radscorpion whose limbs lay apart from it was yanked together
+    /// and flung before dismemberment cut them again). Returns false without a ragdoll.
+    pub fn set_ragdoll_aside(&mut self, form_id: u32) -> bool {
+        let cut = self.ragdolls.get(&form_id).map(|r| r.cut.clone()).unwrap_or_default();
+        let removed = self.remove_ragdoll(form_id);
+        if removed && !cut.is_empty() {
+            self.kept_cuts.insert(form_id, cut);
+        }
+        removed
     }
 
     /// Add the jointed bodies of placed object `s.form_id` (a swinging trap,
@@ -607,9 +651,10 @@ impl PhysWorld {
         newly
     }
 
-    /// The stored joints of the actor's ragdoll that dismemberment cut.
+    /// The stored joints of the actor's ragdoll that dismemberment cut: of its ragdoll in
+    /// the world, or of one set aside ([`PhysWorld::set_ragdoll_aside`]).
     pub fn ragdoll_cut(&self, form_id: u32) -> Vec<usize> {
-        self.ragdolls.get(&form_id).map_or_else(Vec::new, |r| r.cut.clone())
+        self.ragdolls.get(&form_id).map(|r| r.cut.clone()).or_else(|| self.kept_cuts.get(&form_id).cloned()).unwrap_or_default()
     }
 
     /// Hold a ragdoll where it lies: fixed bodies take the place of its jointed ones, so
@@ -681,6 +726,7 @@ impl PhysWorld {
 
     /// Remove an actor's ragdoll.
     pub fn remove_ragdoll(&mut self, form_id: u32) -> bool {
+        self.kept_cuts.remove(&form_id);
         let Some(r) = self.ragdolls.remove(&form_id) else {
             // Bodies of a build that stopped part way (a panic its caller caught) are
             // known only by `ragdoll_of`.
@@ -951,6 +997,26 @@ impl PhysWorld {
         body.set_linvel(body.linvel() + dv, true);
         body.set_angvel(body.angvel() + spin, true);
         true
+    }
+
+    /// Slow every body of actor `form_id`'s ragdoll moving faster than `max` game units a
+    /// second down to `max`, and its spin to `max_spin` radians a second. Returns how many
+    /// bodies were slowed (0 without a ragdoll, or one held at rest).
+    pub fn cap_ragdoll_speed(&mut self, form_id: u32, max: f32, max_spin: f32) -> usize {
+        let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest) else { return 0 };
+        let max = max * self.k;
+        let mut slowed = 0;
+        for &h in r.bodies.iter().flatten() {
+            let Some(body) = self.w.bodies.get_mut(h) else { continue };
+            let (v, w) = (body.linvel(), body.angvel());
+            // A body slowed before is at the limit, give or take a rounding.
+            if v.length() > max * 1.0001 || w.length() > max_spin * 1.0001 {
+                body.set_linvel(v.clamp_length_max(max), true);
+                body.set_angvel(w.clamp_length_max(max_spin), true);
+                slowed += 1;
+            }
+        }
+        slowed
     }
 
     /// Step with the ragdolls' contact filter.

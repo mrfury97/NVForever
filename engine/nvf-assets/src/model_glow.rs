@@ -353,20 +353,36 @@ fn dxt5_alpha(b: &[u8]) -> [f32; 16] {
     std::array::from_fn(|i| pal[((bits >> (3 * i)) & 7) as usize] / 255.0)
 }
 
-/// What a DDS texture shows ([`TextureLook`]), from the first mip level of at most
-/// [`LOOK_TEXELS`] texels, every texel of it (without such a level, a grid of the smallest
-/// level's blocks or texels of about that many), blocks decoded with their selectors and
-/// an edge block's texels past the image left out. `None` when the file does not parse or its format is not
-/// read here (BC5): unreadable, which is not the same as dark.
-pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
-    let dds = Dds::parse(bytes).ok()?;
-    let mips = dds.levels.first()?;
+/// Outcome of probing a DDS texture for [`texture_look`]: decoded luminance/hue, a
+/// compressed format whose texels are not decoded here (BC4/BC5/BC7), or missing/unparseable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TextureProbe {
+    Read(TextureLook),
+    Unsupported,
+    Missing,
+}
+
+/// Whether a glowing shape with texture probe `probe` should be kept: an explicit glow mask
+/// on a lit shape (`is_glow_map`) in an undecoded compressed format (BC4/BC5/BC7) is skipped
+/// conservatively rather than assumed full-white over the whole surface.
+fn glow_mask_supported(is_glow_map: bool, probe: TextureProbe) -> bool {
+    !(is_glow_map && matches!(probe, TextureProbe::Unsupported))
+}
+
+fn texture_probe(bytes: &[u8]) -> TextureProbe {
+    // A PNG stored under a .dds name is converted first, as main's texture_look does (#6272).
+    let Ok(bytes) = fnv_dds::normalize_dds(bytes) else { return TextureProbe::Missing };
+    let Ok(dds) = Dds::parse(&bytes) else { return TextureProbe::Missing };
+    if matches!(dds.format, Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S | Format::Bc7) {
+        return TextureProbe::Unsupported;
+    }
+    let Some(mips) = dds.levels.first() else { return TextureProbe::Missing };
     let (w0, h0) = (dds.header.width as usize, dds.header.height as usize);
     let side = |m: usize| ((w0 >> m).max(1), (h0 >> m).max(1));
     // The first level small enough is read whole; without one, a grid of the smallest
     // level's blocks or texels, at most about LOOK_TEXELS texels.
     let small = (0..mips.len()).find(|&m| side(m).0 * side(m).1 <= LOOK_TEXELS);
-    let m = small.unwrap_or(mips.len().checked_sub(1)?);
+    let Some(m) = small.or_else(|| mips.len().checked_sub(1)) else { return TextureProbe::Missing };
     let (level, (w, h)) = (mips[m], side(m));
     let stride = |units: usize, per: usize| if small.is_some() { 1 } else { ((units as f64 / (LOOK_TEXELS / per).max(1) as f64).sqrt().ceil() as usize).max(1) };
     let (mut n, mut lum, mut lum_a, mut sum, mut sum_a) = (0usize, 0.0f32, 0.0f32, Vec3::ZERO, Vec3::ZERO);
@@ -381,7 +397,7 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
     };
     match dds.format {
         Format::Dxt1 | Format::Dxt3 | Format::Dxt5 => {
-            let size = dds.format.block_bytes()?;
+            let Some(size) = dds.format.block_bytes() else { return TextureProbe::Missing };
             let (across, down) = (w.div_ceil(4), h.div_ceil(4));
             let step = stride(across * down, 16);
             for by in (0..down).step_by(step) {
@@ -405,9 +421,9 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
                 }
             }
         }
-        Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S | Format::Bc7 => return None,
+        Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S | Format::Bc7 => return TextureProbe::Unsupported,
         f if small.is_some() => {
-            let rgba = to_rgba8(f, level)?;
+            let Some(rgba) = to_rgba8(f, level) else { return TextureProbe::Missing };
             for p in rgba.as_chunks::<4>().0 {
                 add([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, p[3] as f32 / 255.0]);
             }
@@ -415,7 +431,7 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
         f => {
             // The sampled texels' bytes gathered once and converted in one call; only
             // uncompressed formats carry a per-pixel byte width.
-            let bpp = f.bytes_per_pixel()?;
+            let Some(bpp) = f.bytes_per_pixel() else { return TextureProbe::Missing };
             let step = stride(w * h, 1);
             let mut picked = Vec::with_capacity(LOOK_TEXELS * bpp);
             for y in (0..h).step_by(step) {
@@ -426,13 +442,26 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
                     }
                 }
             }
-            for p in to_rgba8(f, &picked)?.as_chunks::<4>().0 {
+            let Some(rgba) = to_rgba8(f, &picked) else { return TextureProbe::Missing };
+            for p in rgba.as_chunks::<4>().0 {
                 add([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, p[3] as f32 / 255.0]);
             }
         }
     }
     let n = n.max(1) as f32;
-    Some(TextureLook { lum: lum / n, lum_alpha: lum_a / n, hue: hue(sum), hue_alpha: hue(sum_a) })
+    TextureProbe::Read(TextureLook { lum: lum / n, lum_alpha: lum_a / n, hue: hue(sum), hue_alpha: hue(sum_a) })
+}
+
+/// What a DDS texture shows ([`TextureLook`]), from the first mip level of at most
+/// [`LOOK_TEXELS`] texels, every texel of it (without such a level, a grid of the smallest
+/// level's blocks or texels of about that many), blocks decoded with their selectors and
+/// an edge block's texels past the image left out. `None` when the file does not parse or its format is not
+/// read here (BC4/BC5/BC7): unreadable, which is not the same as dark.
+pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
+    match texture_probe(bytes) {
+        TextureProbe::Read(look) => Some(look),
+        TextureProbe::Unsupported | TextureProbe::Missing => None,
+    }
 }
 
 /// The glow of the model at `path` (an archive path, `meshes\…`), read from its file;
@@ -472,7 +501,7 @@ fn read_glow(data: &GameData, path: &str) -> Option<ModelGlow> {
     let hidden = |b: usize| dec.blocks[b].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0 || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()));
     // The renderer's own exclusion of helper geometry (model.rs, `Props::is_helper`).
     let shaded = shaded_model(&file, &dec);
-    let mut textures: HashMap<String, Option<TextureLook>> = HashMap::new();
+    let mut textures: HashMap<String, TextureProbe> = HashMap::new();
     let mut parts = Vec::new();
     for o in objects.iter().filter(|o| !o.is_node && SHAPE_TYPES.contains(&o.type_name.as_str())) {
         // The transform below the root's own, as model.rs's shapes have it; hidden
@@ -512,12 +541,22 @@ fn read_glow(data: &GameData, path: &str) -> Option<ModelGlow> {
             continue;
         }
         // The texture that glows (a lit shape's glow map, else its own texture): its look,
-        // or none when the shape names none or it cannot be read.
-        let raw = if traits.unlit { None } else { props.glow_part() }.or(props.textures.first().map(String::as_str));
-        let look = raw.filter(|r| !r.is_empty()).and_then(|r| {
+        // or none when the shape names none or it cannot be read. An explicit glow map in an
+        // undecoded compressed format (BC4/BC5/BC7) is skipped rather than assumed full-white.
+        let glow_map = if traits.unlit { None } else { props.glow_part() };
+        let is_glow_map = glow_map.is_some();
+        let raw = glow_map.or(props.textures.first().map(String::as_str));
+        let probe = raw.filter(|r| !r.is_empty()).map_or(TextureProbe::Missing, |r| {
             let p = fnv_vfs::texture_path(r);
-            *textures.entry(p.clone()).or_insert_with(|| data.read(&p).and_then(|b| texture_look(&b)))
+            *textures.entry(p.clone()).or_insert_with(|| data.read(&p).map_or(TextureProbe::Missing, |b| texture_probe(&b)))
         });
+        if !glow_mask_supported(is_glow_map, probe) {
+            continue;
+        }
+        let look = match probe {
+            TextureProbe::Read(l) => Some(l),
+            TextureProbe::Unsupported | TextureProbe::Missing => None,
+        };
         let blended = matches!(alpha, AlphaMode::Add | AlphaMode::Blend | AlphaMode::Premultiplied);
         let light = emissive.iter().copied().fold(0.0f32, f32::max) * traits.mult;
         let Some((bright, tex_hue)) = shape_light(look, blended, traits.unlit, light) else { continue };
@@ -827,5 +866,18 @@ mod tests {
         let bc4_large = vec![0u8; 128 * 128 * 8];
         assert!(texture_look(&crate::texture::bc5_tests::dds(b"BC4U", 512, 512, 1, &bc4_large)).is_none());
         assert!(texture_look(&crate::texture::bc5_tests::dds(b"BC4S", 512, 512, 1, &bc4_large)).is_none());
+    }
+
+    /// An explicit glow mask in an undecoded compressed format (BC4/BC5/BC7) is distinguished
+    /// from missing textures and rejected conservatively on lit shapes instead of glowing white.
+    #[test]
+    fn unsupported_compressed_glow_map_is_skipped_conservatively() {
+        assert_eq!(texture_probe(&dx10_dds(98, 4, 4, &[0u8; 16])), TextureProbe::Unsupported);
+        assert_eq!(texture_probe(&crate::texture::bc5_tests::dds(b"BC4U", 4, 4, 1, &[0u8; 8])), TextureProbe::Unsupported);
+        assert_eq!(texture_probe(&crate::texture::bc5_tests::dds(b"ATI2", 4, 4, 1, &[0u8; 16])), TextureProbe::Unsupported);
+        assert_eq!(texture_probe(b"not a dds"), TextureProbe::Missing);
+        assert!(!glow_mask_supported(true, TextureProbe::Unsupported));
+        assert!(glow_mask_supported(false, TextureProbe::Unsupported));
+        assert!(glow_mask_supported(true, TextureProbe::Missing));
     }
 }

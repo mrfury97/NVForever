@@ -141,3 +141,32 @@ is not covered: the frames show no weapon.
   settings page's Gameplay tab.
 - Built in `engine/nvforever/src/iron_sights.rs`; smoke scenarios `true-iron-sights`,
   `true-iron-sights-laser`.
+
+## 5. VATS camera shots (CAMS)
+
+**Flags.** The CAMS DATA flags are, by bit [documented: xEdit wbDefinitionsFNV.pas CAMS;
+`fnv_game::camera_paths`]: 0x01 Position Follows Location, 0x02 Rotation Follows Target,
+0x04 Don't Follow Bone, 0x08 First Person Camera, 0x10 No Tracer, 0x20 Start At Time Zero.
+The CameraShot dialog describes each one [documented: GECK wiki CameraShot]:
+
+- **Don't Follow Bone**: the camera stops following the attacker's weapon bone and uses
+  the actor's centre (Bip01) instead. NVForever keeps the shot on the actor's centre and
+  drops the rise to the hit part's bone, while Position Follows Location and Rotation
+  Follows Target still apply [design: #6909; which point the original follows when the
+  flag is clear is not observed].
+- **First Person Camera**: the shot ignores the path's NIF and uses the first-person
+  view.
+- **No Tracer**: bullets seen through the shot have no tracers. NVForever hides the
+  ballistic tracer while such a shot plays [design: #6909].
+- **Start At Time Zero**: the camera animation starts at the beginning of its sequence.
+  Without the flag, NVForever starts at the controller's start time [hypothesis: the
+  page says only what the flag forces].
+
+**Field of view of a shot's model.** A shot's model (`meshes\vatscameras\…`) carries an
+`NiCamera` whose frustum gives a horizontal angle of 2·atan(right / near) [documented:
+nif.xml NiCamera, its frustum fields (`schemas/nif/scene.json` NiCamera); observed:
+`simplefronthitl03.nif` and `snipercamhit01.nif`, right 0.767 at near 1, 75°]
+(`nvf_assets::camera_shot`). NVForever reads that angle like the FOV setting: the
+horizontal angle of a 4:3 view, the vertical angle kept at other aspects ("Hor+", §3)
+[hypothesis: the observed 75° equals the default FOV setting, which §3 measured as 4:3
+horizontal]. It holds the angle to 15–120° [design: #6909].

@@ -101,11 +101,25 @@ impl<const N: usize> Keys<N> {
         if t >= last.time {
             return Some(last.value);
         }
-        let i = ks.partition_point(|k| k.time <= t).saturating_sub(1).min(ks.len() - 2);
+        let i = match ks.as_slice() {
+            [_, _] => 0, // The clamped partition index is always zero.
+            [first, second, third, last] if first.time.is_finite() && last.time.is_finite()
+                && first.time <= second.time && second.time <= third.time && third.time <= last.time && t.is_finite() =>
+            {
+                usize::from(second.time <= t) + usize::from(third.time <= t)
+            }
+            _ => ks.partition_point(|k| k.time <= t).saturating_sub(1).min(ks.len() - 2),
+        };
+        Some(self.sample_bracket(t, i))
+    }
+
+    #[inline]
+    fn sample_bracket(&self, t: f32, i: usize) -> [f32; N] {
+        let ks = &self.keys;
         let (a, b) = (&ks[i], &ks[i + 1]);
         let span = b.time - a.time;
         let u = if span > 0.0 { (t - a.time) / span } else { 0.0 };
-        Some(match self.kind {
+        match self.kind {
             KeyKind::Constant => a.value,
             KeyKind::Linear | KeyKind::XyzRotation => lerp(a.value, b.value, u),
             KeyKind::Quadratic => hermite(a.value, a.backward, b.value, b.forward, u),
@@ -116,7 +130,47 @@ impl<const N: usize> Keys<N> {
                 let in_b = tbc_tangent(a, b, next, false);
                 hermite(a.value, out_a, b.value, in_b, u)
             }
-        })
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn short_key_brackets_match_partition_sampling_bit_for_bit() {
+    fn reference(track: &Keys<1>, t: f32) -> Option<[f32; 1]> {
+        let keys = &track.keys;
+        let first = keys.first()?;
+        if keys.len() == 1 || t <= first.time {
+            return Some(first.value);
+        }
+        if t >= keys.last().unwrap().time {
+            return Some(keys.last().unwrap().value);
+        }
+        let i = keys.partition_point(|key| key.time <= t).saturating_sub(1).min(keys.len() - 2);
+        Some(track.sample_bracket(t, i))
+    }
+
+    for times in [
+        &[][..], &[0.0], &[0.0, 2.0], &[0.0, 1.0, 2.0],
+        &[-0.0, 0.0, 2.0], &[0.0, 2.0, 2.0], &[0.0, 5.0, 2.0],
+        &[0.0, f32::NAN, 2.0], &[f32::NAN, 2.0], &[f32::NEG_INFINITY, 1.0, f32::INFINITY],
+        &[0.0, 1.0, 2.0, 3.0], &[-0.0, 0.0, 1.0, 3.0], &[0.0, 1.0, 1.0, 3.0],
+        &[0.0, 1.0, 3.0, 3.0], &[1.0, 1.0, 1.0, 1.0], &[0.0, 2.0, 1.0, 3.0],
+        &[0.0, f32::NAN, 2.0, 3.0], &[0.0, 1.0, f32::INFINITY, 3.0],
+        &[f32::NEG_INFINITY, 1.0, 2.0, 3.0], &[0.0, 1.0, 2.0, f32::NAN],
+    ] {
+        for kind in [KeyKind::Constant, KeyKind::Linear, KeyKind::XyzRotation, KeyKind::Quadratic, KeyKind::Tbc] {
+            let track = Keys {
+                kind,
+                keys: times.iter().enumerate().map(|(i, &time)| Key {
+                    time, value: [i as f32 * 17.0], forward: [-1.0], backward: [0.5], tbc: [0.2, -0.1, 0.3],
+                }).collect(),
+            };
+            for t in [f32::NEG_INFINITY, -0.0, 0.0, 0.9, 1.0, 1.1, 1.9, 2.0, 2.1, 2.9, 3.0, 3.1, f32::INFINITY, f32::NAN] {
+                let bits = |sample: Option<[f32; 1]>| sample.map(|v| v.map(f32::to_bits));
+                assert_eq!(bits(track.sample(t)), bits(reference(&track, t)), "{kind:?} at {t} in {times:?}");
+            }
+        }
     }
 }
 

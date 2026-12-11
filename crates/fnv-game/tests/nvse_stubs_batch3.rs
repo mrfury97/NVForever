@@ -4,7 +4,7 @@
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig, RunCtx};
-use fnv_game::vats::{VatsShot, MODE_OFF, MODE_PLAYBACK, MODE_TARGET_SELECT};
+use fnv_game::vats::{VatsShot, MODE_OFF, MODE_PLAYBACK, MODE_TARGET_SELECT, VATS_ACTION_ATTACK};
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
@@ -167,7 +167,7 @@ fn end_vats_cam_clears_vats_state_and_queues_one_shot_engine_request() {
     g.ui_vats = true;
     g.set_vats(
         MODE_PLAYBACK,
-        Some(VatsShot { weapon: FormId(STAT_OBJ), target: FormId(REFR_ACTOR_A), distance: 300.0, condition: Some(25), success: true, height: 60.0 }),
+        Some(VatsShot { weapon: FormId(STAT_OBJ), target: FormId(REFR_ACTOR_A), distance: 300.0, condition: Some(25), success: true, height: 60.0, action: VATS_ACTION_ATTACK }),
     );
     assert_eq!(n(&mut g, "GetVATSMode"), f64::from(MODE_PLAYBACK));
 

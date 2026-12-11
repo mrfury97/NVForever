@@ -757,6 +757,34 @@ fn a_seen_murders_flag_ends_in_minutes_and_the_witnesss_grudge_in_three_days() {
     assert!(g.player.enemy_of_crimes.is_empty() && g.player.crime_enemy_since.is_empty());
 }
 
+/// crime-karma.md §3.4 (#6699): a murder nobody saw still flags the victim's crime-tracking
+/// factions, for minutes only (0.06 game hours after a silent kill, 0.03 after a grenade
+/// in the original), and turns no witness. A seen one before it keeps its full span.
+#[test]
+fn an_unseen_murder_flags_the_victims_factions_briefly() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.crimes.take_notes();
+    assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+    assert!(g.player.enemy_of.contains(&FormId(TOWN)), "flagged though unseen");
+    assert!(g.player.crime_enemies.is_empty(), "no witness");
+    assert!(g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "the town's flag");
+    pass_hours(&mut g, 0.04);
+    assert!(g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF));
+    assert_eq!(ended(&mut g).0, vec![]);
+    pass_hours(&mut g, 0.02);
+    assert!(!g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "cleared after 0.05 h");
+    assert_eq!(ended(&mut g).0, vec![FormId(TOWN)]);
+    // An unseen murder does not shorten a seen one's flag.
+    let mut g = game(&f);
+    sees(&mut g, TOWNSMAN2_REF);
+    murder_townsman(&mut g);
+    g.detection.pairs.clear();
+    assert!(g.kill(FormId(SHOPKEEPER_REF), Some(FormId::PLAYER_REF)));
+    pass_hours(&mut g, 0.1);
+    assert!(g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "the seen murder's span holds");
+}
+
 #[test]
 fn a_script_jumping_the_clock_or_the_wait_menus_check_ends_crimes_too() {
     let f = fixture();

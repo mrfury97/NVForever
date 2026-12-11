@@ -79,7 +79,9 @@ pub struct SplitViewPlugin;
 
 impl Plugin for SplitViewPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<HalfAspect>().add_systems(First, give_back).add_systems(PostUpdate, put_on.before(CameraUpdateSystems));
+        app.init_resource::<HalfAspect>()
+            .add_systems(First, give_back)
+            .add_systems(PostUpdate, put_on.after(nvf_play::kill_cam::KillCamPlace).before(CameraUpdateSystems));
     }
 }
 

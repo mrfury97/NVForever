@@ -77,7 +77,16 @@ impl CheckedGrid {
 impl OutlineGrid {
     /// Existing ordinary caller's valid-input arithmetic, in its original f32 order.
     pub fn legacy(interior: Option<u32>, world: u32, centre: [f32; 2], feet: f32, window: Vec2, scale: f32) -> Self {
-        let step = if interior.is_some() { INTERIOR_STEP } else { EXTERIOR_STEP };
+        Self::legacy_scaled(interior, world, centre, feet, window, scale, 1)
+    }
+
+    /// As [`OutlineGrid::legacy`], dividing the sample spacing by `res_scale` (clamped to
+    /// `1..=super::MAX_RES_SCALE`) so `HighResLocalMaps.ini` (`iResScale`) raises outline
+    /// sample density while preserving the world-space extent and anchor [design].
+    pub fn legacy_scaled(interior: Option<u32>, world: u32, centre: [f32; 2], feet: f32, window: Vec2, scale: f32, res_scale: u32) -> Self {
+        let base_step = if interior.is_some() { INTERIOR_STEP } else { EXTERIOR_STEP };
+        let res_scale = res_scale.clamp(1, super::MAX_RES_SCALE);
+        let step = if res_scale == 1 { base_step } else { base_step / res_scale as f32 };
         let extent = extent(interior.is_some(), window, scale);
         let snap = extent / 4.0;
         let anchor = [(centre[0] / snap.x).round() as i32, (centre[1] / snap.y).round() as i32, (feet / FEET_SNAP).round() as i32];

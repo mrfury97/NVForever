@@ -129,9 +129,14 @@ pub struct Anims {
 }
 
 impl ActorWorld {
+    #[allow(dead_code)]
     pub fn build(lo: &LoadOrder, schema: &Schema) -> ActorWorld {
+        Self::build_with_race_merge(lo, schema, fnv_actor::RaceHairEyeMerge::default())
+    }
+
+    pub fn build_with_race_merge(lo: &LoadOrder, schema: &Schema, race_merge: fnv_actor::RaceHairEyeMerge) -> ActorWorld {
         ActorWorld {
-            actors: ActorForms::build(lo, schema),
+            actors: ActorForms::build_with_race_merge(lo, schema, race_merge),
             forms: FormStore::build(lo, schema),
             facegen_enabled: true,
             facegen: Mutex::new(FaceGenCache::default()),
@@ -707,6 +712,10 @@ pub fn spawn_body(
     // docs/spec-notes/actor-flags.md §5) [hypothesis].
     let rt = rt * Affine3A::from_scale(Vec3::splat((a.race_height * a.height) as f32));
     let spawned = info_span!("actor::spawn_entities").in_scope(|| spawn_actor(commands, parent, Transform::from_matrix(Mat4::from(rt)), &skel, &uses));
+    crate::codemod_visual::worn_model_extras(commands, &spawned, reference, &uses, |i| {
+        let part = &a.parts[part_index[i]];
+        world.actors.armors.contains_key(&part.form).then_some(part.form)
+    });
     let lips_span = info_span!("actor::lips_rig").entered();
     // The shapes a `.tri` can move when the actor speaks (lips.rs).
     if let Some(rig) = crate::lips::rig(&a, &part_index, &uses, &spawned, &ctx.models.data, a.shape_facegen(world.race_facegen).filter(|_| world.facegen_enabled)) {
@@ -1054,11 +1063,23 @@ pub(crate) fn arm_weapon(
     let stance = world.anims.stance(ctx, skeleton, skel, prefix).filter(|s| !s.no_weapon_node);
     // With the weapon's alternate textures (texture-swaps.md §4).
     let swaps = weapon.map_or(&[][..], |id| world.actors.weapon_alt_textures(id, false, weapon_mods));
-    let (Some(stance), Some(part)) = (stance, ctx.part_swapped(&fnv_actor::resolve::mesh_path(model), swaps)) else {
+    let path = fnv_actor::resolve::mesh_path(model);
+    // A model that is one of the weapon's own addons, which the body already wears (the
+    // boxing gloves' left glove), is not drawn in the hand as well (#6595): the actor
+    // holds the weapon's stance with nothing under its `Weapon` node.
+    if fnv_actor::first_person::is_own_addon_model(&world.actors, w, model) {
+        let Some(stance) = stance else {
+            stats.weapon_missing += 1;
+            return None;
+        };
+        info!("actor weapons: {reference:08X} {path}: not drawn, its model is one of its own addons the body wears");
+        let skel_parent = skel.parents[stance.weapon_node].unwrap_or(0);
+        return Some(finish_hold(WeaponHold::new(stance, world.weapon_mode == WeaponMode::Drawn, skel_parent), world, reference, player, stats));
+    }
+    let (Some(stance), Some(part)) = (stance, ctx.part_swapped(&path, swaps)) else {
         stats.weapon_missing += 1;
         return None;
     };
-    let path = fnv_actor::resolve::mesh_path(model);
     // The bones its parts hang from, read with the part on its worker thread (#3057).
     let bones = part.upb.clone();
     let held: Vec<&nvf_assets::anim_play::Clip> = [fnv_actor::weapon::EquipClip::Aim, fnv_actor::weapon::EquipClip::Equip].iter().filter_map(|c| stance.clips.get(c)).map(|c| &*c.clip).collect();
@@ -1088,6 +1109,12 @@ pub(crate) fn arm_weapon(
         info!("actor weapons: {reference:08X} {path}: {} shape(s) under parts the aim or draw clip moves", shapes.posed.len());
     }
     hold.parts = shapes.posed;
+    Some(finish_hold(hold, world, reference, player, stats))
+}
+
+/// [`arm_weapon`]'s last steps for weapon hold `hold`: the test aids' clip times, the
+/// clip layers, the count.
+fn finish_hold(mut hold: WeaponHold, world: &ActorWorld, reference: u32, player: &mut nvf_assets::anim_play::BlendPlayer, stats: &mut ActorStats) -> WeaponHold {
     if let Some(period) = world.weapon_test {
         hold.test = Some((period, clip_phase(reference) * 2.0 * period));
     }
@@ -1105,7 +1132,7 @@ pub(crate) fn arm_weapon(
     }
     hold.layers(player);
     stats.armed += 1;
-    Some(hold)
+    hold
 }
 
 #[cfg(test)]

@@ -190,6 +190,22 @@ const NVF_SKIN_BODY_NORMAL_SMOOTH: vec3<f32> = vec3(0.32, 0.18, 0.06);
     return vec3(r, gr, blurred.b);
 }
 
+// Physical lighting (#6466): the plain shadow, warmed at its edge by what the penumbra term
+// above adds over its own blue, faded out below the sharpened ramp's start (shadow 0.25).
+// The term itself sharpens the shadow by 2, so where the filter's ramp is in its dark
+// quarter green and blue are 0 and only red's bleed is left; under the physical BRDF
+// that light is all the sun gives the skin, and a filtered shadow's whole dark half
+// (most of a wide Gaussian-filtered shadow on a face) drew a dark maroon where the plain
+// shadow is a dim neutral. Here blue is the plain shadow, green and red at least it, red
+// over green only near the edge, 0 at 0 and 1 at 1. SHADE_LIGHT shapes get the plain
+// shadow (their term is). The display-value path keeps nvf_skin_shadow as it was
+// [engineering choice: the fade's 0.25 is where the sharpened ramp starts].
+fn nvf_skin_shadow_physical(shadow: f32, curvature_mm: f32) -> vec3<f32> {
+    let s = saturate(shadow);
+    let pen = nvf_skin_shadow(s, curvature_mm);
+    return vec3(s) + (pen - vec3(pen.b)) * smoothstep(0.0, 0.25, s);
+}
+
 // The N·L given to the physical diffuse BRDF (display_shader.rs nvf_diffuse_brdf, Fujii's
 // Oren-Nayar with EON's multiple scattering) where the light is weighted by a cosine of its
 // own (`weight`: skin's pre-integrated, hair's wrapped) instead of N·L. Its retro-reflection
@@ -443,7 +459,9 @@ fn nvf_skin_eval(
             saturate(dot(L, h_skin)),
         ) * PI, diffuse_color, dot(N, L), skin_weight);
         let t_oil = 1.0 - sebum.w;
-        let diffuse = (skin_brdf_pi * (preint * shadow_rgb) + diffuse_color * back_scatter) * t_oil * light_rad;
+        // The plain shadow warmed at its edge, not the sharpened penumbra (#6466).
+        let shadow_phys = nvf_skin_shadow_physical(s, curvature_mm);
+        let diffuse = (skin_brdf_pi * (preint * shadow_phys) + diffuse_color * back_scatter) * t_oil * light_rad;
         nvf_skin_last_diffuse = diffuse;
         return diffuse + spec_oil * light_rad;
     }

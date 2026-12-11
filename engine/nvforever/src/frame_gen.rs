@@ -957,6 +957,12 @@ fn hand_to_presenter(
     let out_of_band = latency.0.and_then(|presenting| crate::nv_low_latency::OutOfBandPresents::of(&presenting, latency.1.as_deref()));
     // Those of windows without a stand-in this frame are dropped with it.
     let mut generated_frames = std::mem::take(&mut *pending.0.lock().unwrap());
+    // NVForever (2026-12-03): not while frame generation is off. A deferred window is then
+    // the deferred present's (deferred_present.rs), whose stand-ins are not ours to hand
+    // over; frames left from before the switch are not shown.
+    if !request.on() {
+        return;
+    }
     for (entity, main, deferred, surface) in &windows {
         // Only a stand-in drawn this frame: a window `prepare_windows` passed over (no camera
         // draws to it, or Bevy still held an image) has last frame's, already handed over.
@@ -1464,7 +1470,7 @@ mod tests {
             .insert_resource(crate::frame_pace::FramePace { sync: crate::frame_pace::DisplaySync::Vsync, cap: 0 });
         assert_eq!(unavailable_reason(app.world()), Some("Needs FSR 3.1"));
         assert!(!usable(app.world()));
-        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None };
+        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(ready);
         status.update(UpscalerChoice::Dlss(UpscaleQuality::Quality));
         app.insert_resource(status);
@@ -1483,7 +1489,7 @@ mod tests {
         assert_eq!(unavailable_reason(app.world()), Some("Not with DLSS"));
         assert!(!usable(app.world()));
         // A session without Streamline, FSR drawing and DLSS asked for: FSR runs until the restart.
-        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None };
+        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(stock);
         status.update(UpscalerChoice::Fsr(UpscaleQuality::Balanced));
         status.update(UpscalerChoice::Dlss(UpscaleQuality::Quality));

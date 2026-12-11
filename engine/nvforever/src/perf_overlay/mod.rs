@@ -462,9 +462,13 @@ fn rows_log(rows: &[readings::Row]) -> String {
         .join("; ")
 }
 
-/// `main 5.5 ms, render 6.3 ms (wait 4.0 ms), GPU 2.4 ms`, each part only when read.
+/// `main 8.0 ms (extract 6.0 ms), render 6.3 ms (wait 4.0 ms), GPU 2.4 ms`, each part
+/// only when read.
 fn split_log(s: &readings::Split) -> String {
     let mut out = format!("main {:.1} ms", s.main_ms);
+    if s.extract_ms > 0.0 {
+        out += &format!(" (extract {:.1} ms)", s.extract_ms);
+    }
     if let Some(r) = s.render_ms {
         out += &format!(", render {r:.1} ms");
         if let Some(w) = s.wait_ms {
@@ -604,8 +608,10 @@ mod tests {
 
     #[test]
     fn the_split_log_says_each_part_read() {
-        let s = readings::Split { main_ms: 5.54, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
+        let s = readings::Split { main_ms: 5.54, extract_ms: 0.0, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
         assert_eq!(split_log(&s), "main 5.5 ms, render 6.3 ms (wait 4.0 ms), GPU 2.4 ms");
+        let with_extract = readings::Split { main_ms: 8.0, extract_ms: 6.04, ..s };
+        assert_eq!(split_log(&with_extract), "main 8.0 ms (extract 6.0 ms), render 6.3 ms (wait 4.0 ms), GPU 2.4 ms");
         assert_eq!(split_log(&readings::Split { gpu_ms: None, ..s }), "main 5.5 ms, render 6.3 ms (wait 4.0 ms)");
         assert_eq!(split_log(&readings::Split { render_ms: None, wait_ms: None, ..s }), "main 5.5 ms, GPU 2.4 ms");
     }

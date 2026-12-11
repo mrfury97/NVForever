@@ -193,6 +193,24 @@ WeaponHasModType's list], with what the values do [documented: GECK wiki Weapon 
   the one it would take) draws the same model in its hand [hypothesis, as above]. Its
   shots use the plain figures (only the player's weapon is modded in combat yet), but
   for their sound and their loudness for detection, which take the unit's mods (§7).
+- **Held in third person: not a ground object.** 21 `MWD` fields of the official masters
+  name a ground object (`…GO.nif`, `…_GO.nif`): the Flamer's `flamerExpandedTanksGO.nif`
+  (also on the Gun Runners' Arsenal unique flamer), the Minigun's three, the Gatling
+  Laser's three (and its GRA unique's), the .44 Magnum Revolver's three (Raul's too), the
+  Grenade Machinegun's one and the Cyberdog Gun's [observed: `fnvtool esm decode` of the
+  ten official masters]. Each has the same path without `GO` in the archives, and every
+  one of these combinations in FalloutNV.esm whose `WNM` form has a model names exactly
+  that file: `WNM1` of the Flamer is `1stPersonFlamerExpandedTanks`, MODL
+  `flamerExpandedTanks.nif` [observed: `fnvtool bsa list`, `esm decode`]. The held files
+  carry `Prn` = `Weapon` and the plain held model's spine-hung `Backpack` node (UPB
+  `Bip01 Spine2`; animation.md §9.7); the ground objects have neither, the Flamer's tank
+  fused to the gun under one `##FlamerGun` root [observed: `fnvtool nif decode`]. Held,
+  the ground object hung the tank from the hand, floating beside the player (#6040).
+  NVForever holds the file without `GO` in third person (player and NPCs, held and
+  holstered) when it is shipped, chosen at the start (`fnv_actor::records::
+  held_mod_model`, one log line per path), as `MOD4` ground objects are never held
+  (`held_world_model`); a dropped weapon keeps the ground object [hypothesis: the
+  original does the same; observer check 6040-modded-flamer-tank].
 - **A combination model that is not there.** A record may name `MWD`/`WNM` models that no
   archive or folder holds: the Classic Pack's Weathered 10mm Pistol (`WeapPreord10mmPistol`)
   names all seven `10mmPistolPO*.nif`, and neither `ClassicPack - Main.bsa` nor the base

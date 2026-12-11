@@ -374,6 +374,27 @@ fn the_undo_keeps_a_claimers_uniques_and_takes_the_rest() {
     assert_eq!(g.coop_story.items.len(), 2);
 }
 
+/// A claimed stage replayed in the character's own world gives the player no item again,
+/// whichever function the stage's script gives it with: the guest took it live, and its
+/// own save kept it [design: coop-shared-progress.md §3.5].
+#[test]
+fn a_replayed_stage_gives_the_player_no_item_again() {
+    let f = fixture();
+    // The stage as its own game plays it: both items, one by each function.
+    let mut own = game(&f);
+    own.set_stage(FormId(QB), 10);
+    assert_eq!((carried(&own, SHARED), carried(&own, PLACED)), (1, 1), "AddItem and AddItemHealthPercent each give theirs");
+    // The same stage replayed from the claim ledger: neither.
+    let mut r = game(&f);
+    claim(&mut r, QB, 10);
+    let lines = r.replay_claims();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(r.quests.get(&FormId(QB)).is_some_and(|q| q.stages_done.contains(&10)), "the stage is replayed");
+    assert_eq!(carried(&r, SHARED), 0, "AddItem to the player is muted in a replay");
+    assert_eq!(carried(&r, PLACED), 0, "AddItemHealthPercent to the player is muted in a replay");
+    assert!(!r.coop_replaying);
+}
+
 /// Companion perks are the host's alone [design: only the host]: a
 /// guest's game never gives one, claimed quest or not, and its own save never keeps one.
 #[test]
@@ -479,3 +500,67 @@ fn a_companions_follow_perk_reaches_every_player_whoever_hired_it() {
     assert_eq!(party[0].0.player.perks.get(&spot), Some(&1), "the host's own companion's perk stays");
     assert_eq!(party[1].0.player.perks.get(&spot), Some(&1), "still lent by the host's companion");
 }
+
+/// Only progress made together reaches the own save: what the host's quests handed a guest stays in its own
+/// save only for a stage it claimed with the host. The item here is no unique of one
+/// quest (both give it), so it reaches every guest in the session; on leaving, the
+/// guest's save keeps it only when the stage that handed it out was claimed.
+#[test]
+fn a_hand_out_stays_in_the_own_save_only_for_the_stage_the_guest_claimed() {
+    let f = fixture();
+    let mut g = game(&f);
+    let gift = |item: u32, batch: u32, stage: i32| Gift { batch, item: FormId(item), count: 1, quest: Some(FormId(QA)), stage: Some(stage) };
+    let inv = |s: &fnv_game::game::GameSnapshot, item: u32| s.sim.refs.get(&FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()).map_or(0, |i| i.count(FormId(item)));
+    let saved = |g: &Game, item: u32| {
+        let mut s = g.snapshot();
+        g.coop_story_to_undo().undo_on(&mut s);
+        inv(&s, item)
+    };
+    let mut last = None;
+    assert_eq!(g.take_coop_gift(&gift(SHARED, 1, 10), &mut last), Ok(1));
+    assert_eq!(carried(&g, SHARED), 1, "in the host's world the guest has it");
+    // No stage claimed: the own save is without it, though the running game keeps it.
+    assert_eq!(saved(&g, SHARED), 0, "a quest it never claimed leaves nothing in its own save");
+    assert_eq!(carried(&g, SHARED), 1);
+    // A claim of the quest's other stage is not the stage that handed it out.
+    claim(&mut g, QA, 20);
+    assert_eq!(saved(&g, SHARED), 0);
+    // The stage claimed (waiting for its own world's replay, or replayed already): kept.
+    claim(&mut g, QA, 10);
+    assert_eq!(saved(&g, SHARED), 1);
+    let mut replayed = game(&f);
+    replayed.player.claims.done.entry(FormId(QA)).or_default().insert(10);
+    replayed.take_coop_gift(&gift(SHARED, 2, 10), &mut last).unwrap();
+    assert_eq!(saved(&replayed, SHARED), 1, "a replayed claim counts as well");
+    // A hand-out the guest's own game did already is not given, so not recorded.
+    let mut done = game(&f);
+    done.quests.entry(FormId(QA)).or_default().stages_done.insert(10);
+    assert_eq!(done.take_coop_gift(&gift(SHARED, 3, 10), &mut last), Ok(0));
+    assert!(done.coop_story.is_empty());
+}
+
+// NEWAPI-BEGIN
+/// A note a hand-out filed and a Caravan card it joined are the story's too: taken back
+/// from the own save unless the stage was claimed.
+#[test]
+fn a_hand_outs_note_and_cards_leave_with_the_story() {
+    use fnv_game::coop_story::{HandOut, HandOutKind};
+    let f = fixture();
+    let mut g = game(&f);
+    let (note, card, own_card) = (FormId(0x7777), FormId(0x7778), FormId(0x7779));
+    g.player.notes.insert(note);
+    g.player.caravan.cards = vec![own_card, card, card];
+    for (item, count, kind) in [(note, 1, HandOutKind::Note), (card, 2, HandOutKind::Card)] {
+        g.coop_story.record_hand_out(HandOut { item, count, kind, quest: Some(FormId(QA)), stage: Some(10) });
+    }
+    let mut s = g.snapshot();
+    g.coop_story_to_undo().undo_on(&mut s);
+    assert!(!s.player.notes.contains(&note), "the unclaimed stage's note is not filed in its own save");
+    assert_eq!(s.player.caravan.cards, vec![own_card], "its own card stays, the handed-out ones go");
+    claim(&mut g, QA, 10);
+    let mut s = g.snapshot();
+    g.coop_story_to_undo().undo_on(&mut s);
+    assert!(s.player.notes.contains(&note));
+    assert_eq!(s.player.caravan.cards, vec![own_card, card, card]);
+}
+// NEWAPI-END

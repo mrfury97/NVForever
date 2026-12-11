@@ -711,6 +711,7 @@ fn engine_outline_matches_sample_ray_without_refreshing_actor_volumes() {
             interior: false,
             feet: feet[2],
             heights: Vec::new(),
+            preseeded: Vec::new(),
             image: None,
         };
         let mut expected = new_outline();

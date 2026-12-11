@@ -111,6 +111,7 @@ fn menu_name(code: u16) -> String {
         menus::ITEM_MOD => "ItemModMenu".into(),
         menus::LEVEL_UP => "LevelUpMenu".into(),
         menus::TUTORIAL => "TutorialMenu".into(),
+        menus::BOOK => "BookMenu".into(),
         menus::QUANTITY => "QuantityMenu".into(),
         menus::COMPANION_WHEEL => "CompanionWheel".into(),
         nvf_play::script::MENU_CONTAINER => "ContainerMenu".into(),

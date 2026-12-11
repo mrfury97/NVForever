@@ -61,20 +61,38 @@ use crate::phys::PhysState;
 use crate::script::{Runtime, ScriptState};
 use crate::sim::SimState;
 use crate::{space, PlayData, PlaySet, PlayState, PlayWorld, PlayerCamera, Travel};
-use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
+use bevy::text::{TextBackgroundColor, TextLayoutInfo};
+use bevy::ui::{ComputedNode, UiGlobalTransform};
 use crate::ui_pointer::PointerState;
-use bevy::window::PrimaryWindow;
+use bevy::window::{PrimaryWindow, WindowEvent, WindowFocused};
 use fnv_game::functions::console::{ConsoleCtx, ConsoleRequest};
 use fnv_phys::{layers, Filter, Owner};
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
+use std::collections::VecDeque;
 
 /// Lines kept in the scrollback.
-const SCROLLBACK: usize = 400;
-/// Lines shown at once.
-const SHOWN: usize = 18;
+const SCROLLBACK: usize = 2000;
+/// Default visible lines at startup (~18 lines) [design].
+const DEFAULT_SHOWN: usize = 18;
+/// Logical pixel height of one scrollback line (14px font + leading) [design].
+const SCROLL_LINE_PX: f32 = 17.5;
+/// Vertical chrome inside `ConsoleRoot` outside the scrollback text (resize handle,
+/// selected header, input row, padding, gaps) [design].
+const PANEL_CHROME_PX: f32 = 76.0;
+/// Default console panel height in logical pixels (fits `DEFAULT_SHOWN` lines) [design].
+const DEFAULT_PANEL_HEIGHT_PX: f32 = PANEL_CHROME_PX + DEFAULT_SHOWN as f32 * SCROLL_LINE_PX;
+/// Minimum console panel height in logical pixels [design].
+const PANEL_MIN_PX: f32 = 120.0;
+/// Maximum console panel height as a fraction of window height [design].
+const PANEL_MAX_FRAC: f32 = 0.85;
+/// Top-edge resize handle thickness in logical pixels [design].
+const RESIZE_HANDLE_PX: f32 = 6.0;
+/// Scrollback lines moved per mouse-wheel notch when hovering the console panel [design].
+const WHEEL_SCROLL_LINES: usize = 3;
 /// How far a click picks, game units [design: about a large interior or a town block].
 const CLICK_REACH: f32 = 20_000.0;
 /// Pixels of a touchpad scroll that make one wheel step [design].
@@ -84,6 +102,65 @@ const HELP_FUNCTIONS: usize = 25;
 /// Most records `help` lists; the rest are counted.
 const HELP_RECORDS: usize = 200;
 
+const TAB_MODIFIERS: [KeyCode; 8] = {
+    use KeyCode::*;
+    [ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight, ShiftLeft, ShiftRight]
+};
+
+type ModifierState = [bool; TAB_MODIFIERS.len()];
+
+#[derive(Resource)]
+pub(crate) struct ReadFocusModifiers(fn() -> ModifierState);
+
+impl Default for ReadFocusModifiers {
+    fn default() -> Self {
+        Self(focus_modifiers)
+    }
+}
+
+#[cfg(windows)]
+fn focus_modifiers() -> ModifierState {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+        VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    };
+
+    TAB_MODIFIERS.map(|code| {
+        let vk = match code {
+            KeyCode::ControlLeft => VK_LCONTROL,
+            KeyCode::ControlRight => VK_RCONTROL,
+            KeyCode::AltLeft => VK_LMENU,
+            KeyCode::AltRight => VK_RMENU,
+            KeyCode::SuperLeft => VK_LWIN,
+            KeyCode::SuperRight => VK_RWIN,
+            KeyCode::ShiftLeft => VK_LSHIFT,
+            KeyCode::ShiftRight => VK_RSHIFT,
+            _ => unreachable!("Tab modifier"),
+        };
+        // SAFETY: GetAsyncKeyState takes a virtual key by value. Its sign bit
+        // reports whether that key is physically down, including across focus changes.
+        (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0
+    })
+}
+
+#[cfg(not(windows))]
+fn focus_modifiers() -> ModifierState {
+    ModifierState::default()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandOrigin {
+    Typed,
+    Batch,
+    Programmatic,
+}
+
+impl CommandOrigin {
+    fn submitted(self) -> bool {
+        matches!(self, Self::Typed | Self::Batch)
+    }
+}
+
 /// A line for the script frame to run (`crate::script::run_scripts`).
 #[derive(Debug, Clone)]
 pub struct ConsoleCall {
@@ -92,6 +169,16 @@ pub struct ConsoleCall {
     pub selected: Option<u32>,
     /// The Pip-Boy's active quest (`sqt`, `movetoqt`).
     pub active_quest: Option<u32>,
+    origin: CommandOrigin,
+    /// When true (`REPL>` mode), prefer compiled OBScript/NVSE evaluation over vanilla
+    /// word-splitting dispatch while still honoring `eval` and console-only print commands [design].
+    pub repl_mode: bool,
+}
+
+impl ConsoleCall {
+    pub(crate) fn programmatic(line: String, selected: Option<u32>) -> Self {
+        Self { line, selected, active_quest: None, origin: CommandOrigin::Programmatic, repl_mode: false }
+    }
 }
 
 /// What the script frame answers to a [`ConsoleCall`].
@@ -108,15 +195,259 @@ pub struct ConsoleReply {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConsoleSet;
 
+/// Click streak window (seconds) for double-click (word) and triple-click (line) selection [design].
+const MULTI_CLICK_SECS: f64 = 0.4;
+/// Maximum pointer travel (logical pixels) between clicks in a multi-click streak [design].
+const MULTI_CLICK_PX: f32 = 6.0;
+/// Selection highlight background and text color [design].
+const SEL_BG: Color = Color::srgba(0.22, 0.52, 0.92, 0.72);
+const SEL_FG: Color = Color::WHITE;
+const INPUT_FONT_PX: f32 = 16.0;
+const SCROLL_FONT_PX: f32 = 14.0;
+const PROMPT_TEXT: &str = "> ";
+/// Prompt and colors for toggleable OBScript REPL mode [design].
+const REPL_PROMPT_TEXT: &str = "REPL> ";
+const DEFAULT_PROMPT_COLOR: Color = Color::srgb(0.85, 0.95, 1.0);
+const REPL_PROMPT_COLOR: Color = Color::srgb(0.45, 0.95, 1.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+/// Clamp `idx` to a valid UTF-8 character boundary in `0..=s.len()`.
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Previous UTF-8 character boundary strictly before `idx` (or `0` at start).
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let cur = clamp_char_boundary(s, idx);
+    s[..cur].char_indices().next_back().map_or(0, |(i, _)| i)
+}
+
+/// Next UTF-8 character boundary strictly after `idx` (or `s.len()` at end).
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let cur = clamp_char_boundary(s, idx);
+    let mut chars = s[cur..].chars();
+    match chars.next() {
+        Some(ch) => cur + ch.len_utf8(),
+        None => s.len(),
+    }
+}
+
+/// Start of the previous word/punctuation run before `idx` (skipping intervening whitespace).
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let mut cur = clamp_char_boundary(s, idx);
+    let mut iter = s[..cur].char_indices().rev().peekable();
+    while let Some(&(_, ch)) = iter.peek() {
+        if char_class(ch) != CharClass::Space {
+            break;
+        }
+        cur = iter.next().unwrap().0;
+    }
+    let Some(&(_, ch)) = iter.peek() else {
+        return cur;
+    };
+    let cls = char_class(ch);
+    while let Some(&(i, c)) = iter.peek() {
+        if char_class(c) != cls {
+            break;
+        }
+        cur = i;
+        iter.next();
+    }
+    cur
+}
+
+/// End of the next word/punctuation run after `idx` (skipping leading whitespace).
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let mut cur = clamp_char_boundary(s, idx);
+    let mut iter = s[cur..].char_indices().peekable();
+    while let Some(&(_, ch)) = iter.peek() {
+        if char_class(ch) != CharClass::Space {
+            break;
+        }
+        cur += ch.len_utf8();
+        iter.next();
+    }
+    let Some(&(_, ch)) = iter.peek() else {
+        return cur;
+    };
+    let cls = char_class(ch);
+    for (_, c) in iter {
+        if char_class(c) != cls {
+            break;
+        }
+        cur += c.len_utf8();
+    }
+    cur
+}
+
+/// Byte range `(lo, hi)` of the word/punctuation/space run under `idx` (for double-click).
+fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let cur = clamp_char_boundary(s, idx);
+    let pivot = if cur < s.len() { cur } else { prev_char_boundary(s, cur) };
+    let Some(ch) = s[pivot..].chars().next() else {
+        return (0, 0);
+    };
+    let cls = char_class(ch);
+    let mut lo = pivot;
+    for (i, c) in s[..pivot].char_indices().rev() {
+        if char_class(c) != cls {
+            break;
+        }
+        lo = i;
+    }
+    let mut hi = pivot + ch.len_utf8();
+    for (rel, c) in s[hi..].char_indices() {
+        if char_class(c) != cls {
+            break;
+        }
+        hi = pivot + ch.len_utf8() + rel + c.len_utf8();
+    }
+    (lo, hi)
+}
+
+/// Byte index in `s` corresponding to the `col`-th Unicode scalar value (clamped to `s.len()`).
+fn byte_index_for_char_col(s: &str, col: usize) -> usize {
+    s.char_indices().nth(col).map_or(s.len(), |(i, _)| i)
+}
+
+/// Position inside `Console::lines` for scrollback text selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct OutputPos {
+    line: usize,
+    col: usize,
+}
+
+/// Active selection in `Console::lines`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputSelection {
+    anchor: OutputPos,
+    head: OutputPos,
+}
+
+impl OutputSelection {
+    fn ordered(self) -> (OutputPos, OutputPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+/// Active mouse drag inside the console panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    Input,
+    Output,
+    Resize { start_y_bits: u32, start_height_bits: u32 },
+    Scrollbar,
+}
+
+impl DragTarget {
+    fn resize(start_y: f32, start_height: f32) -> Self {
+        Self::Resize { start_y_bits: start_y.to_bits(), start_height_bits: start_height.to_bits() }
+    }
+}
+
+/// Scrollbar thumb `(top_percent, height_percent)` inside its track, or `None` when all
+/// scrollback lines fit on screen.
+fn scrollbar_geometry(total_lines: usize, visible_lines: usize, scroll: usize) -> Option<(f32, f32)> {
+    if total_lines <= visible_lines || visible_lines == 0 {
+        return None;
+    }
+    let max_scroll = total_lines - visible_lines;
+    let thumb_frac = (visible_lines as f32 / total_lines as f32).clamp(0.08, 1.0);
+    let scroll_frac = 1.0 - (scroll.min(max_scroll) as f32 / max_scroll as f32);
+    let top_frac = scroll_frac * (1.0 - thumb_frac);
+    Some((top_frac * 100.0, thumb_frac * 100.0))
+}
+
+trait ClipboardIo {
+    fn read(&mut self) -> Option<String>;
+    fn write(&mut self, text: &str) -> bool;
+}
+
+struct SystemClipboard;
+
+impl ClipboardIo for SystemClipboard {
+    fn read(&mut self) -> Option<String> {
+        crate::clipboard::read_text()
+    }
+
+    fn write(&mut self, text: &str) -> bool {
+        crate::clipboard::write_text(text)
+    }
+}
+
 /// The console's state.
 #[derive(Resource, Default)]
 pub struct Console {
     pub open: bool,
+    /// Tab is available to the prompt only if the console already owned it when
+    /// script input was published, before this frame's toggle.
+    tab_owned: bool,
+    /// Physical keys that sent Tab while the console was open, through focus changes.
+    tab_keys: Vec<KeyCode>,
+    /// Holds recovered on focus return until Bevy receives a real key edge.
+    refocus_modifiers: ModifierState,
+    /// Modifier state at the end of the previous frame (before this frame's events).
+    prev_modifiers: ModifierState,
+    /// The modifier holds at the start of this frame before any keyboard edges.
+    tab_start_modifiers: ModifierState,
+    /// Modifier-state resets at keyboard-event boundaries within the current frame
+    /// (`Some(restored)` on focus gain, `None` on focus loss).
+    tab_focus_resets: Vec<(usize, Option<ModifierState>)>,
     /// The pause menu's Console entry asked for it (the player's Replace Help With Console
     /// tweak): it opens as soon as the world is played again.
     pub open_asked: bool,
     input: String,
+    /// Byte offset of the editing caret in `input` (`None` resolves to `input.len()`) [design].
+    cursor: Option<usize>,
+    /// Byte offset of the active selection anchor in `input` [design].
+    anchor: Option<usize>,
+    /// Active selection in `lines` (scrollback output) [design].
+    output_sel: Option<OutputSelection>,
+    /// Whether the last console click focused the scrollback area [design].
+    output_focused: bool,
+    /// Active drag state inside the console panel [design].
+    drag: Option<DragTarget>,
+    /// Multi-click tracking (single / double / triple click) [design].
+    last_click_secs: f64,
+    last_click_pos: Vec2,
+    click_streak: u8,
+    /// Dynamic console panel height in logical pixels (`0.0` uses `DEFAULT_PANEL_HEIGHT_PX`) [design].
+    panel_height_px: f32,
+    /// Whether the top-edge resize handle is currently hovered [design].
+    resize_hovered: bool,
+    /// Whether OBScript REPL mode (`REPL>` prompt; toggled via `repl` or `Ctrl+Space`) is active [design].
+    pub repl_mode: bool,
+    completion: Option<Completion>,
     history: Vec<String>,
+    runs: VecDeque<(String, CommandOrigin)>,
+    batches: usize,
     /// The history line being shown (Up/Down), counted from the newest.
     recall: Option<usize>,
     lines: Vec<String>,
@@ -158,6 +489,721 @@ impl Console {
     pub fn progress(&self) -> Option<impl std::fmt::Debug + '_> {
         self.open.then_some((&self.input, self.recall, self.scroll, self.selected, &self.lines))
     }
+
+    fn prompt_text(&self) -> &'static str {
+        if self.repl_mode {
+            REPL_PROMPT_TEXT
+        } else {
+            PROMPT_TEXT
+        }
+    }
+
+    fn toggle_repl_mode(&mut self) {
+        self.set_repl_mode(!self.repl_mode);
+    }
+
+    fn set_repl_mode(&mut self, on: bool) {
+        self.repl_mode = on;
+        if on {
+            self.print("OBScript REPL mode on (prompt: REPL>; Ctrl+Space or 'repl' to toggle, 'repl vars', 'repl reset')");
+        } else {
+            self.print("OBScript REPL mode off");
+        }
+    }
+
+    fn cursor_pos(&self) -> usize {
+        self.cursor.map_or(self.input.len(), |c| clamp_char_boundary(&self.input, c))
+    }
+
+    fn set_cursor(&mut self, pos: usize) {
+        self.cursor = Some(clamp_char_boundary(&self.input, pos));
+    }
+
+    fn input_selection(&self) -> Option<(usize, usize)> {
+        let a = clamp_char_boundary(&self.input, self.anchor?);
+        let c = self.cursor_pos();
+        (a != c).then(|| (a.min(c), a.max(c)))
+    }
+
+    fn selected_input_text(&self) -> Option<&str> {
+        let (lo, hi) = self.input_selection()?;
+        Some(&self.input[lo..hi])
+    }
+
+    fn delete_input_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.input_selection() else {
+            return false;
+        };
+        self.input.replace_range(lo..hi, "");
+        self.cursor = Some(lo);
+        self.anchor = None;
+        self.recall = None;
+        true
+    }
+
+    fn move_cursor(&mut self, to: usize, extend: bool) {
+        let cur = self.cursor_pos();
+        let target = clamp_char_boundary(&self.input, to);
+        self.output_sel = None;
+        self.output_focused = false;
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(cur);
+            }
+            self.cursor = Some(target);
+            if self.anchor == self.cursor {
+                self.anchor = None;
+            }
+        } else {
+            self.anchor = None;
+            self.cursor = Some(target);
+        }
+    }
+
+    fn panel_height(&self) -> f32 {
+        if !self.panel_height_px.is_finite() || self.panel_height_px <= 0.0 {
+            DEFAULT_PANEL_HEIGHT_PX
+        } else {
+            self.panel_height_px
+        }
+    }
+
+    fn set_panel_height(&mut self, height_px: f32, window_height_px: f32) {
+        if !height_px.is_finite() {
+            return;
+        }
+        let max_h = if window_height_px.is_finite() {
+            (window_height_px * PANEL_MAX_FRAC).max(PANEL_MIN_PX)
+        } else {
+            DEFAULT_PANEL_HEIGHT_PX.max(PANEL_MIN_PX)
+        };
+        self.panel_height_px = height_px.clamp(PANEL_MIN_PX, max_h);
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    fn visible_lines(&self) -> usize {
+        let avail = (self.panel_height() - PANEL_CHROME_PX).max(SCROLL_LINE_PX);
+        ((avail / SCROLL_LINE_PX).floor() as usize).max(3)
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.lines.len().saturating_sub(self.visible_lines())
+    }
+
+    fn scroll_by_wheel(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        let delta = steps.unsigned_abs() as usize * WHEEL_SCROLL_LINES;
+        if steps > 0 {
+            self.scroll = self.scroll.saturating_add(delta).min(self.max_scroll());
+        } else {
+            self.scroll = self.scroll.saturating_sub(delta);
+        }
+    }
+
+    fn scroll_to_track_fraction(&mut self, frac: f32) {
+        let max = self.max_scroll();
+        if max == 0 || !frac.is_finite() {
+            if max == 0 {
+                self.scroll = 0;
+            }
+            return;
+        }
+        let clamped = frac.clamp(0.0, 1.0);
+        self.scroll = ((1.0 - clamped) * max as f32).round() as usize;
+        self.scroll = self.scroll.min(max);
+    }
+
+    fn visible_range(&self) -> std::ops::Range<usize> {
+        let vis = self.visible_lines();
+        let scroll = self.scroll.min(self.lines.len().saturating_sub(vis));
+        let end = self.lines.len().saturating_sub(scroll);
+        let start = end.saturating_sub(vis);
+        start..end
+    }
+
+    fn selected_output_text(&self) -> Option<String> {
+        let sel = self.output_sel?;
+        if self.lines.is_empty() {
+            return None;
+        }
+        let (mut start, mut end) = sel.ordered();
+        let max_line = self.lines.len() - 1;
+        if start.line > max_line {
+            return None;
+        }
+        end.line = end.line.min(max_line);
+        start.col = clamp_char_boundary(&self.lines[start.line], start.col);
+        end.col = clamp_char_boundary(&self.lines[end.line], end.col);
+        if start >= end {
+            return None;
+        }
+        if start.line == end.line {
+            return Some(self.lines[start.line][start.col..end.col].to_string());
+        }
+        let mut out = String::from(&self.lines[start.line][start.col..]);
+        for line in &self.lines[start.line + 1..end.line] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        out.push('\n');
+        out.push_str(&self.lines[end.line][..end.col]);
+        Some(out)
+    }
+
+    fn input_display_parts(&self) -> (&str, &str, &str, bool) {
+        if let Some((lo, hi)) = self.input_selection() {
+            (&self.input[..lo], &self.input[lo..hi], &self.input[hi..], false)
+        } else {
+            let cur = self.cursor_pos();
+            (&self.input[..cur], "", &self.input[cur..], true)
+        }
+    }
+
+    fn scroll_display_parts(&self) -> (String, String, String) {
+        let range = self.visible_range();
+        if range.is_empty() {
+            return (String::new(), String::new(), String::new());
+        }
+        let Some(sel) = self.output_sel else {
+            return (self.lines[range].join("\n"), String::new(), String::new());
+        };
+        let (s0, e0) = sel.ordered();
+        if s0 == e0 || e0.line < range.start || s0.line >= range.end {
+            return (self.lines[range].join("\n"), String::new(), String::new());
+        }
+        let (mut before, mut selected, mut after) = (String::new(), String::new(), String::new());
+        let mut cur_bucket = 0u8; // 0 = before, 1 = selected, 2 = after
+        for idx in range.clone() {
+            let line = &self.lines[idx];
+            if idx > range.start {
+                match cur_bucket {
+                    0 => before.push('\n'),
+                    1 => selected.push('\n'),
+                    _ => after.push('\n'),
+                }
+            }
+            if idx < s0.line {
+                before.push_str(line);
+            } else if idx > e0.line {
+                cur_bucket = 2;
+                after.push_str(line);
+            } else {
+                let lo = if idx == s0.line { clamp_char_boundary(line, s0.col) } else { 0 };
+                let hi = if idx == e0.line { clamp_char_boundary(line, e0.col) } else { line.len() };
+                if idx == s0.line {
+                    before.push_str(&line[..lo]);
+                }
+                selected.push_str(&line[lo..hi]);
+                if idx == e0.line {
+                    after.push_str(&line[hi..]);
+                    cur_bucket = 2;
+                } else {
+                    cur_bucket = 1;
+                }
+            }
+        }
+        (before, selected, after)
+    }
+
+    fn select_input_click(&mut self, byte_offset: usize, streak: u8, shift: bool) {
+        let offset = clamp_char_boundary(&self.input, byte_offset);
+        self.output_sel = None;
+        self.output_focused = false;
+        match streak {
+            2 => {
+                let (lo, hi) = word_bounds_at(&self.input, offset);
+                self.anchor = (lo != hi).then_some(lo);
+                self.cursor = Some(hi);
+                self.drag = None;
+            }
+            3.. => {
+                self.anchor = (!self.input.is_empty()).then_some(0);
+                self.cursor = Some(self.input.len());
+                self.drag = None;
+            }
+            _ => {
+                if shift {
+                    if self.anchor.is_none() {
+                        self.anchor = Some(self.cursor_pos());
+                    }
+                    self.cursor = Some(offset);
+                } else {
+                    self.anchor = Some(offset);
+                    self.cursor = Some(offset);
+                }
+                self.drag = Some(DragTarget::Input);
+            }
+        }
+    }
+
+    fn drag_input_to(&mut self, byte_offset: usize) {
+        let offset = clamp_char_boundary(&self.input, byte_offset);
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor_pos());
+        }
+        self.cursor = Some(offset);
+    }
+
+    fn select_output_click(&mut self, pos: OutputPos, streak: u8, shift: bool) {
+        if pos.line >= self.lines.len() {
+            return;
+        }
+        let col = clamp_char_boundary(&self.lines[pos.line], pos.col);
+        let clamped = OutputPos { line: pos.line, col };
+        self.anchor = None;
+        self.output_focused = true;
+        match streak {
+            2 => {
+                let (lo, hi) = word_bounds_at(&self.lines[clamped.line], clamped.col);
+                self.output_sel = (lo != hi).then_some(OutputSelection {
+                    anchor: OutputPos { line: clamped.line, col: lo },
+                    head: OutputPos { line: clamped.line, col: hi },
+                });
+                self.drag = None;
+            }
+            3.. => {
+                let len = self.lines[clamped.line].len();
+                self.output_sel = (len > 0).then_some(OutputSelection {
+                    anchor: OutputPos { line: clamped.line, col: 0 },
+                    head: OutputPos { line: clamped.line, col: len },
+                });
+                self.drag = None;
+            }
+            _ => {
+                if shift {
+                    let anchor = self.output_sel.map_or(clamped, |s| s.anchor);
+                    self.output_sel = Some(OutputSelection { anchor, head: clamped });
+                } else {
+                    self.output_sel = Some(OutputSelection { anchor: clamped, head: clamped });
+                }
+                self.drag = Some(DragTarget::Output);
+            }
+        }
+    }
+
+    fn drag_output_to(&mut self, pos: OutputPos) {
+        if pos.line >= self.lines.len() {
+            return;
+        }
+        let col = clamp_char_boundary(&self.lines[pos.line], pos.col);
+        let head = OutputPos { line: pos.line, col };
+        let anchor = self.output_sel.map_or(head, |s| s.anchor);
+        self.output_sel = Some(OutputSelection { anchor, head });
+    }
+
+    fn end_drag(&mut self) {
+        self.drag = None;
+        if self.anchor == Some(self.cursor_pos()) {
+            self.anchor = None;
+        }
+        if let Some(sel) = self.output_sel {
+            if sel.anchor == sel.head {
+                self.output_sel = None;
+            }
+        }
+    }
+
+    fn type_keys(
+        &mut self,
+        events: &[&KeyboardInput],
+        switching: Option<&crate::pad::SwitchingInput>,
+        keys: &ButtonInput<KeyCode>,
+        table: Option<&fnv_script::FunctionTable>,
+        submit: &mut Vec<(String, CommandOrigin)>,
+    ) {
+        self.type_keys_inner(events, switching, keys, table, submit, &mut SystemClipboard);
+    }
+
+    #[cfg(test)]
+    fn type_keys_with_clipboard(
+        &mut self,
+        events: &[KeyboardInput],
+        keys: &ButtonInput<KeyCode>,
+        submit: &mut Vec<String>,
+        clipboard: &mut dyn ClipboardIo,
+    ) {
+        let refs: Vec<&KeyboardInput> = events.iter().collect();
+        let mut tagged = Vec::new();
+        self.type_keys_inner(&refs, None, keys, None, &mut tagged, clipboard);
+        submit.extend(tagged.into_iter().map(|(line, _)| line));
+    }
+
+    fn type_keys_inner(
+        &mut self,
+        events: &[&KeyboardInput],
+        switching: Option<&crate::pad::SwitchingInput>,
+        keys: &ButtonInput<KeyCode>,
+        table: Option<&fnv_script::FunctionTable>,
+        submit: &mut Vec<(String, CommandOrigin)>,
+        clipboard: &mut dyn ClipboardIo,
+    ) {
+        use KeyCode::*;
+        // Bevy has already applied the whole frame to ButtonInput. Recover each
+        // modifier's initial state from its first edge before any focus change in
+        // this frame, then replay the raw edges and focus-change resets in order
+        // so restored physical modifiers apply only at/after focus return [design].
+        let first_reset = self.tab_focus_resets.first().map_or(events.len(), |&(at, _)| at.min(events.len()));
+        let pre_focus = &events[..first_reset];
+        let mut held: ModifierState = std::array::from_fn(|index| {
+            let code = TAB_MODIFIERS[index];
+            pre_focus.iter().find(|event| event.key_code == code).map_or_else(
+                || {
+                    self.tab_start_modifiers[index]
+                        || (self.tab_focus_resets.is_empty()
+                            && (keys.pressed(code) || switching.is_some_and(|s| s.physical_key_pressed(code))))
+                },
+                |event| !event.state.is_pressed() || event.repeat,
+            )
+        });
+        let mut reset_cursor = 0usize;
+        for (event_index, event) in events.iter().enumerate() {
+            while let Some(&(at, reset)) = self.tab_focus_resets.get(reset_cursor) {
+                if at > event_index {
+                    break;
+                }
+                held = match reset {
+                    None => ModifierState::default(),
+                    Some(restored) => {
+                        let next_reset = self
+                            .tab_focus_resets
+                            .get(reset_cursor + 1)
+                            .map_or(events.len(), |&(next_at, _)| next_at.min(events.len()));
+                        let segment = &events[at.min(events.len())..next_reset];
+                        std::array::from_fn(|index| {
+                            let code = TAB_MODIFIERS[index];
+                            segment.iter().find(|event| event.key_code == code).map_or(
+                                restored[index],
+                                |event| !event.state.is_pressed() || event.repeat,
+                            )
+                        })
+                    }
+                };
+                reset_cursor += 1;
+            }
+            let pressed = event.state.is_pressed();
+            if let Some(index) = TAB_MODIFIERS.iter().position(|&code| code == event.key_code) {
+                held[index] = pressed;
+            }
+            if !pressed || switching.is_some_and(|s| !s.allows(event)) || event.key_code == Backquote {
+                continue;
+            }
+            let [ctrl_l, ctrl_r, alt_l, alt_r, super_l, super_r, shift_l, shift_r] = held;
+            let ctrl = ctrl_l || ctrl_r;
+            let shift = shift_l || shift_r;
+            let alt_or_super = alt_l || alt_r || super_l || super_r;
+            // Windows AltGr reports ControlLeft + AltRight alongside printable text (e.g. `[`, `]`, `{`, `}`).
+            let alt_gr = ctrl_l && alt_r && !ctrl_r && !alt_l && !super_l && !super_r;
+
+            if event.key_code == Tab || event.logical_key == Key::Tab {
+                if self.tab_owned && !event.repeat && !(ctrl || alt_or_super) {
+                    if let Some(table) = table {
+                        self.complete(table, shift);
+                    }
+                }
+                continue;
+            }
+
+            if ctrl && !alt_or_super {
+                match event.key_code {
+                    KeyA => {
+                        if !self.input.is_empty() || !self.output_focused {
+                            self.output_sel = None;
+                            self.output_focused = false;
+                            self.anchor = (!self.input.is_empty()).then_some(0);
+                            self.cursor = Some(self.input.len());
+                        } else {
+                            let vis = self.visible_range();
+                            if !vis.is_empty() {
+                                let last = vis.end - 1;
+                                self.output_sel = Some(OutputSelection {
+                                    anchor: OutputPos { line: vis.start, col: 0 },
+                                    head: OutputPos { line: last, col: self.lines[last].len() },
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    KeyC => {
+                        if let Some(sel) = self.selected_input_text().map(str::to_owned).or_else(|| self.selected_output_text()) {
+                            clipboard.write(&sel);
+                        }
+                        continue;
+                    }
+                    KeyX => {
+                        if let Some(sel) = self.selected_input_text().map(str::to_owned) {
+                            clipboard.write(&sel);
+                            self.completion = None;
+                            self.delete_input_selection();
+                        }
+                        continue;
+                    }
+                    KeyV => {
+                        if let Some(clip) = clipboard.read() {
+                            let mut cur = self.cursor_pos();
+                            if crate::clipboard::paste_at(&mut self.input, &mut cur, &mut self.anchor, &clip) {
+                                self.cursor = Some(cur);
+                                self.recall = None;
+                                self.completion = None;
+                                self.output_sel = None;
+                                self.output_focused = false;
+                            }
+                        }
+                        continue;
+                    }
+                    Space if !event.repeat => {
+                        self.toggle_repl_mode();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            submit.extend(
+                self.edit_key_with_mods(
+                    &event.logical_key,
+                    event.text.as_deref(),
+                    ctrl && !alt_gr,
+                    shift,
+                    alt_or_super && !alt_gr,
+                )
+                .map(|line| (line, CommandOrigin::Typed)),
+            );
+        }
+    }
+
+    /// [design] Complete while the trailing statement (after any unquoted `;`) ends in its
+    /// first word, including an optional `reference.` prefix. Bare commands also include
+    /// console-only built-ins handled directly by this module.
+    fn complete(&mut self, table: &fnv_script::FunctionTable, reverse: bool) {
+        const CONSOLE_BUILTINS: &[&str] = &[
+            "AdvancePCLevel", "AdvLevel", "back", "bat", "CenterOnWorld",
+            "clear", "cls", "clr", "coc", "cow", "delhome", "editor",
+            "help", "home", "load", "poker", "prid", "rbat", "repl", "save",
+            "saves", "scof", "SetConsoleOuputFile", "sethome", "tcg",
+            "tgm", "ToggleCollisionGeometry",
+        ];
+        let cycle = if let Some(cycle) = &mut self.completion {
+            let len = cycle.names.len();
+            cycle.index = if reverse { (cycle.index + len - 1) % len } else { (cycle.index + 1) % len };
+            cycle
+        } else {
+            let mut in_quotes = false;
+            let mut stmt_start = 0usize;
+            for (i, ch) in self.input.char_indices() {
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if ch == ';' && !in_quotes {
+                    stmt_start = i + 1;
+                }
+            }
+            if in_quotes {
+                return;
+            }
+            let word = self.input[stmt_start..].trim_start();
+            if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                return;
+            }
+            // Execution splits on the last dot. Keep the spelling of the reference.
+            let (has_target, prefix) = match word.rsplit_once('.') {
+                Some((target, command)) if !target.is_empty() => (true, command),
+                Some(_) => return,
+                None => (false, word),
+            };
+            if prefix.is_empty() || word.parse::<f64>().is_ok() {
+                return;
+            }
+            let numbered = table.functions.values().flat_map(|function| {
+                std::iter::once(function.name.as_str()).chain(function.aliases.iter().map(String::as_str))
+            });
+            // Commands such as GetNVSEVersion are dispatched by name without an opcode.
+            // For their aliases the catalogue stores only the folded spelling.
+            let unnumbered = table.unnumbered.iter().map(|(key, function)| {
+                if key.eq_ignore_ascii_case(&function.name) { function.name.as_str() } else { key.as_str() }
+            });
+            let builtins = (!has_target).then_some(CONSOLE_BUILTINS.iter().copied()).into_iter().flatten();
+            let mut names = std::collections::BTreeMap::new();
+            for name in numbered.chain(unnumbered).chain(builtins) {
+                if name.get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix)) {
+                    names.entry(name.to_ascii_lowercase()).or_insert(name);
+                }
+            }
+            if names.is_empty() {
+                return;
+            }
+            let index = if reverse { names.len() - 1 } else { 0 };
+            self.completion.insert(Completion {
+                start: self.input.len() - prefix.len(),
+                names: names.into_values().map(str::to_owned).collect(),
+                index,
+            })
+        };
+        self.input.truncate(cycle.start);
+        self.input.push_str(&cycle.names[cycle.index]);
+        self.cursor = Some(self.input.len());
+        self.anchor = None;
+    }
+
+    #[cfg(test)]
+    fn edit_key(&mut self, key: &Key, text: Option<&str>) -> Option<String> {
+        self.edit_key_with_mods(key, text, false, false, false)
+    }
+
+    fn edit_key_with_mods(
+        &mut self,
+        key: &Key,
+        text: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt_or_super: bool,
+    ) -> Option<String> {
+        match key {
+            Key::Enter => {
+                self.completion = None;
+                self.anchor = None;
+                self.cursor = Some(0);
+                self.output_sel = None;
+                self.output_focused = false;
+                return Some(std::mem::take(&mut self.input));
+            }
+            Key::ArrowLeft => {
+                self.completion = None;
+                let cur = self.cursor_pos();
+                if shift {
+                    let target = if ctrl {
+                        prev_word_boundary(&self.input, cur)
+                    } else {
+                        prev_char_boundary(&self.input, cur)
+                    };
+                    self.move_cursor(target, true);
+                } else if ctrl {
+                    let target = prev_word_boundary(&self.input, cur);
+                    self.move_cursor(target, false);
+                } else if let Some((lo, _)) = self.input_selection() {
+                    self.move_cursor(lo, false);
+                } else {
+                    let target = prev_char_boundary(&self.input, cur);
+                    self.move_cursor(target, false);
+                }
+            }
+            Key::ArrowRight => {
+                self.completion = None;
+                let cur = self.cursor_pos();
+                if shift {
+                    let target = if ctrl {
+                        next_word_boundary(&self.input, cur)
+                    } else {
+                        next_char_boundary(&self.input, cur)
+                    };
+                    self.move_cursor(target, true);
+                } else if ctrl {
+                    let target = next_word_boundary(&self.input, cur);
+                    self.move_cursor(target, false);
+                } else if let Some((_, hi)) = self.input_selection() {
+                    self.move_cursor(hi, false);
+                } else {
+                    let target = next_char_boundary(&self.input, cur);
+                    self.move_cursor(target, false);
+                }
+            }
+            Key::Home => {
+                self.completion = None;
+                self.move_cursor(0, shift);
+            }
+            Key::End => {
+                self.completion = None;
+                let end = self.input.len();
+                self.move_cursor(end, shift);
+            }
+            Key::Backspace => {
+                self.recall = None;
+                self.completion = None;
+                self.output_sel = None;
+                self.output_focused = false;
+                if !self.delete_input_selection() {
+                    let cur = self.cursor_pos();
+                    let target = if ctrl {
+                        prev_word_boundary(&self.input, cur)
+                    } else {
+                        prev_char_boundary(&self.input, cur)
+                    };
+                    if target < cur {
+                        self.input.replace_range(target..cur, "");
+                        self.set_cursor(target);
+                    }
+                }
+            }
+            Key::Delete => {
+                self.recall = None;
+                self.completion = None;
+                self.output_sel = None;
+                self.output_focused = false;
+                if !self.delete_input_selection() {
+                    let cur = self.cursor_pos();
+                    let target = if ctrl {
+                        next_word_boundary(&self.input, cur)
+                    } else {
+                        next_char_boundary(&self.input, cur)
+                    };
+                    if target > cur {
+                        self.input.replace_range(cur..target, "");
+                        self.set_cursor(cur);
+                    }
+                }
+            }
+            Key::ArrowUp | Key::ArrowDown => {
+                self.completion = None;
+                self.anchor = None;
+                self.output_sel = None;
+                self.output_focused = false;
+                let n = self.history.len();
+                if n == 0 {
+                    return None;
+                }
+                self.recall = match (self.recall, *key == Key::ArrowUp) {
+                    (None, true) => Some(0),
+                    (None, false) => None,
+                    (Some(i), true) => Some((i + 1).min(n - 1)),
+                    (Some(0), false) => None,
+                    (Some(i), false) => Some(i - 1),
+                };
+                self.input = self.recall.map(|i| self.history[n - 1 - i].clone()).unwrap_or_default();
+                self.cursor = Some(self.input.len());
+            }
+            Key::PageUp => {
+                let page = (self.visible_lines() / 2).max(1);
+                self.scroll = self.scroll.saturating_add(page).min(self.max_scroll());
+            }
+            Key::PageDown => {
+                let page = (self.visible_lines() / 2).max(1);
+                self.scroll = self.scroll.saturating_sub(page);
+            }
+            _ if !ctrl && !alt_or_super => {
+                if let Some(t) = text.filter(|t| !t.is_empty() && t.chars().all(|ch| !ch.is_control() && ch != '`') && fnv_util::text::encodable(t)) {
+                    self.recall = None;
+                    self.completion = None;
+                    self.output_sel = None;
+                    self.output_focused = false;
+                    self.delete_input_selection();
+                    let room = crate::clipboard::INPUT_MAX.saturating_sub(self.input.chars().count());
+                    let add: String = t.chars().take(room).collect();
+                    if !add.is_empty() {
+                        let cur = self.cursor_pos();
+                        self.input.insert_str(cur, &add);
+                        self.cursor = Some(cur + add.len());
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+struct Completion {
+    start: usize,
+    names: Vec<String>,
+    index: usize,
 }
 
 /// When the console's clock starts: the first line printed (the game's start, near
@@ -267,6 +1313,14 @@ impl Console {
         if self.lines.len() > SCROLLBACK {
             let extra = self.lines.len() - SCROLLBACK;
             self.lines.drain(..extra);
+            if let Some(sel) = &mut self.output_sel {
+                if sel.anchor.line < extra || sel.head.line < extra {
+                    self.output_sel = None;
+                } else {
+                    sel.anchor.line -= extra;
+                    sel.head.line -= extra;
+                }
+            }
         }
         self.scroll = 0;
     }
@@ -425,12 +1479,34 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, String)>, String> {
 
 #[derive(Component)]
 struct ConsoleRoot;
+#[derive(Component)]
+struct ResizeHandle;
+#[derive(Component)]
+struct ScrollbarTrack;
+#[derive(Component)]
+struct ScrollbarThumb;
 /// A text of the console: the scrollback, the line being typed, the selected reference.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Scroll,
     Input,
     Selected,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum InputSpan {
+    Prompt,
+    Before,
+    Selected,
+    Caret,
+    After,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum ScrollSpan {
+    Before,
+    Selected,
+    After,
 }
 
 pub struct ConsolePlugin;
@@ -445,12 +1521,139 @@ impl Plugin for ConsolePlugin {
             Err(_) => Vec::new(),
         };
         app.init_resource::<Console>()
+            .init_resource::<ReadFocusModifiers>()
+            .add_message::<WindowFocused>()
+            .add_message::<WindowEvent>()
             .insert_resource(ConsoleAid(aid))
             .init_resource::<SearchIndex>()
             .init_resource::<RenderToggles>()
             .init_resource::<ShowFirstPerson>()
-            .add_systems(Update, (toggle, typing, search_ready, replies, script_lines, click, draw, outline).chain().in_set(PlaySet::Ui).in_set(ConsoleSet))
+            .add_systems(PreUpdate, capture_tab
+                .after(bevy::input::InputSystems)
+                .after(crate::pad::PlatformInputSystems::Remember)
+                .before(crate::script_input::ScriptInputSet))
+            .add_systems(Update, (toggle, typing, search_ready, replies, script_lines, panel_pointer, click, draw, outline).chain().in_set(PlaySet::Ui).in_set(ConsoleSet))
             .add_systems(OnExit(PlayState::Menu), close_on_exit);
+    }
+}
+
+fn push_focus_reset(
+    resets: &mut Vec<(usize, Option<ModifierState>)>,
+    at: usize,
+    modifiers: Option<ModifierState>,
+) {
+    if let Some(last) = resets.last_mut().filter(|(index, _)| *index == at) {
+        last.1 = modifiers;
+    } else {
+        resets.push((at, modifiers));
+    }
+}
+
+pub(crate) fn capture_tab(
+    mut c: ResMut<Console>,
+    mut keyboard: MessageReader<KeyboardInput>,
+    mut focus: MessageReader<KeyboardFocusLost>,
+    keys: Res<ButtonInput<KeyCode>>,
+    switching: Option<Res<crate::pad::SwitchingInput>>,
+    mut window_events: Option<MessageReader<WindowEvent>>,
+    (mut window_focus, primary, read_modifiers): (
+        MessageReader<WindowFocused>, Query<(), With<PrimaryWindow>>, Res<ReadFocusModifiers>,
+    ),
+) {
+    c.tab_owned = c.open;
+    let focus_lost = !focus.is_empty();
+    focus.clear();
+    c.tab_start_modifiers = c.prev_modifiers;
+    c.tab_focus_resets.clear();
+
+    let mut saw_window_stream = false;
+    let mut kbd_idx = 0usize;
+    if let Some(reader) = window_events.as_mut() {
+        for event in reader.read() {
+            match event {
+                WindowEvent::WindowFocused(event) if primary.contains(event.window) => {
+                    saw_window_stream = true;
+                    // Winit reports modifier groups on Windows. Bevy cannot restore a held
+                    // key from a group with unknown sides, and drops winit's synthetic keydowns.
+                    let restored = if event.focused { (read_modifiers.0)() } else { ModifierState::default() };
+                    c.refocus_modifiers = restored;
+                    push_focus_reset(&mut c.tab_focus_resets, kbd_idx, event.focused.then_some(restored));
+                }
+                WindowEvent::KeyboardFocusLost(_) => {
+                    saw_window_stream = true;
+                    c.refocus_modifiers = ModifierState::default();
+                    push_focus_reset(&mut c.tab_focus_resets, kbd_idx, None);
+                }
+                WindowEvent::KeyboardInput(event) => {
+                    saw_window_stream = true;
+                    if let Some(index) = TAB_MODIFIERS.iter().position(|&modifier| modifier == event.key_code) {
+                        c.refocus_modifiers[index] = false;
+                    }
+                    kbd_idx += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let primary_focus = window_focus.read().filter(|event| primary.contains(event.window)).last();
+    if !saw_window_stream {
+        if let Some(event) = primary_focus {
+            let restored = if event.focused { (read_modifiers.0)() } else { ModifierState::default() };
+            c.refocus_modifiers = restored;
+            push_focus_reset(&mut c.tab_focus_resets, 0, event.focused.then_some(restored));
+        } else if focus_lost {
+            c.refocus_modifiers = ModifierState::default();
+            push_focus_reset(&mut c.tab_focus_resets, 0, None);
+        }
+    }
+
+    let mut end_modifiers = c.tab_focus_resets.last().map(|&(_, reset)| reset.unwrap_or_default());
+    let last_reset_at = c.tab_focus_resets.last().map_or(0, |&(at, _)| at);
+    for (index_in_frame, event) in keyboard.read().enumerate() {
+        let code = event.key_code;
+        let pressed = event.state.is_pressed();
+        if let Some(index) = TAB_MODIFIERS.iter().position(|&modifier| modifier == code) {
+            if !saw_window_stream || index_in_frame >= kbd_idx {
+                c.refocus_modifiers[index] = false;
+            }
+            if index_in_frame >= last_reset_at {
+                if let Some(end) = end_modifiers.as_mut() {
+                    end[index] = pressed;
+                }
+            }
+        }
+        if c.tab_owned && pressed && (code == KeyCode::Tab || event.logical_key == Key::Tab) {
+            if !c.tab_keys.contains(&code) {
+                c.tab_keys.push(code);
+            }
+        } else if !focus_lost && (!pressed || !event.repeat) {
+            // Focus loss can synthesize releases for still-held keys. A subsequent
+            // repeat is the same hold, but a fresh press can follow a release that
+            // happened in another window.
+            c.tab_keys.retain(|&held| held != code);
+        }
+    }
+    if c.tab_owned {
+        let code = KeyCode::Tab;
+        let pressed = switching.as_ref().map_or_else(|| keys.pressed(code), |s| s.physical_key_pressed(code));
+        if pressed && !c.tab_keys.contains(&code) {
+            c.tab_keys.push(code);
+        }
+    }
+    c.prev_modifiers = end_modifiers.unwrap_or_else(|| {
+        std::array::from_fn(|index| {
+            let code = TAB_MODIFIERS[index];
+            c.refocus_modifiers[index]
+                || keys.pressed(code)
+                || switching.as_ref().is_some_and(|s| s.physical_key_pressed(code))
+        })
+    });
+}
+
+impl Console {
+    pub(crate) fn captures_key(&self, key: KeyCode) -> bool {
+        (self.tab_owned && key == KeyCode::Tab) || self.tab_keys.contains(&key)
     }
 }
 
@@ -478,35 +1681,63 @@ fn toggle(
     mut commands: Commands,
     roots: Query<Entity, With<ConsoleRoot>>,
     free_cam: Res<crate::free_cam::FreeCam>,
+    (mut script, mut sim): (Option<ResMut<ScriptState>>, Option<ResMut<SimState>>),
     (tweaks, bindings, mouse): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::bindings::Bindings>>, crate::pad::ActionButtons<MouseButton>),
+    (capture, live_tool): (Option<Res<crate::bindings::KeyboardCapture>>, Option<Res<crate::live_tool::LiveTool>>),
 ) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
-    // The Console binding (Controls > Additional Features), ` unless the player rebinds it.
-    let pressed = crate::bindings::binding_just_pressed(bindings.as_deref(), crate::bindings::Control::Console, |k| keys.just_pressed(k), |m| mouse.just_pressed(m));
+    // The Console binding (Controls > Additional Features), ` unless the player rebinds it;
+    // not while a text field has the keys or a live tool holds the controls
+    // (`crate::live_tool`).
+    let held = capture.is_some_and(|c| c.0) || live_tool.is_some_and(|t| t.holds());
+    let pressed = !held && crate::bindings::binding_just_pressed(bindings.as_deref(), crate::bindings::Control::Console, |k| keys.just_pressed(k), |m| mouse.just_pressed(m));
     let by_aid = aid.0.first().is_some_and(|(t, _)| time.world_secs().is_some_and(|now| *t <= now));
     if !c.open {
         // The free camera's mode 1 holds the world in `Menu` with no menu open (`crate::free_cam`).
         let world = *state.get() == PlayState::Playing || (free_cam.holds_world() && *state.get() == PlayState::Menu);
         let free = world && active.0.is_none() && !loading.active();
         if free && (pressed || by_aid || c.open_asked) {
-            c.open = true;
+            set_console_open(&mut c, true, script.as_deref_mut(), sim.as_deref_mut());
             c.open_asked = false;
             // Already `Menu` under the free camera: no change of state, which would close it.
             NextState::set_if_different(&mut *next, PlayState::Menu);
-            spawn(&mut commands, tweaks.as_ref().is_some_and(|t| t.console_text_shadow));
+            spawn(&mut commands, tweaks.as_ref().is_some_and(|t| t.console_text_shadow), c.panel_height(), c.repl_mode);
             info!("console: open");
         }
         return;
     }
     if pressed || keys.just_pressed(KeyCode::Escape) {
-        close(&mut c, &mut next, &mut commands, &roots);
+        close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), sim.as_deref_mut()));
     }
 }
 
-fn close(c: &mut Console, next: &mut NextState<PlayState>, commands: &mut Commands, roots: &Query<Entity, With<ConsoleRoot>>) {
-    c.open = false;
+fn set_console_open(c: &mut Console, open: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>) {
+    if c.open == open {
+        return;
+    }
+    c.open = open;
+    if !open {
+        c.completion = None;
+        c.runs.clear();
+        c.batches = 0;
+    }
+    let (key, event) = if open { ("itr:onconsoleopen", "ITR:OnConsoleOpen") } else { ("itr:onconsoleclose", "ITR:OnConsoleClose") };
+    if let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)), sim) {
+        crate::script::with_world(rt, sim, |rt| rt.game.dispatch_event(event, Vec::new(), None));
+    }
+}
+
+fn close(c: &mut Console, next: &mut NextState<PlayState>, commands: &mut Commands, roots: &Query<Entity, With<ConsoleRoot>>, (script, sim): (Option<&mut ScriptState>, Option<&mut SimState>)) {
+    set_console_open(c, false, script, sim);
     c.input.clear();
+    c.cursor = None;
+    c.anchor = None;
+    c.output_sel = None;
+    c.output_focused = false;
+    c.drag = None;
+    c.resize_hovered = false;
+    c.click_streak = 0;
     c.recall = None;
     next.set(PlayState::Playing);
     for e in roots {
@@ -525,9 +1756,15 @@ fn script_lines(mut c: ResMut<Console>, mut script: Option<ResMut<crate::script:
     }
 }
 
-fn close_on_exit(mut c: ResMut<Console>, mut commands: Commands, roots: Query<Entity, With<ConsoleRoot>>) {
+fn close_on_exit(mut c: ResMut<Console>, mut commands: Commands, roots: Query<Entity, With<ConsoleRoot>>, mut script: Option<ResMut<ScriptState>>, mut sim: Option<ResMut<SimState>>) {
     if c.open {
-        c.open = false;
+        set_console_open(&mut c, false, script.as_deref_mut(), sim.as_deref_mut());
+        c.anchor = None;
+        c.output_sel = None;
+        c.output_focused = false;
+        c.drag = None;
+        c.resize_hovered = false;
+        c.click_streak = 0;
         info!("console: closed by a change of state");
     }
     for e in &roots {
@@ -542,7 +1779,7 @@ fn typing(
     mut aid: ResMut<ConsoleAid>,
     mut c: ResMut<Console>,
     mut script: Option<ResMut<ScriptState>>,
-    sim: Res<SimState>,
+    mut sim: ResMut<SimState>,
     mut travel: MessageWriter<crate::loading::TravelRequest>,
     mut next: ResMut<NextState<PlayState>>,
     mut commands: Commands,
@@ -553,7 +1790,7 @@ fn typing(
     (pipboy, data, player): (Option<Res<crate::pipboy::data::DataState>>, Option<Res<nvf_assets::GameData>>, Option<Res<crate::player::Player>>),
     (mut view, mut editor): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>),
 ) {
-    let typed: Vec<KeyboardInput> = typed.read().filter(|e| switching.as_ref().is_none_or(|s| s.allows(e))).cloned().collect();
+    let typed: Vec<_> = typed.read().collect();
     if !c.open {
         return;
     }
@@ -561,7 +1798,7 @@ fn typing(
     for l in std::mem::take(&mut save_log.0) {
         c.print(l);
     }
-    let mut submit: Vec<String> = Vec::new();
+    let mut submit = Vec::new();
     let mut wheel_steps = 0i32;
     // A world aid (`crate::pause::WorldAidClock`): with NVF_PLAY_AIDS_FROM_SCRIPTS it
     // waits for the scripts, which most lines need.
@@ -570,7 +1807,7 @@ fn typing(
     // selected its reference when that frame was slow).
     let now = time.world_secs();
     let answering = script.as_deref().is_some_and(|st| !st.console.is_empty() || !st.console_out.is_empty());
-    if !answering && aid.0.first().is_some_and(|(t, _)| now.is_some_and(|now| *t <= now)) {
+    if !answering && c.runs.is_empty() && aid.0.first().is_some_and(|(t, _)| now.is_some_and(|now| *t <= now)) {
         let (t, line) = aid.0.remove(0);
         let late = now.map_or(0.0, |now| now - t);
         if late > 0.1 {
@@ -578,53 +1815,12 @@ fn typing(
         } else {
             info!("test aid NVF_PLAY_TEST_CONSOLE: {line}");
         }
-        submit.push(line);
+        submit.push((line, CommandOrigin::Programmatic));
     }
-    for k in typed.iter().filter(|k| k.state.is_pressed()) {
-        // The key that opens and closes the console types nothing.
-        if k.key_code == KeyCode::Backquote {
-            continue;
-        }
-        // Ctrl+V pastes the clipboard's text, one edit (clipboard.rs).
-        if k.key_code == KeyCode::KeyV && keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) {
-            if let Some(clip) = crate::clipboard::read_text() {
-                c.recall = None;
-                crate::clipboard::paste_into(&mut c.input, &clip);
-            }
-            continue;
-        }
-        match &k.logical_key {
-            Key::Enter => submit.push(std::mem::take(&mut c.input)),
-            Key::Backspace => {
-                c.input.pop();
-            }
-            Key::ArrowUp | Key::ArrowDown => {
-                let n = c.history.len();
-                if n == 0 {
-                    continue;
-                }
-                let up = k.logical_key == Key::ArrowUp;
-                c.recall = match (c.recall, up) {
-                    (None, true) => Some(0),
-                    (None, false) => None,
-                    (Some(i), true) => Some((i + 1).min(n - 1)),
-                    (Some(0), false) => None,
-                    (Some(i), false) => Some(i - 1),
-                };
-                c.input = c.recall.map(|i| c.history[n - 1 - i].clone()).unwrap_or_default();
-            }
-            Key::PageUp => c.scroll = (c.scroll + SHOWN / 2).min(c.lines.len().saturating_sub(SHOWN)),
-            Key::PageDown => c.scroll = c.scroll.saturating_sub(SHOWN / 2),
-            _ => {
-                if let Some(t) = k.text.as_deref().filter(|t| !t.is_empty() && t.chars().all(|ch| !ch.is_control() && ch != '`') && fnv_util::text::encodable(t)) {
-                    c.input.push_str(t);
-                }
-            }
-        }
-    }
+    let table = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.data.table);
+    c.type_keys(&typed, switching.as_deref(), &keys, table, &mut submit);
     // Each line once in the history, then its statements one by one.
-    let mut runs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    for line in submit {
+    for (line, origin) in submit {
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
@@ -640,11 +1836,16 @@ fn typing(
         if parts.len() > 1 {
             info!("console: {} statements on the line", parts.len());
         }
-        runs.extend(parts);
+        c.runs.extend(parts.into_iter().map(|part| (part, origin)));
     }
-    let mut batches = 0;
-    while let Some(line) = runs.pop_front() {
-        c.print(format!("> {line}"));
+    // A script reply can change the selected reference, close the console, or print
+    // to it. Let the script frame and replies finish before starting the next line.
+    if answering {
+        return;
+    }
+    while let Some((line, origin)) = c.runs.pop_front() {
+        let prompt = c.prompt_text();
+        c.print(format!("{prompt}{line}"));
         let (head, rest) = line.split_once(char::is_whitespace).map_or((line.as_str(), ""), |(h, r)| (h, r.trim()));
         let lower = head.to_ascii_lowercase();
         if lower != "rbat" {
@@ -658,8 +1859,48 @@ fn typing(
             _ => None,
         };
         let name = if rest.is_empty() { "home".to_string() } else { rest.to_ascii_lowercase() };
+        // Script-frame lines dispatch in run_call, immediately before execution.
+        // Dispatch here only for the words handled by the overlay itself.
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut())
+            .filter(|rt| origin.submitted() && rt.game.handled("itr:onconsolecommand") && overlay_command(&lower, c.homes_on))
+        {
+            crate::script::with_world(rt, &mut sim, |rt| {
+                fnv_game::functions::console::itr_console_command(&mut rt.game, &line, c.selected.map(FormId), false);
+            });
+        }
         match lower.as_str() {
-            "cls" | "clear" | "clr" => c.lines.clear(),
+            "cls" | "clear" | "clr" => {
+                c.lines.clear();
+                c.output_sel = None;
+                c.scroll = 0;
+            }
+            // Toggleable OBScript REPL mode and session variable inspection/reset [design].
+            "repl" => match rest.to_ascii_lowercase().as_str() {
+                "" | "toggle" => c.toggle_repl_mode(),
+                "on" => c.set_repl_mode(true),
+                "off" => c.set_repl_mode(false),
+                "vars" | "list" => match script.as_deref().and_then(|s| s.rt.as_ref()) {
+                    None => c.print("repl vars: scripts are not running"),
+                    Some(rt) => {
+                        let vars = rt.game.console_repl_vars();
+                        if vars.is_empty() {
+                            c.print("No REPL variables set");
+                        } else {
+                            for entry in vars {
+                                c.print(entry);
+                            }
+                        }
+                    }
+                },
+                "reset" | "clear" => match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                    None => c.print("repl reset: scripts are not running"),
+                    Some(rt) => {
+                        let n = rt.game.reset_console_repl();
+                        c.print(format!("Cleared {n} REPL variable(s)"));
+                    }
+                },
+                _ => c.print("repl [on|off|vars|reset]: toggle OBScript REPL mode (or Ctrl+Space), list, or reset session variables"),
+            },
             // Joint progression's debug words (`fnv_game::coop_joint`, coop-shared-progress.md §3.2).
             "coop.presence" | "coop.ledger" => match script.as_deref().and_then(|s| s.rt.as_ref()) {
                 None => c.print(format!("{head}: scripts are not running")),
@@ -745,6 +1986,7 @@ fn typing(
                 if terms.is_empty() {
                     c.print("A line is a script function, declaration, or expression: [reference.]Function argument ..., int x = 5, player.GetAV Health + 10");
                     c.print("eval <script expression>: print a number, form, quoted string, or array preview (bare expressions print results directly too)");
+                    c.print("repl [on|off|vars|reset] (or Ctrl+Space): toggle OBScript REPL mode (REPL> prompt), list, or reset persistent session variables");
                     c.print("help <text>: records and functions whose name or Editor ID contains it (not case sensitive); \"two words\" for a phrase, several words must all match");
                     c.print("prid <ref>, coc <cell>, cow <world> <x> <y>, coe <x> <y>, tgm, cls, save <name>, load [name], saves, set <var> to <value>, editor (editor mode on/off), editor select|move|turn|place|delete|undo, editor save <Name.esp>, editor why [topic] (why the selected actor says what it says). Click something to select it; calls without a reference run on it.");
                     c.print("Quests and info: sq, sqt, movetoqt [n], sqs <quest>, sqv <quest>, sv, caqs, inv, getavinfo <av>, setgs <setting> <value>, cam, qqq, advlevel (level up), poker [casino] (a poker table)");
@@ -767,7 +2009,7 @@ fn typing(
                 }
             }
             "close" => {
-                close(&mut c, &mut next, &mut commands, &roots);
+                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
                 return;
             }
             // `editor save [<name>]`: the moved references into a plugin (the target when
@@ -800,21 +2042,17 @@ fn typing(
             "editor" => {
                 editor.asked = true;
                 c.print(if editor.on { "Leaving editor mode" } else { "Editor mode: type editor in the console again to leave" });
-                close(&mut c, &mut next, &mut commands, &roots);
+                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
                 return;
             }
             // `bat <file>`: the file's lines run next, in order, as if typed.
             "bat" => {
-                batches += 1;
-                let found = if batches > MAX_BATCHES { Err(format!("bat: more than {MAX_BATCHES} batch files on one line")) } else { batch_lines(rest, &batch_roots(data.as_deref())) };
+                c.batches += 1;
+                let found = if c.batches > MAX_BATCHES { Err(format!("bat: more than {MAX_BATCHES} batch files on one line")) } else { batch_lines(rest, &batch_roots(data.as_deref())) };
                 match found {
                     Ok((path, lines)) => {
                         c.print(format!("Running {} ({} lines)", path.display(), lines.len()));
-                        for l in lines.iter().rev() {
-                            for st in statements(l).into_iter().rev() {
-                                runs.push_front(st);
-                            }
-                        }
+                        prepend_batch(&mut c.runs, &lines, origin);
                     }
                     Err(e) => c.print(e),
                 }
@@ -880,7 +2118,7 @@ fn typing(
                 Some(casino) => {
                     c.print(format!("Opening the poker table at {}", casino.title()));
                     poker.write(crate::poker::OpenPoker { casino, table: None });
-                    close(&mut c, &mut next, &mut commands, &roots);
+                    close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
                     return;
                 }
                 None => c.print("poker [t|g|u|l|b]: The Tops, Gomorrah, Ultra-Luxe, Lucky 38 or a plain deck"),
@@ -912,17 +2150,45 @@ fn typing(
             _ => match script.as_deref_mut() {
                 Some(st) if st.rt.is_some() => {
                     let active_quest = pipboy.as_ref().and_then(|p| p.active_quest(st.rt.as_ref().map(|rt| &rt.game)));
-                    st.console.push(ConsoleCall { line, selected: c.selected, active_quest });
+                    st.console.push(ConsoleCall { line, selected: c.selected, active_quest, origin, repl_mode: c.repl_mode });
+                    break;
                 }
                 _ => c.print("Scripts are not running: only cls, tgm and coc work"),
             },
         }
+    }
+    if c.runs.is_empty() {
+        c.batches = 0;
     }
     // Clicks asked by the aid go to [`click`] through the console's queue.
     if !clicks.is_empty() || wheel_steps != 0 {
         commands.insert_resource(AidClicks(std::mem::take(&mut *clicks), wheel_steps));
     }
 }
+
+fn overlay_command(word: &str, homes_on: bool) -> bool {
+    match word {
+        "sethome" | "delhome" | "home" | "back" => homes_on,
+        "cls" | "clear" | "clr" | "repl" | "coop.presence" | "coop.ledger" | "rbat" | "setconsoleouputfile"
+        | "scof" | "help" | "close" | "editor" | "bat" | "save" | "load" | "saves" | "tcg"
+        | "togglecollisiongeometry" | "click" | "wheel" | "poker" | "coc" | "cow" | "centeronworld"
+        | "coe" | "centeronexterior" => true,
+        _ => false,
+    }
+}
+
+fn prepend_batch(runs: &mut VecDeque<(String, CommandOrigin)>, lines: &[String], caller: CommandOrigin) {
+    let origin = if caller.submitted() { CommandOrigin::Batch } else { CommandOrigin::Programmatic };
+    for line in lines.iter().rev() {
+        for statement in statements(line).into_iter().rev() {
+            runs.push_front((statement, origin));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "console/itr_console_tests.rs"]
+mod itr_console_tests;
 
 /// Clicks the test aid asked for, as window fractions, and wheel steps (up positive).
 #[derive(Resource)]
@@ -933,7 +2199,7 @@ struct AidClicks(Vec<Vec2>, i32);
 fn replies(
     mut c: ResMut<Console>,
     script: Option<ResMut<ScriptState>>,
-    sim: Res<SimState>,
+    mut sim: ResMut<SimState>,
     play: Res<PlayWorld>,
     (mut travel, mut saves, mut loads, save_cfg, mut exit): (
         MessageWriter<crate::loading::TravelRequest>,
@@ -1006,7 +2272,7 @@ fn replies(
                 // typed into its console].
                 ConsoleRequest::CloseMenus => {
                     if c.open {
-                        close(&mut c, &mut next, &mut commands, &roots);
+                        close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim)));
                     }
                 }
                 ConsoleRequest::Save(name) => match fnv_save::check_manual_name(&name) {
@@ -1029,7 +2295,7 @@ fn replies(
                     Some(p) => {
                         p.0 = Some(level);
                         if c.open {
-                            close(&mut c, &mut next, &mut commands, &roots);
+                            close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim)));
                         }
                     }
                     None => c.print("No lockpicking in this run"),
@@ -1234,6 +2500,192 @@ pub fn parse_form_id(s: &str) -> Option<FormId> {
     (!h.is_empty() && h.len() <= 8 && h.chars().all(|c| c.is_ascii_hexdigit())).then(|| u32::from_str_radix(h, 16).ok().map(FormId)).flatten()
 }
 
+fn input_metrics(prompt: &str, layout: Option<&TextLayoutInfo>, inv_scale: f32) -> (f32, f32) {
+    if let Some(run) = layout.and_then(|l| l.run_geometry.iter().find(|r| r.section_index == 1)) {
+        let chars = prompt.chars().count().max(1) as f32;
+        let char_w = (run.bounds.width() / chars).max(1.0);
+        return (run.bounds.max.x, char_w);
+    }
+    let scale = if inv_scale > 0.0 { 1.0 / inv_scale } else { 1.0 };
+    let char_w = (INPUT_FONT_PX * 0.6 * scale).max(1.0);
+    (prompt.chars().count() as f32 * char_w, char_w)
+}
+
+fn input_byte_at_x(local_x_phys: f32, prompt: &str, input: &str, layout: Option<&TextLayoutInfo>, inv_scale: f32) -> usize {
+    if input.is_empty() {
+        return 0;
+    }
+    let (prompt_w, char_w) = input_metrics(prompt, layout, inv_scale);
+    if local_x_phys <= prompt_w {
+        return 0;
+    }
+    let col = ((local_x_phys - prompt_w) / char_w).round().max(0.0) as usize;
+    byte_index_for_char_col(input, col)
+}
+
+fn output_pos_at_xy(
+    local_phys: Vec2,
+    lines: &[String],
+    visible: std::ops::Range<usize>,
+    layout: Option<&TextLayoutInfo>,
+    scroll_char_w: f32,
+    inv_scale: f32,
+) -> Option<OutputPos> {
+    if visible.is_empty() {
+        return None;
+    }
+    let scale = if inv_scale > 0.0 { 1.0 / inv_scale } else { 1.0 };
+    let line_h = layout
+        .and_then(|l| l.run_geometry.first().map(|r| r.bounds.height()))
+        .filter(|&h| h > 1.0)
+        .unwrap_or(SCROLL_FONT_PX * 1.25 * scale);
+    let row = if local_phys.y <= 0.0 {
+        0
+    } else {
+        (local_phys.y / line_h).floor() as usize
+    }
+    .min(visible.len() - 1);
+    let line_idx = visible.start + row;
+    let col_chars = (local_phys.x.max(0.0) / scroll_char_w.max(1.0)).round() as usize;
+    let col = byte_index_for_char_col(&lines[line_idx], col_chars);
+    Some(OutputPos { line: line_idx, col })
+}
+
+fn local_in_node(cursor_phys: Vec2, node: &ComputedNode, tf: &UiGlobalTransform) -> Vec2 {
+    let top_left = tf.translation - node.size() * 0.5;
+    cursor_phys - top_left
+}
+
+/// Resize handle colors (idle vs hovered/dragging) [design].
+const RESIZE_IDLE_BG: Color = Color::srgba(1.0, 1.0, 1.0, 0.14);
+const RESIZE_ACTIVE_BG: Color = Color::srgba(0.55, 0.85, 1.0, 0.55);
+
+/// Mouse click, double-click, triple-click, drag selection, top-edge resize, and
+/// scrollbar drag inside the console panel [design]. Runs before [`click`] so panel
+/// interactions never fall through to 3D world picking.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn panel_pointer(
+    mouse: crate::pad::ActionButtons<MouseButton>,
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time<Real>>,
+    mut c: ResMut<Console>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    parts: Query<(&Part, &ComputedNode, &UiGlobalTransform, Option<&TextLayoutInfo>)>,
+    resize_bar: Query<(&ComputedNode, &UiGlobalTransform), (With<ResizeHandle>, Without<Part>, Without<ScrollbarTrack>)>,
+    scrollbar: Query<(&ComputedNode, &UiGlobalTransform), (With<ScrollbarTrack>, Without<Part>, Without<ResizeHandle>)>,
+) {
+    if !c.open {
+        return;
+    }
+    let Ok(window) = windows.single() else { return };
+    let cursor_phys = window.physical_cursor_position();
+    let over_resize = cursor_phys.is_some_and(|p| resize_bar.iter().any(|(n, tf)| n.contains_point(*tf, p)));
+    c.resize_hovered = over_resize || matches!(c.drag, Some(DragTarget::Resize { .. }));
+
+    let mouse = mouse.snapshot();
+    if !mouse.pressed(MouseButton::Left) && !mouse.just_pressed(MouseButton::Left) {
+        if c.drag.is_some() {
+            c.end_drag();
+        }
+        return;
+    }
+    let Some(cursor_phys) = cursor_phys else { return };
+    let pos_logical = window.cursor_position().unwrap_or(cursor_phys / window.scale_factor().max(1.0));
+
+    let mut input_node = None;
+    let mut scroll_node = None;
+    for (part, node, tf, layout) in &parts {
+        match part {
+            Part::Input => input_node = Some((node, tf, layout)),
+            Part::Scroll => scroll_node = Some((node, tf, layout)),
+            Part::Selected => {}
+        }
+    }
+    let prompt = c.prompt_text();
+    let scroll_char_w = input_node
+        .map(|(n, _, l)| {
+            let (_, cw) = input_metrics(prompt, l, n.inverse_scale_factor());
+            cw * (SCROLL_FONT_PX / INPUT_FONT_PX)
+        })
+        .unwrap_or_else(|| {
+            let scale = window.scale_factor().max(1.0);
+            (SCROLL_FONT_PX * 0.6 * scale).max(1.0)
+        });
+
+    if mouse.just_pressed(MouseButton::Left) {
+        if over_resize {
+            c.drag = Some(DragTarget::resize(pos_logical.y, c.panel_height()));
+            return;
+        }
+        if let Some((node, tf)) = scrollbar.iter().find(|(n, tf)| n.contains_point(**tf, cursor_phys)) {
+            let local = local_in_node(cursor_phys, node, tf);
+            let frac = local.y / node.size().y.max(1.0);
+            c.scroll_to_track_fraction(frac);
+            c.drag = Some(DragTarget::Scrollbar);
+            return;
+        }
+
+        let now = time.elapsed_secs_f64();
+        let same_spot = (pos_logical - c.last_click_pos).length() <= MULTI_CLICK_PX;
+        let in_window = now - c.last_click_secs <= MULTI_CLICK_SECS;
+        c.click_streak = if in_window && same_spot { (c.click_streak % 3) + 1 } else { 1 };
+        c.last_click_secs = now;
+        c.last_click_pos = pos_logical;
+        let streak = c.click_streak;
+        let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+
+        if let Some((node, tf, layout)) = input_node.filter(|(n, tf, _)| n.contains_point(**tf, cursor_phys)) {
+            let local = local_in_node(cursor_phys, node, tf);
+            let offset = input_byte_at_x(local.x, prompt, &c.input, layout, node.inverse_scale_factor());
+            c.select_input_click(offset, streak, shift);
+            return;
+        }
+        if let Some((node, tf, layout)) = scroll_node.filter(|(n, tf, _)| n.contains_point(**tf, cursor_phys)) {
+            let local = local_in_node(cursor_phys, node, tf);
+            let vis = c.visible_range();
+            if let Some(pos) = output_pos_at_xy(local, &c.lines, vis, layout, scroll_char_w, node.inverse_scale_factor()) {
+                c.select_output_click(pos, streak, shift);
+            } else {
+                c.output_sel = None;
+                c.output_focused = true;
+            }
+        }
+    } else if mouse.pressed(MouseButton::Left) {
+        match c.drag {
+            Some(DragTarget::Resize { start_y_bits, start_height_bits }) => {
+                let start_y = f32::from_bits(start_y_bits);
+                let start_height = f32::from_bits(start_height_bits);
+                let desired = start_height + (start_y - pos_logical.y);
+                c.set_panel_height(desired, window.height());
+            }
+            Some(DragTarget::Scrollbar) => {
+                if let Some((node, tf)) = scrollbar.iter().next() {
+                    let local = local_in_node(cursor_phys, node, tf);
+                    let frac = local.y / node.size().y.max(1.0);
+                    c.scroll_to_track_fraction(frac);
+                }
+            }
+            Some(DragTarget::Input) => {
+                if let Some((node, tf, layout)) = input_node {
+                    let local = local_in_node(cursor_phys, node, tf);
+                    let offset = input_byte_at_x(local.x, prompt, &c.input, layout, node.inverse_scale_factor());
+                    c.drag_input_to(offset);
+                }
+            }
+            Some(DragTarget::Output) => {
+                if let Some((node, tf, layout)) = scroll_node {
+                    let local = local_in_node(cursor_phys, node, tf);
+                    let vis = c.visible_range();
+                    if let Some(pos) = output_pos_at_xy(local, &c.lines, vis, layout, scroll_char_w, node.inverse_scale_factor()) {
+                        c.drag_output_to(pos);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 /// A click in the world picks what is under the pointer.
 #[allow(clippy::too_many_arguments)]
 fn click(
@@ -1248,25 +2700,26 @@ fn click(
     sim: Res<SimState>,
     play: Res<PlayWorld>,
     mut script: Option<ResMut<ScriptState>>,
-    panel: Query<&PointerState, With<ConsoleRoot>>,
+    panel: Query<(&PointerState, &ComputedNode, &UiGlobalTransform), With<ConsoleRoot>>,
     free_cam: Res<crate::free_cam::FreeCam>,
     (mut wheel, mut wheel_px): (MessageReader<MouseWheel>, Local<f32>),
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    place: crate::activate::PickPlace,
 ) {
     let mouse = mouse.snapshot();
     // The player's tweak: a click never picks the player [design: docs/design/tweaks.md].
     let skip_player = tweaks.is_some_and(|t| t.console_skips_player);
     let pickable = move |id: u32| !(skip_player && id == FormId::PLAYER_REF.0);
     // Read every frame so a turn made while the console is shut does not count later.
-    let mut steps = 0i32;
+    let mut user_wheel = 0i32;
     for w in wheel.read() {
         match w.unit {
-            MouseScrollUnit::Line => steps += w.y.round() as i32,
+            MouseScrollUnit::Line => user_wheel += w.y.round() as i32,
             MouseScrollUnit::Pixel => {
                 *wheel_px += w.y;
                 let n = (*wheel_px / WHEEL_PX).trunc();
                 *wheel_px -= n * WHEEL_PX;
-                steps += n as i32;
+                user_wheel += n as i32;
             }
         }
     }
@@ -1274,11 +2727,21 @@ fn click(
         return;
     }
     let Ok(window) = windows.single() else { return };
-    // A click on the console's own panel is not a pick, nor is the wheel turned over it.
-    let over_panel = panel.iter().any(|i| *i != PointerState::None);
-    if over_panel {
-        steps = 0;
-    }
+    // A click on the console's own panel (or an active console drag) is never a 3D pick.
+    // Over the panel, mouse wheel scrolls the console buffer; above it, wheel steps 3D refs.
+    let cursor_phys = window.physical_cursor_position();
+    let over_panel = c.drag.is_some()
+        || panel.iter().any(|(ps, node, tf)| {
+            *ps != PointerState::None || cursor_phys.is_some_and(|p| node.contains_point(*tf, p))
+        });
+    let mut steps = if over_panel {
+        if user_wheel != 0 {
+            c.scroll_by_wheel(user_wheel);
+        }
+        0
+    } else {
+        user_wheel
+    };
     let mut at: Vec<Vec2> = Vec::new();
     if let Some(a) = aid {
         at.extend(a.0.iter().map(|f| Vec2::new(f.x * window.width(), f.y * window.height())));
@@ -1308,7 +2771,7 @@ fn click(
         let g = space::to_game(o);
         info!("console: the ray from the free camera at ({:.0}, {:.0}, {:.0})", g[0], g[1], g[2]);
     }
-    let Under { hits, bounds, choice, .. } = pick_under(o, d, CLICK_REACH, phys.map(|p| p.into_inner()), &visuals, pickable);
+    let Under { hits, bounds, choice, .. } = pick_under(o, d, CLICK_REACH, phys.map(|p| p.into_inner()), &visuals, pickable, place.get(&sim));
     match choice {
         // Clicking the selected reference again unselects it.
         Some(p) if c.selected == Some(p.form_id) => {
@@ -1348,8 +2811,10 @@ pub struct Under {
 
 /// The reference a ray from `o` along `d` (Bevy space) picks within `reach` game units:
 /// the first collision hit, else the render bounds it enters, as the console's click and
-/// the crosshair pick.
-pub fn pick_under(o: Vec3, d: Vec3, reach: f32, phys: Option<&mut PhysState>, visuals: &crate::PickVisuals, pickable: impl Fn(u32) -> bool + Copy) -> Under {
+/// the crosshair pick. With `place` (a seamless door holds a second place live,
+/// [`crate::activate::PickPlace`]) only the current place's render bounds count, as for
+/// the crosshair; the collision hits are the current place's physics world's alone.
+pub fn pick_under(o: Vec3, d: Vec3, reach: f32, phys: Option<&mut PhysState>, visuals: &crate::PickVisuals, pickable: impl Fn(u32) -> bool + Copy, place: Option<crate::activate::InPlace>) -> Under {
     let (eye, dir) = (space::to_game(o), {
         let p = space::to_game(o + d);
         let e = space::to_game(o);
@@ -1376,7 +2841,7 @@ pub fn pick_under(o: Vec3, d: Vec3, reach: f32, phys: Option<&mut PhysState>, vi
     let hit = hits.iter().find(|(f, _)| f.is_none_or(pickable)).map(|&(form_id, distance)| RayHit { form_id, distance });
     let bounds: Vec<(u32, f32)> = visuals
         .iter()
-        .filter(|(_, _, _, v)| v.get())
+        .filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0)))
         .filter_map(|(r, aabb, gt, _)| {
             let t = gt.affine();
             let (ce, he) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
@@ -1422,64 +2887,258 @@ fn step_along(along: &[u32], current: u32, by: i32) -> Option<u32> {
     Some(along[(i as i64 + by as i64).rem_euclid(n) as usize])
 }
 
-fn console_root_node(soft_keyboard: bool) -> Node {
+fn console_root_node(soft_keyboard: bool, panel_height_px: f32) -> Node {
     let mut node = Node {
         position_type: PositionType::Absolute,
         left: Val::Px(0.0),
         width: Val::Percent(100.0),
         flex_direction: FlexDirection::Column,
-        padding: UiRect::all(Val::Px(8.0)),
+        padding: UiRect {
+            top: Val::Px(0.0),
+            left: Val::Px(8.0),
+            right: Val::Px(8.0),
+            bottom: Val::Px(8.0),
+        },
         row_gap: Val::Px(4.0),
+        overflow: Overflow::clip(),
         ..default()
     };
     if soft_keyboard {
         // Keep the console input clear of the bottom ~50% on-screen keyboard on Android.
         node.top = Val::Percent(4.0);
         node.max_height = Val::Percent(42.0);
-        node.overflow = Overflow::clip();
     } else {
         node.bottom = Val::Px(0.0);
+        node.height = Val::Px(panel_height_px);
     }
     node
 }
 
-fn spawn(commands: &mut Commands, shadow: bool) {
+fn spawn(commands: &mut Commands, shadow: bool, panel_height_px: f32, repl_mode: bool) {
     let font = |size: f32| TextFont { font_size: FontSize::Px(size), ..default() };
     // The player's tweak: the scrollback a darker green over a faint shadow [design: docs/design/tweaks.md].
     let green = if shadow { Color::srgb(0.6, 0.85, 0.6) } else { Color::srgb(0.75, 1.0, 0.75) };
     let shade = TextShadow { offset: Vec2::splat(1.5), color: Color::srgba(0.0, 0.0, 0.0, if shadow { 0.8 } else { 0.0 }) };
+    let fixed_row = || Node { width: Val::Percent(100.0), flex_shrink: 0.0, ..default() };
+    let initial_prompt = if repl_mode { REPL_PROMPT_TEXT } else { PROMPT_TEXT };
+    let initial_prompt_color = if repl_mode { REPL_PROMPT_COLOR } else { DEFAULT_PROMPT_COLOR };
     commands.spawn((
         ConsoleRoot,
         PointerState::None,
-        console_root_node(cfg!(target_os = "android")),
+        console_root_node(cfg!(target_os = "android"), panel_height_px),
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.72)),
         GlobalZIndex(120),
         children![
+            // Top-edge drag handle to resize the console panel smoothly.
+            (
+                ResizeHandle,
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Px(RESIZE_HANDLE_PX),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(RESIZE_IDLE_BG),
+            ),
             // The details of the selected reference, over the scrollback.
-            (Part::Selected, Text::new(""), font(15.0), TextColor(Color::srgb(1.0, 0.95, 0.6))),
-            (Part::Scroll, Text::new(""), font(14.0), TextColor(green), shade),
-            (Part::Input, Text::new("> "), font(16.0), TextColor(Color::WHITE)),
+            (Part::Selected, fixed_row(), Text::new(""), font(15.0), TextColor(Color::srgb(1.0, 0.95, 0.6))),
+            // Scrollback buffer alongside its right-edge scroll indicator / scrollbar.
+            (
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_grow: 1.0,
+                    min_height: Val::Px(0.0),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(6.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                children![
+                    (
+                        Part::Scroll,
+                        Node {
+                            flex_grow: 1.0,
+                            flex_shrink: 1.0,
+                            min_width: Val::Px(0.0),
+                            ..default()
+                        },
+                        Text::new(""),
+                        font(SCROLL_FONT_PX),
+                        TextColor(green),
+                        shade,
+                        children![
+                            (ScrollSpan::Before, TextSpan::new(""), font(SCROLL_FONT_PX), TextColor(green), shade),
+                            (ScrollSpan::Selected, TextSpan::new(""), font(SCROLL_FONT_PX), TextColor(SEL_FG), TextBackgroundColor(SEL_BG)),
+                            (ScrollSpan::After, TextSpan::new(""), font(SCROLL_FONT_PX), TextColor(green), shade),
+                        ],
+                    ),
+                    (
+                        ScrollbarTrack,
+                        Node {
+                            width: Val::Px(8.0),
+                            height: Val::Percent(100.0),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.08)),
+                        children![(
+                            ScrollbarThumb,
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: Val::Px(0.0),
+                                width: Val::Percent(100.0),
+                                top: Val::Percent(0.0),
+                                height: Val::Percent(100.0),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.75, 0.9, 0.75, 0.45)),
+                            Visibility::Hidden,
+                        )],
+                    ),
+                ],
+            ),
+            (
+                Part::Input,
+                fixed_row(),
+                Text::new(""),
+                font(INPUT_FONT_PX),
+                TextColor(Color::WHITE),
+                children![
+                    (InputSpan::Prompt, TextSpan::new(initial_prompt), font(INPUT_FONT_PX), TextColor(initial_prompt_color)),
+                    (InputSpan::Before, TextSpan::new(""), font(INPUT_FONT_PX), TextColor(Color::WHITE)),
+                    (InputSpan::Selected, TextSpan::new(""), font(INPUT_FONT_PX), TextColor(SEL_FG), TextBackgroundColor(SEL_BG)),
+                    (InputSpan::Caret, TextSpan::new("|"), font(INPUT_FONT_PX), TextColor(Color::WHITE)),
+                    (InputSpan::After, TextSpan::new(""), font(INPUT_FONT_PX), TextColor(Color::WHITE)),
+                ],
+            ),
         ],
     ));
 }
 
-fn draw(c: Res<Console>, mut texts: Query<(&Part, &mut Text)>, time: Res<Time<Real>>) {
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn draw(
+    c: Res<Console>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut roots: Query<&mut Node, (With<ConsoleRoot>, Without<ScrollbarThumb>)>,
+    mut resize_bars: Query<&mut BackgroundColor, With<ResizeHandle>>,
+    mut thumbs: Query<(&mut Node, &mut Visibility), (With<ScrollbarThumb>, Without<ConsoleRoot>)>,
+    mut selected_texts: Query<(&Part, &mut Text)>,
+    mut input_spans: Query<(&InputSpan, &mut TextSpan, &mut TextColor), Without<ScrollSpan>>,
+    mut scroll_spans: Query<(&ScrollSpan, &mut TextSpan), Without<InputSpan>>,
+    time: Res<Time<Real>>,
+) {
     if !c.open {
         return;
     }
-    let end = c.lines.len().saturating_sub(c.scroll);
-    let start = end.saturating_sub(SHOWN);
-    let caret = if time.elapsed_secs().fract() < 0.5 { "_" } else { " " };
-    for (part, mut t) in &mut texts {
-        let want = match part {
-            Part::Scroll => c.lines[start..end].join("
-"),
-            Part::Input => format!("> {}{caret}", c.input),
-            Part::Selected if c.selected.is_some() => c.selected_text.clone(),
-            Part::Selected => "Click something to select it".to_string(),
+    if !cfg!(target_os = "android") {
+        let mut h = c.panel_height();
+        if let Ok(w) = windows.single() {
+            if w.height().is_finite() {
+                let max_h = (w.height() * PANEL_MAX_FRAC).max(PANEL_MIN_PX);
+                h = h.clamp(PANEL_MIN_PX, max_h);
+            }
+        }
+        for mut node in &mut roots {
+            let want = Val::Px(h);
+            if node.height != want {
+                node.height = want;
+            }
+        }
+    }
+    let handle_color = if c.resize_hovered { RESIZE_ACTIVE_BG } else { RESIZE_IDLE_BG };
+    for mut bg in &mut resize_bars {
+        if bg.0 != handle_color {
+            bg.0 = handle_color;
+        }
+    }
+    let geom = scrollbar_geometry(c.lines.len(), c.visible_lines(), c.scroll);
+    for (mut node, mut vis) in &mut thumbs {
+        match geom {
+            Some((top_pct, height_pct)) => {
+                if *vis != Visibility::Inherited {
+                    *vis = Visibility::Inherited;
+                }
+                let want_top = Val::Percent(top_pct);
+                let want_h = Val::Percent(height_pct);
+                if node.top != want_top {
+                    node.top = want_top;
+                }
+                if node.height != want_h {
+                    node.height = want_h;
+                }
+            }
+            None => {
+                if *vis != Visibility::Hidden {
+                    *vis = Visibility::Hidden;
+                }
+            }
+        }
+    }
+
+    let blink_on = time.elapsed_secs().fract() < 0.5;
+    for (part, mut t) in &mut selected_texts {
+        if *part == Part::Selected {
+            let want = if c.selected.is_some() {
+                c.selected_text.as_str()
+            } else {
+                "Click something to select it"
+            };
+            if t.0 != want {
+                t.0 = want.to_string();
+            }
+        }
+    }
+
+    let (scroll_before, scroll_sel, scroll_after) = c.scroll_display_parts();
+    for (span, mut t) in &mut scroll_spans {
+        let want = match span {
+            ScrollSpan::Before => scroll_before.as_str(),
+            ScrollSpan::Selected => scroll_sel.as_str(),
+            ScrollSpan::After => scroll_after.as_str(),
         };
         if t.0 != want {
-            t.0 = want;
+            t.0 = want.to_string();
+        }
+    }
+
+    let prompt = c.prompt_text();
+    let prompt_color = if c.repl_mode { REPL_PROMPT_COLOR } else { DEFAULT_PROMPT_COLOR };
+    let (in_before, in_sel, in_after, show_caret) = c.input_display_parts();
+    for (span, mut t, mut color) in &mut input_spans {
+        match span {
+            InputSpan::Prompt => {
+                if t.0 != prompt {
+                    t.0 = prompt.to_string();
+                }
+                if color.0 != prompt_color {
+                    color.0 = prompt_color;
+                }
+            }
+            InputSpan::Before => {
+                if t.0 != in_before {
+                    t.0 = in_before.to_string();
+                }
+            }
+            InputSpan::Selected => {
+                if t.0 != in_sel {
+                    t.0 = in_sel.to_string();
+                }
+            }
+            InputSpan::Caret => {
+                let want = if show_caret { "|" } else { "" };
+                if t.0 != want {
+                    t.0 = want.to_string();
+                }
+                let want_color = Color::srgba(1.0, 1.0, 1.0, if blink_on { 1.0 } else { 0.0 });
+                if color.0 != want_color {
+                    color.0 = want_color;
+                }
+            }
+            InputSpan::After => {
+                if t.0 != in_after {
+                    t.0 = in_after.to_string();
+                }
+            }
         }
     }
 }
@@ -1625,6 +3284,9 @@ fn form(rt: &Runtime, s: &str) -> Result<FormId, String> {
 
 /// Run one console line in the script frame.
 pub(crate) fn run_call(rt: &mut Runtime, call: &ConsoleCall) -> ConsoleReply {
+    if call.origin.submitted() {
+        fnv_game::functions::console::itr_console_command(&mut rt.game, &call.line, call.selected.map(FormId), true);
+    }
     match run_line(rt, call) {
         Ok(r) => r,
         Err(e) => ConsoleReply { lines: vec![e], ..Default::default() },
@@ -1668,6 +3330,11 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
             || rt.game.has_console_local(&func))
     {
         return compiled(&mut rt.game, call, selected);
+    }
+    if on_name.is_none() {
+        if let Some(lines) = crate::codemods::console_command(rt, &func, args) {
+            return Ok(ConsoleReply { lines, ..Default::default() });
+        }
     }
     if let Some(n) = &on_name {
         if rt.game.has_console_local(n) {
@@ -1733,18 +3400,37 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
     // `Game::call_function` as every function does.
     let console_fn = fnv_game::functions::console::lookup_word(&g.data.table, &func);
     if let Some((name, run)) = console_fn {
-        let r = run(g, &console_ctx, args);
-        let requests = std::mem::take(&mut g.console_requests);
-        let lines = r.map_err(|e| format!("{name}: {e}"))?;
-        return Ok(ConsoleReply { lines, requests, ..Default::default() });
+        if !call.repl_mode || !fnv_game::functions::console::has_expression_operator(line) {
+            let r = run(g, &console_ctx, args);
+            let requests = std::mem::take(&mut g.console_requests);
+            let lines = r.map_err(|e| format!("{name}: {e}"))?;
+            return Ok(ConsoleReply { lines, requests, ..Default::default() });
+        }
+    }
+    let tai_alias = on_name.is_none() && args.is_empty() && func.eq_ignore_ascii_case("ToggleActorsAI");
+    if call.repl_mode && !tai_alias {
+        return compiled(g, call, on);
+    }
+    if let Some(result) = rt.codemods.as_deref().and_then(|mods| mods.call(g, &func, args, on)) {
+        return result.map(|line| ConsoleReply { lines: vec![line], ..Default::default() });
     }
     // Decide before calling any host function so a runtime failure never retries a side effect.
-    let use_compiler = fnv_game::functions::console::call_has_expression(g, line, &func, args)
+    let explicit_compiler = fnv_game::functions::console::call_has_expression(g, line, &func, args)
         || args.iter().any(|a| g.has_console_local(a))
-        || g.data.table.unnumbered.contains_key(&func.to_ascii_lowercase())
-        || g.data.table.by_name(&func).is_none();
-    if use_compiler {
-        return compiled(g, call, on);
+        || g.data.table.unnumbered.contains_key(&func.to_ascii_lowercase());
+    let unknown_command = g.data.table.by_name(&func).is_none();
+    if explicit_compiler || unknown_command {
+        return match compiled(g, call, on) {
+            Err(err)
+                if !explicit_compiler
+                    && err
+                        .strip_prefix("unknown function: ")
+                        .is_some_and(|name| name.eq_ignore_ascii_case(first) || name.eq_ignore_ascii_case(&func)) =>
+            {
+                Err(format!("Script command \"{func}\" not found."))
+            }
+            other => other,
+        };
     }
     let asked = g.toggles.asked.len();
     let called = fnv_game::functions::console::call_words(g, on, &func, args, "console")?;
@@ -1773,7 +3459,7 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
 fn compiled(g: &mut fnv_game::Game, call: &ConsoleCall, on: Option<FormId>) -> Result<ConsoleReply, String> {
     let asked = g.toggles.asked.len();
     let ctx = fnv_game::game::RunCtx { self_ref: on, ..Default::default() };
-    let res = g.run_console_line(&call.line, ctx)?;
+    let res = g.run_console_line_with_repl(&call.line, ctx, call.repl_mode)?;
     if g.toggles.asked.len() > asked {
         return Ok(ConsoleReply::default());
     }
@@ -1947,11 +3633,603 @@ mod tests {
     }
 
     #[test]
+    fn console_completion_uses_catalogue_names_and_aliases() {
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        for (input, expected) in [
+            ("getnvsev", "GetNVSEVersion"),
+            ("getnvseversionf", "GetNVSEVersionFull"),
+            ("GETNVSEV", "GetNVSEVersion"),
+            ("player.getav", "player.GetAV"),
+            ("  PLAYER.getactorval", "  PLAYER.GetActorValue"),
+        ] {
+            let mut c = Console { input: input.into(), ..Default::default() };
+            c.complete(table, false);
+            assert_eq!(c.input, expected);
+        }
+    }
+
+    #[test]
+    fn console_completion_includes_builtins_trailing_statements_and_utf8_safety() {
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        for (input, expected) in [
+            ("advlev", "advlevel"),
+            ("advancepcl", "AdvancePCLevel"),
+            ("sethom", "sethome"),
+            ("togglecollisiongeo", "ToggleCollisionGeometry"),
+            ("tgm; getnvsev", "tgm; GetNVSEVersion"),
+            ("help \"a;b\"; getnvsev", "help \"a;b\"; GetNVSEVersion"),
+            // Console-only built-ins are excluded after a reference prefix, and empty/unknown/non-ASCII stay unchanged.
+            ("player.sethom", "player.sethom"),
+            ("", ""),
+            ("zzzznotacmd", "zzzznotacmd"),
+            ("caf\u{00e9}", "caf\u{00e9}"),
+            ("player.caf\u{00e9}", "player.caf\u{00e9}"),
+        ] {
+            let mut c = Console { input: input.into(), ..Default::default() };
+            c.complete(table, false);
+            assert_eq!(c.input, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn console_tab_ignores_ctrl_alt_and_super_held_at_press_time() {
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        let tab = KeyboardInput {
+            key_code: KeyCode::Tab, logical_key: Key::Tab,
+            state: bevy::input::ButtonState::Pressed, text: None, repeat: false, window: Entity::PLACEHOLDER,
+        };
+        for (key_code, logical_key) in [
+            (KeyCode::ControlLeft, Key::Control),
+            (KeyCode::AltRight, Key::Alt),
+            (KeyCode::SuperLeft, Key::Super),
+        ] {
+            let modifier = KeyboardInput { key_code, logical_key, ..tab.clone() };
+            let release = KeyboardInput { state: bevy::input::ButtonState::Released, ..modifier.clone() };
+            let mut c = Console { tab_owned: true, input: "getnvsev".into(), ..Default::default() };
+            c.type_keys(&[&modifier, &tab, &release], None, &ButtonInput::default(), Some(table), &mut Vec::new());
+            assert_eq!(c.input, "getnvsev", "{key_code:?}");
+            assert!(c.completion.is_none());
+        }
+    }
+
+    #[test]
+    fn console_tab_recovers_physical_modifiers_with_an_empty_bevy_snapshot() {
+        use bevy::input::{ButtonState, InputPlugin};
+
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        fn held(code: KeyCode) -> ModifierState {
+            TAB_MODIFIERS.map(|modifier| modifier == code)
+        }
+        let sources: [fn() -> ModifierState; 8] = [
+            || held(KeyCode::ControlLeft), || held(KeyCode::ControlRight),
+            || held(KeyCode::AltLeft), || held(KeyCode::AltRight),
+            || held(KeyCode::SuperLeft), || held(KeyCode::SuperRight),
+            || held(KeyCode::ShiftLeft), || held(KeyCode::ShiftRight),
+        ];
+        for (index, source) in sources.into_iter().enumerate() {
+            let code = TAB_MODIFIERS[index];
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .insert_resource(ReadFocusModifiers(source))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let logical_key = match code {
+                KeyCode::ControlLeft | KeyCode::ControlRight => Key::Control,
+                KeyCode::AltLeft | KeyCode::AltRight => Key::Alt,
+                KeyCode::SuperLeft | KeyCode::SuperRight => Key::Super,
+                _ => Key::Shift,
+            };
+            let modifier = KeyboardInput { key_code: code, logical_key, ..tab.clone() };
+            app.world_mut().write_message(modifier.clone());
+            app.update();
+            assert!(app.world().resource::<ButtonInput<KeyCode>>().pressed(code));
+
+            app.world_mut().write_message(WindowFocused { window, focused: false });
+            app.world_mut().write_message(KeyboardFocusLost);
+            app.update();
+            assert_eq!(app.world().resource::<ButtonInput<KeyCode>>().get_pressed().count(), 0);
+
+            // Bevy receives the focus event but no individual modifier keydown.
+            app.world_mut().write_message(WindowFocused { window, focused: true });
+            app.update();
+            assert_eq!(app.world().resource::<ButtonInput<KeyCode>>().get_pressed().count(), 0);
+
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            reader.clear(app.world().resource::<Messages<KeyboardInput>>());
+            let mut type_frame = |app: &mut App, events: &[KeyboardInput], expected: &str| {
+                for event in events {
+                    app.world_mut().write_message(event.clone());
+                }
+                app.update();
+                app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                    let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                    c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                    assert_eq!(c.input, expected, "{code:?}");
+                });
+            };
+            let shift = matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight);
+            let while_held = if shift { "GetNVSEVersionFull" } else { "getnvsev" };
+            type_frame(&mut app, std::slice::from_ref(&tab), while_held);
+            type_frame(&mut app, &[
+                KeyboardInput { state: ButtonState::Released, ..modifier },
+                KeyboardInput { state: ButtonState::Released, ..tab.clone() },
+            ], while_held);
+            type_frame(&mut app, &[tab], "GetNVSEVersion");
+        }
+    }
+
+    #[test]
+    fn console_tab_applies_refocus_modifiers_only_at_or_after_focus_return() {
+        use bevy::input::{ButtonState, InputPlugin};
+
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        fn held(code: KeyCode) -> ModifierState {
+            TAB_MODIFIERS.map(|modifier| modifier == code)
+        }
+        let emit = |app: &mut App, events: &[WindowEvent]| {
+            for event in events {
+                match event.clone() {
+                    WindowEvent::KeyboardInput(e) => { app.world_mut().write_message(e); }
+                    WindowEvent::WindowFocused(e) => { app.world_mut().write_message(e); }
+                    WindowEvent::KeyboardFocusLost(e) => { app.world_mut().write_message(e); }
+                    _ => {}
+                }
+                app.world_mut().write_message(event.clone());
+            }
+        };
+
+        // 1. Pre-focus plain Tab + focus loss + focus return (CtrlLeft held) + post-focus Tab:
+        //    pre-focus Tab must complete forward; post-focus Tab must be ignored as Ctrl+Tab.
+        {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .add_message::<WindowEvent>()
+                .insert_resource(ReadFocusModifiers(|| held(KeyCode::ControlLeft)))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            emit(&mut app, &[
+                WindowEvent::KeyboardInput(tab.clone()),
+                WindowEvent::WindowFocused(WindowFocused { window, focused: false }),
+                WindowEvent::KeyboardFocusLost(KeyboardFocusLost),
+                WindowEvent::WindowFocused(WindowFocused { window, focused: true }),
+                WindowEvent::KeyboardInput(tab),
+            ]);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersion");
+            });
+        }
+
+        // 2. Pre-focus plain Tab + focus return (ShiftLeft held) + post-focus Tab + Shift release + Tab:
+        //    pre-focus Tab completes forward, first post-focus Tab reverses, second post-focus Tab goes forward.
+        {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .add_message::<WindowEvent>()
+                .insert_resource(ReadFocusModifiers(|| held(KeyCode::ShiftLeft)))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let shift_up = KeyboardInput {
+                key_code: KeyCode::ShiftLeft, logical_key: Key::Shift,
+                state: ButtonState::Released, text: None, repeat: false, window,
+            };
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            emit(&mut app, &[
+                WindowEvent::KeyboardInput(tab.clone()),
+                WindowEvent::WindowFocused(WindowFocused { window, focused: true }),
+                WindowEvent::KeyboardInput(tab.clone()),
+            ]);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersionFull");
+            });
+            emit(&mut app, &[
+                WindowEvent::KeyboardInput(shift_up),
+                WindowEvent::KeyboardInput(tab),
+            ]);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersion");
+            });
+        }
+
+        // 3. ShiftLeft held from previous frame + pre-focus Tab + focus loss/return (no modifiers) + post-focus Tab:
+        //    pre-focus Tab must keep previous-frame ShiftLeft (reverse), post-focus Tab must use cleared modifiers (forward).
+        {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .add_message::<WindowEvent>()
+                .insert_resource(ReadFocusModifiers(ModifierState::default))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let shift_down = KeyboardInput {
+                key_code: KeyCode::ShiftLeft, logical_key: Key::Shift,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            emit(&mut app, &[WindowEvent::KeyboardInput(shift_down)]);
+            app.update();
+            reader.clear(app.world().resource::<Messages<KeyboardInput>>());
+
+            emit(&mut app, &[
+                WindowEvent::KeyboardInput(tab.clone()),
+                WindowEvent::WindowFocused(WindowFocused { window, focused: false }),
+                WindowEvent::KeyboardFocusLost(KeyboardFocusLost),
+                WindowEvent::WindowFocused(WindowFocused { window, focused: true }),
+            ]);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersionFull");
+            });
+
+            emit(&mut app, &[WindowEvent::KeyboardInput(tab)]);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersion");
+            });
+        }
+
+        // 4. [WindowFocused(true), Tab, ControlLeft/ShiftLeft Pressed] with ReadFocusModifiers reporting held:
+        //    the later Pressed edge proves the modifier was NOT held at Tab time.
+        for (code, logical_key, source) in [
+            (KeyCode::ControlLeft, Key::Control, (|| held(KeyCode::ControlLeft)) as fn() -> ModifierState),
+            (KeyCode::ShiftLeft, Key::Shift, (|| held(KeyCode::ShiftLeft)) as fn() -> ModifierState),
+        ] {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .add_message::<WindowEvent>()
+                .insert_resource(ReadFocusModifiers(source))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let mod_down = KeyboardInput { key_code: code, logical_key, ..tab.clone() };
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            emit(&mut app, &[
+                WindowEvent::WindowFocused(WindowFocused { window, focused: true }),
+                WindowEvent::KeyboardInput(tab),
+                WindowEvent::KeyboardInput(mod_down),
+            ]);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersion", "{code:?} pressed after Tab must not apply retroactively");
+            });
+        }
+
+        // 5. [WindowFocused(true), Tab, ControlLeft/ShiftLeft Released] with ReadFocusModifiers reporting empty:
+        //    the later Released edge proves the modifier WAS held at Tab time.
+        for (code, logical_key, expected) in [
+            (KeyCode::ControlLeft, Key::Control, "getnvsev"),
+            (KeyCode::ShiftLeft, Key::Shift, "GetNVSEVersionFull"),
+        ] {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .add_message::<WindowEvent>()
+                .insert_resource(ReadFocusModifiers(ModifierState::default))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let mod_up = KeyboardInput {
+                key_code: code, logical_key, state: ButtonState::Released, ..tab.clone()
+            };
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            emit(&mut app, &[
+                WindowEvent::WindowFocused(WindowFocused { window, focused: true }),
+                WindowEvent::KeyboardInput(tab),
+                WindowEvent::KeyboardInput(mod_up),
+            ]);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, expected, "{code:?} released after Tab must count as held at Tab time");
+            });
+        }
+    }
+
+    #[test]
+    fn console_tab_same_frame_focus_fallback_without_window_event() {
+        use bevy::input::{ButtonState, InputPlugin};
+
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        fn held(code: KeyCode) -> ModifierState {
+            TAB_MODIFIERS.map(|modifier| modifier == code)
+        }
+
+        // Same-frame WindowFocused(true) + Tab without WindowEvent applies restored modifiers.
+        {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .insert_resource(ReadFocusModifiers(|| held(KeyCode::ShiftLeft)))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            app.world_mut().write_message(WindowFocused { window, focused: true });
+            app.world_mut().write_message(tab);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersionFull");
+            });
+        }
+
+        // Same-frame WindowFocused(false) + Tab without WindowEvent clears previous-frame modifiers.
+        {
+            let mut app = App::new();
+            app.add_plugins(InputPlugin)
+                .add_message::<WindowFocused>()
+                .insert_resource(ReadFocusModifiers(|| held(KeyCode::ShiftLeft)))
+                .insert_resource(Console { open: true, input: "getnvsev".into(), ..Default::default() })
+                .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems));
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let shift_down = KeyboardInput {
+                key_code: KeyCode::ShiftLeft, logical_key: Key::Shift,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let tab = KeyboardInput {
+                key_code: KeyCode::Tab, logical_key: Key::Tab,
+                state: ButtonState::Pressed, text: None, repeat: false, window,
+            };
+            let mut reader = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+            app.world_mut().write_message(shift_down);
+            app.update();
+            reader.clear(app.world().resource::<Messages<KeyboardInput>>());
+
+            app.world_mut().write_message(WindowFocused { window, focused: false });
+            app.world_mut().write_message(tab);
+            app.update();
+            app.world_mut().resource_scope(|world, mut c: Mut<Console>| {
+                let events: Vec<_> = reader.read(world.resource::<Messages<KeyboardInput>>()).collect();
+                c.type_keys(&events, None, world.resource::<ButtonInput<KeyCode>>(), Some(table), &mut Vec::new());
+                assert_eq!(c.input, "GetNVSEVersion");
+            });
+        }
+    }
+
+    #[test]
+    fn console_shift_tab_uses_modifier_order_within_the_frame() {
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        let tab = KeyboardInput {
+            key_code: KeyCode::Tab, logical_key: Key::Tab,
+            state: bevy::input::ButtonState::Pressed, text: None, repeat: false, window: Entity::PLACEHOLDER,
+        };
+        let shift = KeyboardInput { key_code: KeyCode::ShiftLeft, logical_key: Key::Shift, ..tab.clone() };
+        let release = KeyboardInput { state: bevy::input::ButtonState::Released, ..shift.clone() };
+        let mut c = Console { tab_owned: true, input: "getnvse".into(), ..Default::default() };
+        let keys = ButtonInput::default(); // Shift is no longer pressed at the end of either frame.
+        c.complete(table, false);
+        let first = c.input.clone();
+        c.complete(table, false);
+        let second = c.input.clone();
+        c.type_keys(&[&shift, &tab, &release], None, &keys, Some(table), &mut Vec::new());
+        assert_eq!(c.input, first);
+        c.type_keys(&[&shift, &release, &tab], None, &keys, Some(table), &mut Vec::new());
+        assert_eq!(c.input, second);
+    }
+
+    #[test]
+    fn console_tab_repeat_after_focus_return_cannot_reach_gameplay_scripts() {
+        use bevy::input::{ButtonState, InputPlugin};
+        use bevy::window::WindowFocused;
+        use crate::script_input::{ScriptInputPlugin, ScriptInputSet};
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+
+        let mut app = App::new();
+        app.add_plugins((InputPlugin, bevy::state::app::StatesPlugin, ScriptInputPlugin))
+            .insert_state(PlayState::Menu)
+            .add_message::<WindowFocused>()
+            .init_resource::<ReadFocusModifiers>()
+            .init_resource::<Time>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<crate::menu::ActiveMenu>()
+            .init_resource::<crate::loading::Loading>()
+            .init_resource::<crate::free_cam::FreeCam>()
+            .insert_resource(ConsoleAid(Vec::new()))
+            .insert_resource(Console { open: true, ..Default::default() })
+            .insert_resource(ScriptState::over_no_plugins())
+            .add_systems(PreUpdate, capture_tab.after(bevy::input::InputSystems).before(ScriptInputSet))
+            .add_systems(Update, (|mut state: ResMut<ScriptState>| state.rt.as_mut().unwrap().game.tick(), toggle).chain());
+        let code = 0x0f;
+        {
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            let files = fnv_ui::MemSource::default().with("keys.xml", r#"<menu name="HUDMainMenu"><_Downs>0</_Downs></menu>"#);
+            game.ui_tree.load_menu(&files, "keys.xml").unwrap();
+            let setup = format!(
+                "Begin Function {{}}\nSetFunctionValue (SetOnKeyDownEventHandler (Begin Function {{int key}}\n\
+                 SetUIFloat \"HUDMainMenu/_Downs\" ((GetUIFloat \"HUDMainMenu/_Downs\") + 1)\nEnd) 1 {code})\nEnd"
+            );
+            assert_eq!(game.run_query(&setup, RunCtx::default()).unwrap(), XVal::Num(1.0));
+        }
+        let tab = KeyboardInput {
+            key_code: KeyCode::Tab, logical_key: Key::Tab, state: ButtonState::Pressed,
+            text: None, repeat: false, window: Entity::PLACEHOLDER,
+        };
+        let check = |app: &mut App, pressed, downs| {
+            app.update();
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            let value = fnv_game::nvse::call(game, &RunCtx::default(), "iskeypressed", None, &[XVal::Num(f64::from(code))]).unwrap().unwrap();
+            assert_eq!(value, XVal::Num(pressed));
+            assert_eq!(game.ui_tree.get_float("HUDMainMenu/_Downs"), Some(downs));
+        };
+
+        app.world_mut().write_message(tab.clone());
+        check(&mut app, 0.0, 0.0);
+        app.world_mut().write_message(KeyboardInput { key_code: KeyCode::Escape, logical_key: Key::Escape, ..tab.clone() });
+        check(&mut app, 0.0, 0.0);
+        assert!(!app.world().resource::<Console>().open);
+
+        let release = KeyboardInput { state: ButtonState::Released, ..tab.clone() };
+        app.world_mut().write_message(WindowFocused { window: tab.window, focused: false });
+        app.world_mut().write_message(KeyboardFocusLost);
+        // Bevy's focus-loss system can also emit an artificial key-up.
+        app.world_mut().write_message(release.clone());
+        check(&mut app, 0.0, 0.0);
+        assert!(!app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::Tab));
+
+        app.world_mut().write_message(WindowFocused { window: tab.window, focused: true });
+        for _ in 0..2 {
+            app.world_mut().write_message(KeyboardInput { repeat: true, ..tab.clone() });
+            check(&mut app, 0.0, 0.0);
+        }
+        app.world_mut().write_message(release);
+        check(&mut app, 0.0, 0.0);
+        app.world_mut().write_message(tab);
+        check(&mut app, 1.0, 1.0);
+        check(&mut app, 1.0, 1.0);
+    }
+
+    #[test]
+    fn console_completion_cycles_in_order_and_resets_after_edits() {
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        let mut c = Console { input: "getnvse".into(), history: vec!["getnvse".into()], ..Default::default() };
+        c.complete(table, false);
+        let first = c.input.clone();
+        c.complete(table, false);
+        let second = c.input.clone();
+        assert_ne!(first, second);
+        assert!(first.to_ascii_lowercase() < second.to_ascii_lowercase());
+        c.complete(table, true);
+        assert_eq!(c.input, first);
+        c.complete(table, true);
+        let last = c.input.clone();
+        assert!(last.to_ascii_lowercase() >= second.to_ascii_lowercase());
+        c.complete(table, false);
+        assert_eq!(c.input, first);
+
+        c.edit_key(&Key::Backspace, None);
+        assert!(c.completion.is_none());
+        let edited = c.input.clone();
+        let tail = &first[edited.len()..];
+        c.edit_key(&Key::Character(tail.into()), Some(tail));
+        assert_eq!(c.input, first);
+        c.complete(table, false);
+        assert_eq!(c.input, first);
+        c.edit_key(&Key::Character("x".into()), Some("x"));
+        assert!(c.completion.is_none());
+        c.edit_key(&Key::ArrowUp, None);
+        assert_eq!(c.input, "getnvse");
+        c.complete(table, false);
+        c.edit_key(&Key::ArrowDown, None);
+        assert!(c.input.is_empty());
+        assert!(c.completion.is_none());
+        assert_eq!(c.history, ["getnvse"]);
+    }
+
+    #[test]
+    fn console_completion_ignores_arguments_empty_input_and_unknown_commands() {
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        for input in ["", "   ", "getav ", "getav strength", "getav,strength", "unknown999", "player.", "2.5", "getav;other"] {
+            let mut c = Console { input: input.into(), ..Default::default() };
+            c.complete(table, false);
+            assert_eq!(c.input, input);
+            assert!(c.completion.is_none());
+        }
+    }
+
+    #[test]
+    fn console_completion_executes_only_on_enter_and_leaves_history_intact() {
+        let mut st = ScriptState::over_no_plugins();
+        let rt = st.rt.as_mut().unwrap();
+        let mut c = Console {
+            input: "getnvsev".into(),
+            history: vec!["tgm".into()],
+            selected: Some(0x14),
+            scroll: 2,
+            ..Default::default()
+        };
+        c.complete(&rt.game.data.table, false);
+        assert_eq!(c.history, ["tgm"]);
+        assert_eq!(c.selected, Some(0x14));
+        assert_eq!(c.scroll, 2);
+        let enter = KeyboardInput {
+            key_code: KeyCode::Enter, logical_key: Key::Enter, state: bevy::input::ButtonState::Pressed,
+            text: None, repeat: false, window: Entity::PLACEHOLDER,
+        };
+        let mut submit = Vec::new();
+        c.type_keys(&[&enter], None, &ButtonInput::default(), Some(&rt.game.data.table), &mut submit);
+        let [(line, origin)] = submit.try_into().expect("Enter submits exactly one line");
+        assert_eq!(origin, CommandOrigin::Typed);
+        assert_eq!(line, "GetNVSEVersion");
+        assert!(c.input.is_empty() && c.completion.is_none());
+        assert_eq!(c.history, ["tgm"]);
+        let reply = run_call(rt, &ConsoleCall { line, selected: None, active_quest: None, origin, repl_mode: false });
+        assert_eq!(reply.lines.len(), 1);
+        let (name, value) = reply.lines[0].split_once(" >> ").unwrap();
+        assert_eq!(name, "GetNVSEVersion");
+        assert_eq!(value.parse::<f64>().unwrap(), 6.0);
+    }
+
+    #[test]
     fn improved_console_persists_locals_prints_results_and_keeps_vanilla_dispatch() {
         let mut st = ScriptState::over_no_plugins();
         let rt = st.rt.as_mut().unwrap();
         let call = |rt: &mut Runtime, line: &str| {
-            run_call(rt, &ConsoleCall { line: line.into(), selected: None, active_quest: None }).lines
+            run_call(rt, &ConsoleCall::programmatic(line.into(), None)).lines
         };
 
         assert_eq!(call(rt, "int x"), ["int x >> ran"]);
@@ -1975,5 +4253,408 @@ mod tests {
         assert_eq!(call(rt, "player.GetAV Health"), ["GetActorValue on player >> 70.00"]);
         assert_eq!(call(rt, "r.GetAV Health"), ["r.GetAV Health >> 70"]);
         assert_eq!(call(rt, "player.GetAV Health + x"), ["player.GetAV Health + x >> 80"]);
+    }
+
+    #[test]
+    fn unknown_plain_console_command_reports_script_command_not_found() {
+        let mut st = ScriptState::over_no_plugins();
+        let rt = st.rt.as_mut().unwrap();
+        let call = |rt: &mut Runtime, line: &str, repl_mode: bool| {
+            run_call(rt, &ConsoleCall { line: line.into(), selected: None, active_quest: None, origin: CommandOrigin::Programmatic, repl_mode }).lines
+        };
+
+        assert_eq!(call(rt, "frobnicate 3", false), ["Script command \"frobnicate\" not found."]);
+        assert_eq!(call(rt, "player.frobnicate 3", false), ["Script command \"frobnicate\" not found."]);
+        assert_eq!(call(rt, "if 1\nfrobnicate\nendif", false), ["unknown function: frobnicate"]);
+        assert_eq!(call(rt, "int x", false), ["int x >> ran"]);
+        assert_eq!(call(rt, "set x to 10", false), ["set x to 10 >> 10"]);
+        assert_eq!(call(rt, "eval x * 2", false), ["x * 2 >> 20"]);
+        assert_eq!(call(rt, "1.5 + 2.5", false), ["1.5 + 2.5 >> 4"]);
+        assert_eq!(call(rt, "let y := 5", true), ["let y := 5 >> 5"]);
+    }
+
+    #[derive(Default)]
+    struct MockClipboard(Option<String>);
+
+    impl ClipboardIo for MockClipboard {
+        fn read(&mut self) -> Option<String> {
+            self.0.clone()
+        }
+        fn write(&mut self, text: &str) -> bool {
+            self.0 = Some(text.to_string());
+            true
+        }
+    }
+
+    fn key_press(key_code: KeyCode, logical_key: Key, text: Option<&str>) -> KeyboardInput {
+        KeyboardInput {
+            key_code,
+            logical_key,
+            state: bevy::input::ButtonState::Pressed,
+            text: text.map(Into::into),
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        }
+    }
+
+    #[test]
+    fn text_field_cursor_navigation_word_jumps_and_utf8_safety() {
+        let mut c = Console { input: "echo.cmd caf\u{00e9}".into(), ..Default::default() };
+        assert_eq!(c.cursor_pos(), c.input.len());
+
+        // Single-char left across multibyte UTF-8 'é'
+        c.edit_key_with_mods(&Key::ArrowLeft, None, false, false, false);
+        assert_eq!(&c.input[c.cursor_pos()..], "\u{00e9}");
+        c.edit_key_with_mods(&Key::ArrowRight, None, false, false, false);
+        assert_eq!(c.cursor_pos(), c.input.len());
+
+        // Ctrl+Left jumps word-by-word across words and punctuation
+        c.edit_key_with_mods(&Key::ArrowLeft, None, true, false, false);
+        assert_eq!(&c.input[..c.cursor_pos()], "echo.cmd ");
+        c.edit_key_with_mods(&Key::ArrowLeft, None, true, false, false);
+        assert_eq!(&c.input[..c.cursor_pos()], "echo.");
+        c.edit_key_with_mods(&Key::ArrowLeft, None, true, false, false);
+        assert_eq!(&c.input[..c.cursor_pos()], "echo");
+        c.edit_key_with_mods(&Key::ArrowLeft, None, true, false, false);
+        assert_eq!(c.cursor_pos(), 0);
+
+        // Ctrl+Right jumps forward across words and punctuation
+        c.edit_key_with_mods(&Key::ArrowRight, None, true, false, false);
+        assert_eq!(&c.input[..c.cursor_pos()], "echo");
+        c.edit_key_with_mods(&Key::ArrowRight, None, true, false, false);
+        assert_eq!(&c.input[..c.cursor_pos()], "echo.");
+        c.edit_key_with_mods(&Key::ArrowRight, None, true, false, false);
+        assert_eq!(&c.input[..c.cursor_pos()], "echo.cmd");
+        c.edit_key_with_mods(&Key::End, None, false, false, false);
+        assert_eq!(c.cursor_pos(), c.input.len());
+        c.edit_key_with_mods(&Key::Home, None, false, false, false);
+        assert_eq!(c.cursor_pos(), 0);
+
+        // Mid-line typing inserts at cursor
+        c.edit_key_with_mods(&Key::ArrowRight, None, true, false, false); // after "echo"
+        c.edit_key_with_mods(&Key::Character("1".into()), Some("1"), false, false, false);
+        assert_eq!(c.input, "echo1.cmd caf\u{00e9}");
+        assert_eq!(c.cursor_pos(), 5);
+    }
+
+    #[test]
+    fn text_field_shift_selection_delete_and_ctrl_word_deletes() {
+        let mut c = Console { input: "setstage demo alpha".into(), ..Default::default() };
+
+        // Shift+Ctrl+Left selects "alpha"
+        c.edit_key_with_mods(&Key::ArrowLeft, None, true, true, false);
+        assert_eq!(c.selected_input_text(), Some("alpha"));
+        assert_eq!(c.input_display_parts(), ("setstage demo ", "alpha", "", false));
+
+        // Plain ArrowLeft collapses to left edge of selection
+        c.edit_key_with_mods(&Key::ArrowLeft, None, false, false, false);
+        assert_eq!(c.selected_input_text(), None);
+        assert_eq!(&c.input[..c.cursor_pos()], "setstage demo ");
+
+        // Shift+End selects to end, then typing replaces selection
+        c.edit_key_with_mods(&Key::End, None, false, true, false);
+        assert_eq!(c.selected_input_text(), Some("alpha"));
+        c.edit_key_with_mods(&Key::Character("beta".into()), Some("beta"), false, false, false);
+        assert_eq!(c.input, "setstage demo beta");
+        assert_eq!(c.selected_input_text(), None);
+
+        // Shift+Home selects all, plain ArrowRight collapses to end
+        c.edit_key_with_mods(&Key::Home, None, false, true, false);
+        assert_eq!(c.selected_input_text(), Some("setstage demo beta"));
+        c.edit_key_with_mods(&Key::ArrowRight, None, false, false, false);
+        assert_eq!(c.cursor_pos(), c.input.len());
+
+        // Ctrl+Backspace deletes previous word ("beta"), then regular Delete forward-deletes
+        c.edit_key_with_mods(&Key::Backspace, None, true, false, false);
+        assert_eq!(c.input, "setstage demo ");
+        c.edit_key_with_mods(&Key::Home, None, false, false, false);
+        c.edit_key_with_mods(&Key::Delete, None, false, false, false);
+        assert_eq!(c.input, "etstage demo ");
+        c.edit_key_with_mods(&Key::Delete, None, true, false, false);
+        assert_eq!(c.input, " demo ");
+    }
+
+    #[test]
+    fn ctrl_a_c_x_v_work_with_input_and_output_selection() {
+        let mut c = Console {
+            input: "echo hello world 100".into(),
+            lines: vec!["line zero".into(), "line one".into(), "line two".into()],
+            ..Default::default()
+        };
+        let mut clip = MockClipboard::default();
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::ControlLeft);
+
+        let a = key_press(KeyCode::KeyA, Key::Character("a".into()), Some("a"));
+        let cp = key_press(KeyCode::KeyC, Key::Character("c".into()), Some("c"));
+        let cut = key_press(KeyCode::KeyX, Key::Character("x".into()), Some("x"));
+        let paste = key_press(KeyCode::KeyV, Key::Character("v".into()), Some("v"));
+
+        // Ctrl+A selects all input, Ctrl+C copies it
+        c.type_keys_with_clipboard(&[a.clone(), cp.clone()], &keys, &mut Vec::new(), &mut clip);
+        assert_eq!(c.selected_input_text(), Some("echo hello world 100"));
+        assert_eq!(clip.0.as_deref(), Some("echo hello world 100"));
+
+        // Ctrl+X cuts selection to clipboard and empties input
+        c.type_keys_with_clipboard(&[cut], &keys, &mut Vec::new(), &mut clip);
+        assert_eq!(c.input, "");
+        assert_eq!(c.cursor_pos(), 0);
+        assert_eq!(clip.0.as_deref(), Some("echo hello world 100"));
+
+        // Ctrl+V pastes back at cursor
+        c.type_keys_with_clipboard(std::slice::from_ref(&paste), &keys, &mut Vec::new(), &mut clip);
+        assert_eq!(c.input, "echo hello world 100");
+
+        // Replace middle word via Ctrl+V
+        c.select_input_click(6, 2, false); // double-click on "hello"
+        assert_eq!(c.selected_input_text(), Some("hello"));
+        clip.0 = Some("goodbye".into());
+        c.type_keys_with_clipboard(&[paste], &keys, &mut Vec::new(), &mut clip);
+        assert_eq!(c.input, "echo goodbye world 100");
+
+        // Empty input + output focused: Ctrl+A selects visible output, Ctrl+C copies it
+        c.input.clear();
+        c.cursor = Some(0);
+        c.output_focused = true;
+        c.type_keys_with_clipboard(&[a, cp], &keys, &mut Vec::new(), &mut clip);
+        assert_eq!(clip.0.as_deref(), Some("line zero\nline one\nline two"));
+    }
+
+    #[test]
+    fn mouse_clicks_double_triple_and_multiline_output_selection() {
+        let mut c = Console {
+            input: "echo.cmd value".into(),
+            lines: vec!["first line".into(), "second word here".into(), "third line".into()],
+            ..Default::default()
+        };
+
+        // Single click places caret, double click selects word, triple click selects full line
+        c.select_input_click(6, 1, false);
+        c.end_drag();
+        assert_eq!(c.cursor_pos(), 6);
+        assert_eq!(c.selected_input_text(), None);
+
+        c.select_input_click(6, 2, false);
+        assert_eq!(c.selected_input_text(), Some("cmd"));
+
+        c.select_input_click(6, 3, false);
+        assert_eq!(c.selected_input_text(), Some("echo.cmd value"));
+
+        // Output double-click (word) and triple-click (line)
+        c.select_output_click(OutputPos { line: 1, col: 8 }, 2, false);
+        assert_eq!(c.selected_output_text().as_deref(), Some("word"));
+
+        c.select_output_click(OutputPos { line: 1, col: 8 }, 3, false);
+        assert_eq!(c.selected_output_text().as_deref(), Some("second word here"));
+
+        // Drag across multiple lines (backwards too) and verify display split
+        c.select_output_click(OutputPos { line: 2, col: 5 }, 1, false);
+        c.drag_output_to(OutputPos { line: 0, col: 6 });
+        c.end_drag();
+        assert_eq!(c.selected_output_text().as_deref(), Some("line\nsecond word here\nthird"));
+        let (before, sel, after) = c.scroll_display_parts();
+        assert_eq!(before, "first ");
+        assert_eq!(sel, "line\nsecond word here\nthird");
+        assert_eq!(after, " line");
+
+        // Hit-testing helper clamps gracefully
+        assert_eq!(input_byte_at_x(0.0, PROMPT_TEXT, &c.input, None, 1.0), 0);
+        assert_eq!(input_byte_at_x(10_000.0, PROMPT_TEXT, &c.input, None, 1.0), c.input.len());
+
+        // AltGr (ControlLeft + AltRight) inserts printable punctuation on international layouts
+        let mut altgr_console = Console { input: "a".into(), ..Default::default() };
+        let mut altgr_keys = ButtonInput::<KeyCode>::default();
+        altgr_keys.press(KeyCode::ControlLeft);
+        altgr_keys.press(KeyCode::AltRight);
+        let lbracket = key_press(KeyCode::Digit8, Key::Character("[".into()), Some("["));
+        let mut clip = MockClipboard::default();
+        altgr_console.type_keys_with_clipboard(&[lbracket], &altgr_keys, &mut Vec::new(), &mut clip);
+        assert_eq!(altgr_console.input, "a[");
+    }
+
+    #[test]
+    fn scrollback_2000_dynamic_panel_height_wheel_and_scrollbar_geometry() {
+        let mut c = Console::default();
+        assert_eq!(c.visible_lines(), DEFAULT_SHOWN);
+        assert_eq!(scrollbar_geometry(10, c.visible_lines(), 0), None);
+
+        // Buffer retains up to SCROLLBACK (2000) newest lines and adjusts/clears output_sel cleanly.
+        for i in 0..(SCROLLBACK + 50) {
+            c.print(format!("line {i}"));
+        }
+        assert_eq!(c.lines.len(), SCROLLBACK);
+        assert_eq!(c.lines.first().map(String::as_str), Some("line 50"));
+        assert_eq!(c.lines.last().map(String::as_str), Some("line 2049"));
+
+        // Wheel scroll moves 3 lines per notch and clamps to max_scroll.
+        c.scroll_by_wheel(2);
+        assert_eq!(c.scroll, 6);
+        c.scroll_by_wheel(-1);
+        assert_eq!(c.scroll, 3);
+        c.scroll_by_wheel(10_000);
+        assert_eq!(c.scroll, c.max_scroll());
+        let (top_at_oldest, thumb_h) = scrollbar_geometry(c.lines.len(), c.visible_lines(), c.scroll).unwrap();
+        assert!(top_at_oldest.abs() < 0.01);
+        assert!(thumb_h >= 8.0);
+
+        // Scrollbar track click/drag maps 1.0 -> bottom (scroll 0) and 0.0 -> top (max_scroll).
+        c.scroll_to_track_fraction(1.0);
+        assert_eq!(c.scroll, 0);
+        let (top_at_newest, thumb_h2) = scrollbar_geometry(c.lines.len(), c.visible_lines(), c.scroll).unwrap();
+        assert!(((top_at_newest + thumb_h2) - 100.0).abs() < 0.01);
+        c.scroll_to_track_fraction(0.0);
+        assert_eq!(c.scroll, c.max_scroll());
+
+        // Dynamic resize clamps to [120, 0.85 * window_height], recomputes visible_lines, and clamps scroll.
+        c.set_panel_height(50.0, 1000.0);
+        assert_eq!(c.panel_height(), PANEL_MIN_PX);
+        assert_eq!(c.visible_lines(), 3);
+
+        c.set_panel_height(2000.0, 1000.0);
+        assert_eq!(c.panel_height(), 850.0);
+        assert!(c.visible_lines() > DEFAULT_SHOWN);
+        assert!(c.scroll <= c.max_scroll());
+
+        // Non-finite or zero heights never poison panel_height_px or scroll.
+        c.set_panel_height(f32::NAN, 1000.0);
+        assert_eq!(c.panel_height(), 850.0);
+        c.set_panel_height(f32::INFINITY, f32::INFINITY);
+        assert_eq!(c.panel_height(), 850.0);
+        c.set_panel_height(300.0, 0.0);
+        assert_eq!(c.panel_height(), PANEL_MIN_PX);
+        c.panel_height_px = f32::NAN;
+        assert_eq!(c.panel_height(), DEFAULT_PANEL_HEIGHT_PX);
+        c.scroll = 5;
+        c.scroll_to_track_fraction(f32::NAN);
+        assert_eq!(c.scroll, 5);
+    }
+
+    #[test]
+    fn repl_mode_ctrl_space_commands_and_vanilla_dispatch_coexist() {
+        // Ctrl+Space toggles REPL mode and prompt without typing a space.
+        let mut c = Console::default();
+        assert!(!c.repl_mode);
+        assert_eq!(c.prompt_text(), "> ");
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::ControlLeft);
+        let space = key_press(KeyCode::Space, Key::Space, Some(" "));
+        let mut clip = MockClipboard::default();
+        c.type_keys_with_clipboard(std::slice::from_ref(&space), &keys, &mut Vec::new(), &mut clip);
+        assert!(c.repl_mode);
+        assert_eq!(c.prompt_text(), "REPL> ");
+        assert!(c.input.is_empty());
+        c.type_keys_with_clipboard(std::slice::from_ref(&space), &keys, &mut Vec::new(), &mut clip);
+        assert!(!c.repl_mode);
+        assert_eq!(c.prompt_text(), "> ");
+
+        // REPL evaluation + persistent implicit locals + vanilla commands coexist cleanly.
+        let mut st = ScriptState::over_no_plugins();
+        let rt = st.rt.as_mut().unwrap();
+        let call_repl = |rt: &mut Runtime, line: &str, repl_mode: bool| {
+            run_call(
+                rt,
+                &ConsoleCall {
+                    line: line.into(),
+                    selected: Some(FormId::PLAYER_REF.0),
+                    active_quest: None,
+                    origin: CommandOrigin::Programmatic,
+                    repl_mode,
+                },
+            )
+            .lines
+        };
+
+        // Undeclared `let` does NOT implicitly bind outside REPL mode (`repl_mode == false`).
+        let non_repl_err = call_repl(rt, "let count := 10", false);
+        assert_ne!(non_repl_err, ["let count := 10 >> 10"]);
+        assert!(!rt.game.has_console_local("count"));
+
+        // Implicit `let`, `sv_Construct`, `ar_Construct` + indexing bind and persist in REPL mode.
+        assert_eq!(call_repl(rt, "let count := 10", true), ["let count := 10 >> 10"]);
+        assert!(rt.game.has_console_local("count"));
+        assert_eq!(call_repl(rt, r#"let tag := sv_Construct "v%g" count"#, true), [r#"let tag := sv_Construct "v%g" count >> "v10""#]);
+        assert_eq!(call_repl(rt, r#"let bag := ar_Construct "array""#, true), [r#"let bag := ar_Construct "array" >> []"#]);
+        assert_eq!(call_repl(rt, "ar_Append bag 42", true), ["ar_Append bag 42 >> 0"]);
+        assert_eq!(call_repl(rt, "bag[0] + count", true), ["bag[0] + count >> 52"]);
+        assert_eq!(call_repl(rt, "player.SetAV Health 65", false), ["SetActorValue on player >> 0.00"]);
+        assert_eq!(call_repl(rt, "player.GetAV Health + count", true), ["player.GetAV Health + count >> 75"]);
+        assert_eq!(call_repl(rt, "eval count * 3", true), ["count * 3 >> 30"]);
+        // Console-only command `prid` and rewritten alias `tai` still work in REPL mode.
+        let prid = run_call(
+            rt,
+            &ConsoleCall {
+                line: "prid player".into(),
+                selected: None,
+                active_quest: None,
+                origin: CommandOrigin::Programmatic,
+                repl_mode: true,
+            },
+        );
+        assert!(prid.requests.contains(&ConsoleRequest::Select(FormId::PLAYER_REF)));
+        let tai = run_call(
+            rt,
+            &ConsoleCall {
+                line: "tai".into(),
+                selected: None,
+                active_quest: None,
+                origin: CommandOrigin::Programmatic,
+                repl_mode: true,
+            },
+        );
+        assert!(tai.lines.is_empty());
+        assert!(rt.game.toggles.actors_ai_off);
+
+        // `repl`, `repl vars`, `repl reset` through the full `typing` overlay system.
+        let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(crate::script_draw::tests::play_over(&[]))
+            .insert_resource(SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) })
+            .insert_resource(st)
+            .insert_resource(Console { open: true, ..Default::default() })
+            .insert_resource(crate::save::SaveConfig::with_dir(None))
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<ConsoleAid>()
+            .init_resource::<SearchIndex>()
+            .init_resource::<crate::save::SaveLog>()
+            .init_resource::<crate::collision_view::CollisionView>()
+            .init_resource::<crate::editor::Editor>()
+            .add_message::<KeyboardInput>()
+            .add_message::<crate::loading::TravelRequest>()
+            .add_message::<crate::poker::OpenPoker>()
+            .add_message::<crate::save::SaveRequest>()
+            .add_message::<crate::save::LoadRequest>()
+            .add_systems(Update, typing);
+
+        let submit_line = |app: &mut App, line: &str| {
+            {
+                let mut console = app.world_mut().resource_mut::<Console>();
+                console.input = line.into();
+                console.cursor = Some(line.len());
+            }
+            app.world_mut().write_message(key_press(KeyCode::Enter, Key::Enter, None));
+            app.update();
+        };
+
+        submit_line(&mut app, "repl on");
+        assert!(app.world().resource::<Console>().repl_mode);
+
+        submit_line(&mut app, "repl vars");
+        let lines = &app.world().resource::<Console>().lines;
+        assert!(lines.iter().any(|l| l == "float count = 10"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "string_var tag = \"v10\""), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "array_var bag = [0: 42]"), "{lines:?}");
+
+        submit_line(&mut app, "repl reset");
+        assert!(app.world().resource::<Console>().lines.iter().any(|l| l.contains("Cleared 3 REPL variable(s)")));
+        assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.console_repl_count(), 0);
+
+        submit_line(&mut app, "repl vars");
+        assert!(app.world().resource::<Console>().lines.iter().any(|l| l == "No REPL variables set"));
+
+        submit_line(&mut app, "repl off");
+        assert!(!app.world().resource::<Console>().repl_mode);
     }
 }

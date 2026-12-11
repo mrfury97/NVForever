@@ -419,6 +419,21 @@ between them in the original [observed: owner playtest, #2739].
     takes a multiplier of 1.0 (`ProjectileStats::fall`, the same rule as Bouncy Mult's
     0). Its flight, its reach in VATS, an NPC's throw choice and the aim of the low arc
     all use it. A Missile of 0 still flies straight.
+  - **An NPC's lobbed shot.** A Securitron's grenade launcher (`WeapNVSecuritronLauncher`,
+    max range 2,000, spread 2) fires `SecuritronGrenadeProjectile`: a Missile of speed
+    2,000, gravity 1.5, range 10,000 [observed: FalloutNV.esm WEAP/PROJ DATA]. Fired along
+    the line to its target, it falls 0.5 × 1,030 × t² below it: about 130 units at 1,000
+    units out, 500 at 2,000, so it lands well short; in the original it lands on its
+    target [observed: player report, Freeside's Securitrons in both games]. A gunman whose
+    round gravity bends (not hitscan, not a beam, PROJ gravity × the world's above 0)
+    now launches it on the low arc through its aim point: for speed v, flat distance d,
+    height h above the launch point and gravity g, tan θ = (v² − √(v⁴ − g(g d² + 2 h
+    v²))) / (g d); beyond that reach (no root), at 45° towards it. Its spread is then
+    drawn around that direction as before [design: the same solution as a scripted weapon
+    use and an NPC's grenade throw; how the original chooses its angle is not known,
+    hypothesis: the low arc]. The flight's gravity is constant and its step averages the
+    velocity over each frame, so the solved arc is the arc flown, with no drag to match.
+    Other shots still go straight along the line.
 - **Explosions.**
   - Without Alt. Trigger, the explosion goes off on impact.
   - With it, a lobber bounces (× its bouncy multiplier, else `default_bounce`) and
@@ -2229,3 +2244,9 @@ PROBE|w6d6p2_09_ammo_effects_equipped|dmg(std,hp,jhp)=0.00,0.00,0.00|spr(std,hp,
 PROBE|w6d6p2_11_explosion_perks_radius_and_defenses|n=6|b0=0.00|d0=0.00|tgh=75.00|htd=75.00|d100=75.00
 PROBE|w6d6_43_limb_damage_formula_and_small_frame|torso(loc=0,h=16.50,l=0.37,ec=99.6)|sf(h=16.50,l=0.37,ec=99.6)|head(loc=0,h=16.50,l=0.37,pc=100.0)
 ```
+
+
+### Code mod damage hook
+[design] After difficulty, immunity and conversation checks, before health and hit
+processing, `DamageInput { target: u32, attacker: option<u32>, weapon: option<u32>,
+base: f64 }` yields `DamageOutput { damage: f64 }`. Damage is nonnegative health points.

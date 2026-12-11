@@ -40,10 +40,7 @@ fn authored_save(path: &Path) -> Vec<u8> {
     let refs = Box::leak(Box::new(fnv_sim::RefTable::build(&lo, &schema)));
     let data = Box::leak(Box::new(fnv_game::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, refs)));
     let game = fnv_game::Game::new(data, fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()), fnv_game::GameConfig::default());
-    let body = nvf_play::save::SaveBody {
-        format: nvf_play::save::BODY_FORMAT.into(), game: game.snapshot(),
-        engine: nvf_play::save::EngineSnapshot { format: nvf_play::save::ENGINE_FORMAT.into(), ..Default::default() },
-    };
+    let body = nvf_play::save::SaveBody::new(game.snapshot(), nvf_play::save::EngineSnapshot::new());
     let mut header = fnv_save::SaveHeader::new(fnv_save::SaveKind::Auto);
     header.player_name = "Authored living recovery sentinel".into();
     header.place.feet = [123.0, -45.0, 67.0];

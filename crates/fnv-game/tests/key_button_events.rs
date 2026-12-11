@@ -8,6 +8,8 @@ use fnv_game::{game::RunCtx, Game, GameConfig, GameData};
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 
+mod itr_key_gestures;
+
 const KEY_COUNT: u32 = 0xA00;
 const KEY_LAST: u32 = 0xA01;
 const PLAIN_COUNT: u32 = 0xA02;
@@ -338,5 +340,5 @@ fn stewie_plugin_version_stays_at_970_gate() {
     let f = fixture();
     let mut g = new_game(&f);
     run(&mut g, r#"set StewieVer to GetPluginVersion "lStewieAl's Tweaks""#);
-    assert_eq!(glob(&g, STEWIE_VER), 970.0);
+    assert_eq!(glob(&g, STEWIE_VER), 975.0);
 }

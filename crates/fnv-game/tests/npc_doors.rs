@@ -691,6 +691,38 @@ fn load_door_lock_set_open_key_keeps_own_lock_precedence_and_empty_fallback() {
     assert!(g.world.lock_of(b).is_none());
 }
 
+/// [hypothesis, #2538, #7050] A package that locks the doors of its cell locks a load
+/// door's source lock: the interior side without its own XLOC re-locks its partner (in
+/// another cell) with the partner's level and key, not a keyless level-0 lock of its own.
+#[test]
+fn a_package_locking_a_load_door_locks_its_partners_lock() {
+    use fnv_game::package::{flags, PackageDef};
+    use fnv_sim::refs::{Lock, Teleport};
+    const PACK: u32 = 0x950;
+    let mut f = fixture();
+    let (a, b) = (FormId(REF_LETS), FormId(REF_PLAIN));
+    f.refs.refs.get_mut(&a).unwrap().teleport = Some(Teleport { door: b, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], no_alarm: false });
+    f.refs.refs.get_mut(&b).unwrap().lock = Some(Lock { level: 75, key: Some(FormId(OLD_KEY)), leveled: false });
+    // The partner stands outside the walker's cell, as an exterior door does.
+    f.refs.by_cell.get_mut(&FormId(CELL)).unwrap().retain(|&r| r != b);
+    f.data.package_defs.insert(FormId(PACK), PackageDef { flags: flags::LOCK_DOORS_AT_START, ..Default::default() });
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..GameConfig::default() });
+    g.new_game();
+    g.world.unlock(b).unwrap();
+    assert!(!g.world.lock_of(a).unwrap().locked);
+    let npc = FormId(NPC_REF);
+    g.extra.entry(npc).or_default().script_package = Some(FormId(PACK));
+    assert_eq!(g.evaluate_package(npc), Some(FormId(PACK)));
+    assert_eq!(g.package_door_notes, vec![(npc, FormId(PACK), true, 1)]);
+    assert_eq!(g.world.lock_source(a), b);
+    assert!(g.world.peek(a).is_none_or(|s| s.lock.is_none()), "no local lock on the interior side");
+    for door in [a, b] {
+        let lock = g.world.lock_of(door).unwrap();
+        assert_eq!((lock.level, lock.locked, lock.key), (75, true, Some(FormId(OLD_KEY))));
+    }
+}
+
 // ---- a scripted load door and a player a script disabled (#2617) -------------------
 
 /// The player's activations of `door` that teleported them.

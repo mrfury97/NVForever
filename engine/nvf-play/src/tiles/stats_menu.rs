@@ -507,8 +507,9 @@ pub fn paths(ui: &Ui, page: usize, cut: Option<&str>) -> Result<Paths, String> {
 /// S.P.E.C.I.A.L., the value's AVIF name [observed: private job pipboy_special_a,
 /// `GetActiveUIComponentName` under the pointer], and the row's name on the other lists
 /// [hypothesis: the same]; scripts read that name, this code never looks a row up by it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct MadeRow {
+    pub index: usize,
     pub key: RowKey,
     pub tile: TileId,
     text: TileId,
@@ -517,52 +518,74 @@ pub struct MadeRow {
     empty_number: f64,
 }
 
+impl PartialEq for MadeRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.tile == other.tile
+            && self.text == other.text
+            && self.explicit == other.explicit
+            && self.empty_number.to_bits() == other.empty_number.to_bits()
+    }
+}
+
+impl Eq for MadeRow {}
+
 #[cfg(test)]
 mod row_marker_tests;
 
-/// The rows `wanted` under `list`, by key and name, in that order; the ones whole kept. A row
-/// unwanted, renamed or missing its text is unloaded whole, so no root is left without its
-/// parts. A failure makes none and leaves none of its own: a retry cannot double them.
-/// Returns whether anything was unloaded, made or put in another order: what was written of the
-/// rows is then out of date, and with it what was measured and checked. No rows wanted is a list
-/// that shows none, as the hand-built one: a player with no perks keeps the page [design].
-fn ensure_rows(ui: &mut Ui, list: TileId, (template, text_name): (&str, &str), rows: &mut Vec<MadeRow>, wanted: &[(RowKey, &str)]) -> Result<bool, String> {
+/// The rows `wanted` (`(abs_index, key, name)`) under `list`, by key and name, in that
+/// order; the ones whole kept. A row unwanted, renamed or missing its text is unloaded
+/// whole, so no root is left without its parts. A failure makes none and leaves none of
+/// its own: a retry cannot double them.
+/// Returns whether anything was unloaded, made or put in another order: what was written of
+/// the rows is then out of date, and with it what was measured and checked. No rows wanted
+/// is a list that shows none, as the hand-built one: a player with no perks keeps the page
+/// [design].
+fn ensure_rows(ui: &mut Ui, list: TileId, (template, text_name): (&str, &str), rows: &mut Vec<MadeRow>, wanted: &[(usize, RowKey, &str)]) -> Result<bool, String> {
     let mut changed = false;
-    rows.retain(|r| {
+    rows.retain_mut(|r| {
         let whole = ui.is_live(r.tile) && ui.is_live(r.text);
-        let keep = whole && wanted.iter().any(|&(key, name)| key == r.key && ui.tile(r.tile).name == name);
-        if !keep {
+        let found = whole
+            .then(|| wanted.iter().find(|&&(_, key, name)| key == r.key && ui.tile(r.tile).name == name))
+            .flatten();
+        if let Some(&(abs_idx, _, _)) = found {
+            if r.index != abs_idx {
+                r.index = abs_idx;
+                changed = true;
+            }
+            true
+        } else {
             if ui.is_live(r.tile) {
                 ui.unload_tile(r.tile);
             }
             changed = true;
+            false
         }
-        keep
     });
     let in_order = |rows: &mut Vec<MadeRow>| {
-        let same = rows.iter().map(|r| r.key).eq(wanted.iter().map(|w| w.0));
+        let same = rows.iter().map(|r| r.key).eq(wanted.iter().map(|w| w.1));
         if !same {
-            rows.sort_by_key(|r| wanted.iter().position(|w| w.0 == r.key));
+            rows.sort_by_key(|r| wanted.iter().position(|w| w.1 == r.key));
         }
         !same
     };
-    let missing: Vec<(RowKey, &str)> = wanted.iter().copied().filter(|&(key, _)| !rows.iter().any(|r| r.key == key)).collect();
+    let missing: Vec<(usize, RowKey, &str)> = wanted.iter().copied().filter(|&(_, key, _)| !rows.iter().any(|r| r.key == key)).collect();
     if missing.is_empty() {
         return Ok(in_order(rows) || changed);
     }
     let at = ui.path_of(list);
-    let mut made: Vec<(RowKey, TileId)> = Vec::with_capacity(missing.len());
-    let undo = |ui: &mut Ui, made: &[(RowKey, TileId)]| {
-        for &(_, t) in made {
+    let mut made: Vec<(usize, RowKey, TileId)> = Vec::with_capacity(missing.len());
+    let undo = |ui: &mut Ui, made: &[(usize, RowKey, TileId)]| {
+        for &(_, _, t) in made {
             ui.unload_tile(t);
         }
         ui.update();
     };
-    for &(key, name) in &missing {
+    for &(abs_idx, key, name) in &missing {
         // The template's includes were spliced in when the file was read (menu-xml.md §2.2),
         // so no files are needed to make a row.
         match ui.add_code_tile_from_template(&fnv_ui::MemSource::default(), &at, template, Some(name)) {
-            Some(t) => made.push((key, t)),
+            Some(t) => made.push((abs_idx, key, t)),
             None => {
                 undo(ui, &made);
                 return Err(format!("{template} made no row"));
@@ -571,7 +594,7 @@ fn ensure_rows(ui: &mut Ui, list: TileId, (template, text_name): (&str, &str), r
     }
     ui.update();
     let mut new = Vec::with_capacity(made.len());
-    for &(key, tile) in &made {
+    for &(abs_idx, key, tile) in &made {
         let Some(text) = find_named(ui, tile, text_name) else {
             undo(ui, &made);
             return Err(format!("{template} has no {text_name}"));
@@ -580,7 +603,7 @@ fn ensure_rows(ui: &mut Ui, list: TileId, (template, text_name): (&str, &str), r
         let computed = row.trait_index("height").is_some_and(|k| row.traits[k].expr.is_some());
         let marker = num(ui, tile, "user1");
         let empty_number = if marker.is_finite() && marker < 0.0 { marker } else { -1.0 };
-        new.push(MadeRow { key, tile, text, explicit: computed || num(ui, tile, "height") > 0.0, empty_number });
+        new.push(MadeRow { index: abs_idx, key, tile, text, explicit: computed || num(ui, tile, "height") > 0.0, empty_number });
     }
     rows.extend(new);
     in_order(rows);
@@ -659,8 +682,10 @@ impl GeneralShown {
     }
 }
 
-/// What Status shows besides its rows, as written last. [hypothesis: the root's `user1` holds a
-/// need's value on its page as it does the rads on RAD.] A hint's line is a count, the item's name
+/// What Status shows besides its rows, as written last. The root's `user1` holds the rads, for
+/// RAD's arrow; `user11`, `user12` and `user13` the three needs, for the arrows of H2O, FOD and
+/// SLP [observed: the file's `stats_h20_arrow`, `stats_hunger_arrow` and `stats_sleep_arrow`
+/// multiply their track by `StatsMenu/user11`..`user13` over `user2`, #6524]. A hint's line is a count, the item's name
 /// from its record, and the key (`model::hint_text`, [`PageWords`]); the name under the Vault Boy
 /// has his level by the setting's word; every other word is the file's. Its "Crippled",
 /// "RAD RESIST" and "No Effects" on the hand-built page are not carried over [design: the string
@@ -672,8 +697,11 @@ pub struct StatusShown {
     pub name: String,
     pub hints: [StatusHint; 4],
     pub resist: String,
-    /// The value of the meter on the sub-page showing: the rads, or a need.
+    /// The rads, for RAD's arrow (the root's `user1`).
     pub meter: f64,
+    /// Dehydration, hunger and sleep deprivation, for their pages' arrows (the root's `user11`,
+    /// `user12`, `user13`).
+    pub need_meters: [f64; 3],
     pub rads: String,
     pub needs: [String; 3],
     pub hardcore: bool,
@@ -721,7 +749,8 @@ impl StatusShown {
             },
             hints: std::array::from_fn(line),
             resist: snap.rad_resist.map_or("--".to_string(), |r| format!("{}%", whole(r))),
-            meter: at.status.checked_sub(3).and_then(|i| snap.needs.get(i)).copied().unwrap_or(snap.rads),
+            meter: snap.rads,
+            need_meters: snap.needs,
             rads: meter_figure(snap.rads),
             needs: snap.needs.map(meter_figure),
             hardcore: snap.hardcore,
@@ -782,8 +811,9 @@ fn row_string(row: &Row) -> String {
 
 /// A list's rows, as §5.1.1 has them.
 fn write_rows(ui: &mut Ui, rows: &[MadeRow], data: &[Row]) {
-    for (i, (made, row)) in rows.iter().zip(data).enumerate() {
-        ui.write_changed(made.tile, "listindex", Value::Num(i as f64));
+    for made in rows {
+        let Some(row) = data.get(made.index) else { continue };
+        ui.write_changed(made.tile, "listindex", Value::Num(made.index as f64));
         // [observed: private job pipboy_special_a]
         ui.write_changed(made.tile, "id", Value::Num(-1.0));
         ui.write_changed(made.tile, "string", Value::Str(row_string(row)));
@@ -792,6 +822,15 @@ fn write_rows(ui: &mut Ui, rows: &[MadeRow], data: &[Row]) {
         ui.write_changed(made.tile, "user1", number.map_or(Value::Num(made.empty_number), Value::Str));
         ui.write_changed(made.tile, "user0", flag(row.mark.is_some()));
         ui.write_changed(made.tile, "user2", Value::Str(row.mark.clone().unwrap_or_default()));
+        // PipBoyUITweaks injects `stats_list_template_extra` whose `_Modifier` defaults to 0
+        // (red) until `OpenStatsMenu.gek` runs; seed `_Modifier` from the row's signed mark when
+        // that tile exists (no-op on vanilla) [design].
+        if let Some(extra) = find_named(ui, made.tile, "stats_list_template_extra") {
+            if ui.tile(extra).get("_Modifier").is_some() {
+                let positive = row.mark.as_deref().is_some_and(|m| m.contains('+'));
+                ui.write_changed(extra, "_Modifier", flag(positive));
+            }
+        }
     }
 }
 
@@ -804,14 +843,15 @@ fn write_effect_rows(ui: &mut Ui, rows: &[MadeRow], data: &[Row]) {
         let tile = ui.tile(t);
         tile.trait_index("string").is_some_and(|k| tile.traits[k].expr.is_some())
     };
-    for (i, (made, row)) in rows.iter().zip(data).enumerate() {
+    for made in rows {
+        let Some(row) = data.get(made.index) else { continue };
         let value = row.value.clone().unwrap_or_default();
-        ui.write_changed(made.tile, "listindex", Value::Num(i as f64));
+        ui.write_changed(made.tile, "listindex", Value::Num(made.index as f64));
         ui.write_changed(made.tile, "user0", Value::Str(row.name.clone()));
         ui.write_changed(made.tile, "user1", Value::Str(value.clone()));
         // A line under each row but the last: the file ties it to this [documented: the file;
         // observed: run07b, 3 rows, 2 lines].
-        ui.write_changed(made.tile, "user2", flag(i + 1 < rows.len()));
+        ui.write_changed(made.tile, "user2", flag(made.index + 1 < data.len()));
         if !has_string_expr(ui, made.text) {
             ui.write_changed(made.text, "string", Value::Str(row.name.clone()));
         }
@@ -899,6 +939,10 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     ui.write_changed(st.container, "user0", Value::Num(sub as f64));
     ui.write_changed(menu, "user1", Value::Num(s.meter));
     ui.write_changed(menu, "user2", Value::Num(stats::RAD_MAX));
+    // The needs' arrows read their own traits, which the file's root does not declare (#6524).
+    for (name, need) in ["user11", "user12", "user13"].into_iter().zip(s.need_meters) {
+        ui.write_changed(menu, name, Value::Num(need));
+    }
     for &button in &st.subs[3..] {
         ui.write_changed(button, "visible", flag(s.hardcore));
     }
@@ -1060,9 +1104,7 @@ fn list_window(ui: &Ui, list: TileId, tallest: f64) -> (usize, f64) {
 /// `list::counts`' step (the row's height on most lists, a little less on General's [observed:
 /// run07]): rows of another height leave it to the hand-built page.
 pub fn geometry(ui: &Ui, p: &Paths, list: TileId, rows: &[MadeRow], selected: usize, highlight: bool, top: usize) -> Result<Geometry, String> {
-    let mut places = Vec::with_capacity(rows.len());
-    let mut y = 0.0;
-    let mut tallest: f64 = 0.0;
+    let mut heights = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         let h = if row.explicit {
             num(ui, row.tile, "height")
@@ -1070,6 +1112,19 @@ pub fn geometry(ui: &Ui, p: &Paths, list: TileId, rows: &[MadeRow], selected: us
             let spacing = num(ui, row.tile, "_VerticalSpacing");
             num(ui, row.text, "height") + if spacing > 0.0 { spacing } else { ROW_SPACING }
         };
+        if h <= 0.0 {
+            return Err(format!("row {i} has no height"));
+        }
+        heights.push(h);
+    }
+    geometry_from_heights(ui, p, list, &heights, selected, highlight, top)
+}
+
+fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], selected: usize, highlight: bool, top: usize) -> Result<Geometry, String> {
+    let mut places = Vec::with_capacity(heights.len());
+    let mut y = 0.0;
+    let mut tallest: f64 = 0.0;
+    for (i, &h) in heights.iter().enumerate() {
         if h <= 0.0 {
             return Err(format!("row {i} has no height"));
         }
@@ -1084,24 +1139,24 @@ pub fn geometry(ui: &Ui, p: &Paths, list: TileId, rows: &[MadeRow], selected: us
     let (visible, height) = match p.tab {
         TabPaths::Status(st) => {
             let area = num(ui, st.container, "height");
-            let most = if tallest > 0.0 && area > 0.0 { ((area / tallest).floor() as usize).max(1) } else { rows.len().max(1) };
-            (most, rows.len().min(most) as f64 * tallest)
+            let most = if tallest > 0.0 && area > 0.0 { ((area / tallest).floor() as usize).max(1) } else { heights.len().max(1) };
+            (most, heights.len().min(most) as f64 * tallest)
         }
         _ => list_window(ui, list, base_row),
     };
-    let scrolls = (rows.len() > visible || y > height + 0.5) && !matches!(p.tab, TabPaths::Status(_));
+    let scrolls = (heights.len() > visible || y > height + 0.5) && !matches!(p.tab, TabPaths::Status(_));
     let counts = scrolls
-        .then(|| list::counts(&places.iter().map(|r| r.0).collect::<Vec<f64>>(), height))
+        .then(|| list::counts(heights, height))
         .filter(|c| c.delta.is_some());
     let uniform = places.iter().all(|r| tallest - r.0 <= 0.5);
     let most = counts.map_or(0, |c| c.most().round() as usize);
-    let top = if counts.is_some() { top.min(most) } else { top.min(rows.len().saturating_sub(visible)) };
+    let top = if counts.is_some() { top.min(most) } else { top.min(heights.len().saturating_sub(visible)) };
     let delta = counts.and_then(|c| c.delta).unwrap_or(0.0);
     let scroll_px = top as f64 * delta;
     let shown = if counts.is_none() {
-        0..rows.len().min(visible)
+        0..heights.len().min(visible)
     } else if uniform {
-        top..(top + visible).min(rows.len())
+        top..(top + visible).min(heights.len())
     } else {
         let first = places.iter().position(|&(h, ry)| ry >= scroll_px - 1.0 && ry + h <= scroll_px + height + 1.0);
         let last = places.iter().rposition(|&(h, ry)| ry >= scroll_px - 1.0 && ry + h <= scroll_px + height + 1.0);
@@ -1136,7 +1191,8 @@ pub fn geometry(ui: &Ui, p: &Paths, list: TileId, rows: &[MadeRow], selected: us
 }
 
 fn write_geometry(ui: &mut Ui, p: &Paths, list: TileId, rows: &[MadeRow], g: &Geometry, counted: &mut Vec<(TileId, f64)>) {
-    for (row, &(h, y)) in rows.iter().zip(&g.rows) {
+    for row in rows {
+        let Some(&(h, y)) = g.rows.get(row.index) else { continue };
         if !row.explicit {
             ui.write_changed(row.tile, "height", Value::Num(h));
         }
@@ -1238,7 +1294,8 @@ fn description_window(ui: &Ui, p: &Paths, desc: &Piece) -> layout::Rect {
 pub fn usable(ui: &Ui, p: &Paths, rows: &[MadeRow], shown: std::ops::Range<usize>, pieces: &[Piece]) -> Result<Option<Rect>, String> {
     let is_text = |x: &&Piece| matches!(x.look, Look::Text { .. });
     let mut wanted: Vec<(StatsTile, (f64, f64))> = Vec::with_capacity(rows.len() + p.tabs.len());
-    for (i, row) in rows.iter().enumerate().filter(|(i, _)| shown.contains(i)) {
+    for row in rows.iter().filter(|r| shown.contains(&r.index)) {
+        let i = row.index;
         let piece = pieces.iter().filter(is_text).find(|x| x.tile == row.text).ok_or_else(|| format!("row {i} is not shown"))?;
         let middle = row_fits(ui, row.tile, piece).ok_or_else(|| format!("row {i} does not fit"))?;
         // The EFF list's rows are only read.
@@ -1298,6 +1355,10 @@ pub(crate) struct Written {
     other_rows: Vec<MadeRow>,
     other_shown: Option<Vec<Row>>,
     other_geometry: Option<Geometry>,
+    /// Cached full-list measured row offsets for viewport pooling (`>= MIN_VIRTUALIZED_ROWS`),
+    /// keyed by `(list_tile, row_labels)` [design].
+    row_offsets: Option<(TileId, Vec<String>, list::RowOffsets)>,
+    other_row_offsets: Option<(TileId, Vec<String>, list::RowOffsets)>,
     /// The switch's words as the file has them, read once a menu.
     file_switch_word: Option<String>,
     /// The file and zoom each picture's size was written for ([`write_file_sizes`]).
@@ -1322,7 +1383,35 @@ pub(crate) struct Written {
     list_drawn: Option<f64>,
     /// Last `(tab, selected)` seen by [`page`], to keep variable-height selections in view.
     last_selected: Option<(usize, usize)>,
+    layout_revision: Option<LayoutRevision>,
+    measured_with: Option<super::draw::TextMetricsRevision>,
+    virtualize: bool,
+    layout_pieces: Vec<Piece>,
+    layout_desc_area: Option<Rect>,
     fallbacks: HashSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutRevision {
+    ui_instance: u64,
+    generation: u64,
+    metrics: super::draw::TextMetricsRevision,
+    tab: usize,
+    top: usize,
+    description: usize,
+}
+
+impl LayoutRevision {
+    fn read(ui: &Ui, view: &StatsView, tab: usize, fonts: &dyn PageFonts) -> Self {
+        Self {
+            ui_instance: ui.instance_id(),
+            generation: ui.value_gen(),
+            metrics: fonts.text_metrics(),
+            tab,
+            top: view.top[tab],
+            description: view.desc,
+        }
+    }
 }
 
 /// The decision every reader shares, and what the page keeps.
@@ -1376,6 +1465,15 @@ impl StatsTiles {
 
 /// What a pass needs of the fonts.
 pub(crate) trait PageFonts {
+    fn virtualize_lists(&self) -> bool {
+        false
+    }
+
+    fn text_metrics(&self) -> super::draw::TextMetricsRevision {
+        super::draw::TextMetricsRevision::default()
+    }
+
+
     /// One round of measuring the given text tiles, with the tree worked out.
     fn write_sizes(&mut self, ui: &mut Ui, texts: &[TileId], written: &mut SizesWritten) -> usize;
     /// The menu's pieces, as the drawing paints them.
@@ -1389,9 +1487,26 @@ pub(crate) trait PageFonts {
     fn text_size(&mut self, _font: f64, _text: &str, _wrap: Option<f64>) -> Option<(f64, f64)> {
         None
     }
+    fn row_text_heights(&mut self, font: f64, wrap: Option<f64>, labels: &[&str], keep_empty: bool) -> Option<Vec<f64>> {
+        labels.iter().map(|label| match (*label, keep_empty) {
+            ("", false) => Some(0.0),
+            ("", true) => self.text_size(font, " ", None).map(|(_, height)| height),
+            (label, _) => self.text_size(font, label, wrap).map(|(_, height)| height),
+        }).collect()
+    }
+
 }
 
 impl PageFonts for FontKit<'_> {
+    fn virtualize_lists(&self) -> bool {
+        FontKit::virtualize_lists(self)
+    }
+
+    fn text_metrics(&self) -> super::draw::TextMetricsRevision {
+        FontKit::text_metrics(self)
+    }
+
+
     fn write_sizes(&mut self, ui: &mut Ui, texts: &[TileId], written: &mut SizesWritten) -> usize {
         let size = self.menu_measure(&menus::fonts_of(ui, texts));
         menus::write_text_sizes_of(ui, texts, written, &size)
@@ -1405,6 +1520,15 @@ impl PageFonts for FontKit<'_> {
     fn text_size(&mut self, font: f64, text: &str, wrap: Option<f64>) -> Option<(f64, f64)> {
         Some(self.menu_measure(&[font])(font, text, wrap))
     }
+    fn row_text_heights(&mut self, font: f64, wrap: Option<f64>, labels: &[&str], keep_empty: bool) -> Option<Vec<f64>> {
+        let size = self.menu_measure(&[font]);
+        Some(labels.iter().map(|label| match (*label, keep_empty) {
+            ("", false) => 0.0,
+            ("", true) => size(font, " ", None).1,
+            (label, _) => size(font, label, wrap).1,
+        }).collect())
+    }
+
 }
 
 /// `filewidth` and `fileheight` of every picture under `menu`, once for each file and zoom it
@@ -1463,16 +1587,39 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         let fallbacks = std::mem::take(&mut w.fallbacks);
         *w = Written { menu: Some(p.menu), fallbacks, ..Default::default() };
     }
+    let virtualize = fonts.virtualize_lists();
+    if w.virtualize != virtualize {
+        for row in w.rows.drain(..).chain(w.other_rows.drain(..)) {
+            ui.unload_tile(row.tile);
+        }
+        w.rows_in = None;
+        w.virtualize = virtualize;
+        w.layout_revision = None;
+        w.layout_pieces.clear();
+        w.layout_desc_area = None;
+        w.sizes.clear();
+    }
+    if virtualize {
+        ui.update();
+        let metrics = fonts.text_metrics();
+        if w.measured_with.replace(metrics) != Some(metrics) {
+            w.sizes.clear();
+            w.layout_revision = None;
+        }
+    }
     w.paths = Some(p);
     let (list, other) = (p.list(), p.other_list());
     // Another list: its rows are its own, as with a new tree; General's two keep theirs.
     if w.rows_in != Some(list) {
         if other.is_some() && w.rows_in == other {
             std::mem::swap(&mut w.rows, &mut w.other_rows);
+            std::mem::swap(&mut w.row_offsets, &mut w.other_row_offsets);
         } else {
             for r in std::mem::take(&mut w.rows).into_iter().chain(std::mem::take(&mut w.other_rows)) {
                 ui.unload_tile(r.tile);
             }
+            w.row_offsets = None;
+            w.other_row_offsets = None;
         }
         w.rows_in = Some(list);
         w.shown = None;
@@ -1494,19 +1641,86 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
     let aimed = (tab == STATUS_TAB && view.status == 0).then(|| view.aimed()).flatten();
     let at = At { tab, reputation: view.reputation, status: view.status, highlight: view.highlight, selected: view.selected[tab], device, aimed };
     let rows = rows_of(snap, tab, at.reputation, at.status);
-    let wanted: Vec<(RowKey, &str)> = rows.iter().map(|r| (r.key, r.name.as_str())).collect();
+    let wanted: Vec<(usize, RowKey, &str)> = rows.iter().enumerate().map(|(i, r)| (i, r.key, r.name.as_str())).collect();
     let row_parts = p.row_parts();
-    if ensure_rows(ui, list, row_parts, &mut w.rows, &wanted)? {
+    // [design] Viewport pooling for long scrolling StatsMenu lists (Perks, General,
+    // Reputation): measure all row heights once from a single probe tile and instantiate
+    // only the visible viewport plus overscan (~24–32 row tiles instead of hundreds).
+    const STATS_OVERSCAN: usize = 8;
+    let active_offsets: Option<list::RowOffsets> = if virtualize && !matches!(p.tab, TabPaths::Status(_)) && rows.len() >= list::MIN_VIRTUALIZED_ROWS {
+        let labels: Vec<String> = rows.iter().map(row_string).collect();
+        let reuse = w.row_offsets.as_ref().is_some_and(|(l, prev, off)| *l == list && *prev == labels && !off.stale(ui, fonts.text_metrics()));
+        if !reuse {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            w.row_offsets = list::template_offsets_stats(ui, list, row_parts.0, row_parts.1, &refs, ROW_SPACING, fonts)
+                .map(|off| (list, labels, off));
+        }
+        w.row_offsets.as_ref().map(|(_, _, off)| off.clone())
+    } else {
+        w.row_offsets = None;
+        None
+    };
+    let active_wanted: &[(usize, RowKey, &str)] = if let Some(ref offsets) = active_offsets {
+        let heights = offsets.heights();
+        // Keep selected row in view before choosing the pooled window so keyboard/pad
+        // navigation materializes the destination window on the very same pass.
+        if let Ok(pre_g) = geometry_from_heights(ui, &p, list, &heights, at.selected, view.highlight, view.top[tab]) {
+            if let Some(c) = pre_g.counts {
+                let delta = c.delta.unwrap_or(0.0);
+                if w.last_selected != Some((tab, at.selected)) {
+                    if let Some(&(h, ry)) = pre_g.rows.get(at.selected) {
+                        let want = list::keep_row_shown(view.top[tab] as f64, ry, h, pre_g.list, delta, c.most()).round() as usize;
+                        if want != view.top[tab] {
+                            view.top[tab] = want;
+                        }
+                    }
+                }
+            }
+            let shown = geometry_from_heights(ui, &p, list, &heights, at.selected, view.highlight, view.top[tab])
+                .map(|g| g.shown)
+                .unwrap_or(pre_g.shown);
+            let range = if shown.is_empty() {
+                0..24.min(wanted.len())
+            } else {
+                shown.start.saturating_sub(STATS_OVERSCAN)..(shown.end + STATS_OVERSCAN).min(wanted.len())
+            };
+            &wanted[range]
+        } else {
+            &wanted
+        }
+    } else {
+        &wanted
+    };
+    if ensure_rows(ui, list, row_parts, &mut w.rows, active_wanted)? {
         // Rows made or gone: nothing written, measured or checked for the last set holds.
         w.shown = None;
         w.geometry = None;
     }
-    // General's other list keeps its rows too [observed: run07, the 43 in both modes].
+    // General's other list keeps its rows too [observed: run07, the 43 in both modes],
+    // pooled to the top viewport window when long so opening General stays fast [design].
     let mut changed = false;
+    let mut other_offsets_used: Option<list::RowOffsets> = None;
     if let Some(other) = other {
         let data = rows_of(snap, tab, !at.reputation, at.status);
-        let wanted: Vec<(RowKey, &str)> = data.iter().map(|r| (r.key, r.name.as_str())).collect();
-        if ensure_rows(ui, other, row_parts, &mut w.other_rows, &wanted)? {
+        let wanted: Vec<(usize, RowKey, &str)> = data.iter().enumerate().map(|(i, r)| (i, r.key, r.name.as_str())).collect();
+        if virtualize && data.len() >= list::MIN_VIRTUALIZED_ROWS {
+            let labels: Vec<String> = data.iter().map(row_string).collect();
+            let reuse = w.other_row_offsets.as_ref().is_some_and(|(l, prev, off)| *l == other && *prev == labels && !off.stale(ui, fonts.text_metrics()));
+            if !reuse {
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                w.other_row_offsets = list::template_offsets_stats(ui, other, row_parts.0, row_parts.1, &refs, ROW_SPACING, fonts)
+                    .map(|off| (other, labels, off));
+            }
+            other_offsets_used = w.other_row_offsets.as_ref().map(|(_, _, off)| off.clone());
+        } else {
+            w.other_row_offsets = None;
+        }
+        let other_wanted = if other_offsets_used.is_some() {
+            &wanted[..24.min(wanted.len())]
+        } else {
+            &wanted[..]
+        };
+        if ensure_rows(ui, other, row_parts, &mut w.other_rows, other_wanted)? {
             w.other_shown = None;
             w.other_geometry = None;
         }
@@ -1522,6 +1736,15 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         write_model(ui, &p, &w.rows, &shown);
         w.shown = Some(shown);
         w.tell = true;
+        w.layout_revision = None;
+    }
+    if virtualize && late && !w.tell {
+        ui.update();
+        if w.layout_revision == Some(LayoutRevision::read(ui, view, tab, fonts)) {
+            tiles.pieces.clone_from(&w.layout_pieces);
+            tiles.desc_area = w.layout_desc_area;
+            return Ok(p.menu);
+        }
     }
     if changed || late {
         write_file_sizes(ui, p.menu, &mut w.file_sizes, &mut w.file_texels, fonts);
@@ -1544,7 +1767,15 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
         write_frame(ui, &p, device, &mut w.flat);
         ui.update();
-        let mut g = geometry(ui, &p, list, &w.rows, at.selected, view.highlight, view.top[tab])?;
+        let highlight = view.highlight;
+        let compute_g = |ui: &Ui, top: usize| -> Result<Geometry, String> {
+            if let Some(ref offsets) = active_offsets {
+                geometry_from_heights(ui, &p, list, &offsets.heights(), at.selected, highlight, top)
+            } else {
+                geometry(ui, &p, list, &w.rows, at.selected, highlight, top)
+            }
+        };
+        let mut g = compute_g(ui, view.top[tab])?;
         // The file's count of the rows, for the model's scroll; what it held is kept in range.
         view.set_rows_shown(tab, g.visible);
         view.set_scroll_most(tab, g.counts.map(|c| c.most().round() as usize));
@@ -1557,7 +1788,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
                     let want = list::keep_row_shown(view.top[tab] as f64, ry, h, g.list, delta, c.most()).round() as usize;
                     if want != view.top[tab] {
                         view.top[tab] = want;
-                        g = geometry(ui, &p, list, &w.rows, at.selected, view.highlight, view.top[tab])?;
+                        g = compute_g(ui, view.top[tab])?;
                     }
                 }
             }
@@ -1573,7 +1804,15 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
             w.tell = true;
         }
         // The other list is out of sight: what it cannot lay out sends nothing back.
-        if let Some(g) = other.and_then(|o| geometry(ui, &p, o, &w.other_rows, 0, false, 0).ok().map(|g| (o, g))) {
+        let other_g = other.and_then(|o| {
+            let res = if let Some(ref offsets) = other_offsets_used {
+                geometry_from_heights(ui, &p, o, &offsets.heights(), 0, false, 0)
+            } else {
+                geometry(ui, &p, o, &w.other_rows, 0, false, 0)
+            };
+            res.ok().map(|g| (o, g))
+        });
+        if let Some(g) = other_g {
             if w.other_geometry.as_ref() != Some(&g.1) {
                 write_geometry(ui, &p, g.0, &w.other_rows, &g.1, &mut w.counted);
                 list::write_value(ui, g.0, 0.0);
@@ -1613,6 +1852,11 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
         tiles.pieces = pieces;
         let w = &mut tiles.written;
+        if virtualize {
+            w.layout_revision = Some(LayoutRevision::read(ui, view, tab, fonts));
+            w.layout_pieces.clone_from(&tiles.pieces);
+            w.layout_desc_area = tiles.desc_area;
+        }
         if std::mem::take(&mut w.tell) {
             info!("{}", describe(ui, &p, w));
         }
@@ -1695,7 +1939,11 @@ fn describe(ui: &Ui, p: &Paths, w: &Written) -> String {
     let status = s.status.as_ref().map_or(String::new(), |st| {
         let bars: Vec<String> = st.limbs.iter().map(|c| n(*c)).collect();
         let hints: Vec<String> = st.hints.iter().filter(|h| h.shown).map(|h| format!("{} {} {}", h.words, h.key, if h.lit { "lit" } else { "dim" })).collect();
-        format!("limbs {}, hints {}, rads {}, hardcore {}, ", bars.join(" "), hints.join(" and "), crate::pipboy::stats::model::whole(st.meter), if st.hardcore { "on" } else { "off" })
+        let whole = crate::pipboy::stats::model::whole;
+        let needs: Vec<String> = st.need_meters.iter().map(|v| whole(*v)).collect();
+        // The needs only in Hardcore, so the line outside it reads as it always did.
+        let hardcore = if st.hardcore { format!("on (needs {})", needs.join(" ")) } else { "off".to_string() };
+        format!("limbs {}, hints {}, rads {}, hardcore {hardcore}, ", bars.join(" "), hints.join(" and "), whole(st.meter))
     });
     let side = match (&s.general, s.rows.get(s.at.selected).and_then(|r| r.badge.as_deref())) {
         (Some(g), _) if s.at.reputation => format!("reputation picture {}, switch {}, ", g.rep_picture, g.switch_word),
@@ -1873,8 +2121,8 @@ pub fn stats_tile(ui: &Ui, p: &Paths, rows: &[MadeRow], tile: TileId) -> Option<
     };
     let mut at = Some(tile);
     while let Some(t) = at {
-        if let Some(i) = rows.iter().position(|r| r.tile == t).filter(|_| status.is_none()) {
-            return Some(StatsTile::Row(i));
+        if let Some(r) = rows.iter().find(|r| r.tile == t).filter(|_| status.is_none()) {
+            return Some(StatsTile::Row(r.index));
         }
         if let Some(st) = status {
             if let Some(i) = st.subs.iter().position(|&x| x == t) {
@@ -3217,7 +3465,10 @@ mod tests {
             assert_eq!(num(&ui, sub, "visible"), 1.0);
         }
         assert_eq!(num(&ui, st.container, "user0"), 3.0);
-        assert_eq!(num(&ui, menu, "user1"), 710.0, "the page's own meter");
+        // RAD's arrow keeps the rads; each need's arrow reads its own trait (#6524).
+        assert_eq!(num(&ui, menu, "user1"), s.rads, "the rads stay on user1 on a need's page");
+        assert_eq!((num(&ui, menu, "user11"), num(&ui, menu, "user12"), num(&ui, menu, "user13")), (710.0, 0.0, 130.0));
+        assert_eq!(num(&ui, menu, "user2"), 1000.0);
         assert_eq!((text(&ui, st.needs[0][0], "string"), text(&ui, st.needs[1][0], "string")), ("710".to_string(), String::new()));
         assert_eq!(text(&ui, st.needs[2][2], "string"), "1000");
         assert!(describe(&ui, t.written.paths.as_ref().unwrap(), &t.written).contains("Status H2O from tiles"));
@@ -4060,5 +4311,36 @@ mod tests {
         app.world_mut().resource_mut::<PipBoyScreen>().pointer = Some(Vec2::new(746.0, 355.0));
         app.update();
         assert_eq!(app.world().resource::<StatsView>().aimed(), Some(2));
+    }
+
+    #[test]
+    fn stats_list_template_extra_modifier_is_seeded_from_mark_without_changing_vanilla() {
+        let mut s = snap();
+        s.special[0].mark = Some("(+)".into());
+        s.special[1].mark = Some("(-)".into());
+        s.special[2].mark = None;
+
+        // Vanilla fixture has no `stats_list_template_extra` child and keeps existing row traits.
+        let (mut ui_vanilla, mut v_vanilla, mut t_vanilla) = (tree(), view(), StatsTiles::default());
+        run(&mut ui_vanilla, &s, &mut v_vanilla, true, &mut t_vanilla).unwrap();
+        assert!(find_named(&ui_vanilla, t_vanilla.written.rows[0].tile, "stats_list_template_extra").is_none());
+        assert_eq!(text(&ui_vanilla, t_vanilla.written.rows[0].tile, "user2"), "(+)");
+
+        // Modded template injects `stats_list_template_extra` with `_Modifier`.
+        let modded = |x: &str| {
+            x.replace(
+                r#"<text name="ListItemText"><string>Row</string></text>"#,
+                r#"<text name="ListItemText"><string>Row</string></text><rect name="stats_list_template_extra"><_Modifier>0</_Modifier></rect>"#,
+            )
+        };
+        let (mut ui_mod, mut v_mod, mut t_mod) = (tree_changed(modded), view(), StatsTiles::default());
+        run(&mut ui_mod, &s, &mut v_mod, true, &mut t_mod).unwrap();
+        let modifier_at = |idx: usize| {
+            let extra = find_named(&ui_mod, t_mod.written.rows[idx].tile, "stats_list_template_extra").unwrap();
+            num(&ui_mod, extra, "_Modifier")
+        };
+        assert_eq!(modifier_at(0), 1.0, "positive mark seeds _Modifier = 1");
+        assert_eq!(modifier_at(1), 0.0, "negative mark seeds _Modifier = 0");
+        assert_eq!(modifier_at(2), 0.0, "unmarked row keeps _Modifier = 0");
     }
 }

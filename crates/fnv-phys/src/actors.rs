@@ -88,6 +88,11 @@ impl PartCapsule {
     pub fn is_finite(&self) -> bool {
         self.a.iter().chain(&self.b).all(|v| v.is_finite()) && self.radius.is_finite()
     }
+
+    /// Centre of the part capsule segment, game units.
+    pub fn center(&self) -> [f32; 3] {
+        [(self.a[0] + self.b[0]) * 0.5, (self.a[1] + self.b[1]) * 0.5, (self.a[2] + self.b[2]) * 0.5]
+    }
 }
 
 /// The part index of a whole-actor capsule.
@@ -499,38 +504,28 @@ impl PhysWorld {
     /// (the torso of a person), the first of equally wide ones (a part's own chain comes
     /// before its side branches, which share its radius: a creature's legs), else the
     /// middle of its capsule. Game units.
+    ///
+    /// Reads directly from the submitted `parts` rather than Rapier collider positions so
+    /// standalone hit volumes stay accurate before the next `flush_hit_volumes()` pass.
     pub fn actor_aim_point(&self, form_id: u32) -> Option<[f32; 3]> {
         let a = self.actors.get(&form_id)?;
-        let widest = a.colliders.iter().filter(|c| c.1 != WHOLE).reduce(|best, c| if c.3 > best.3 { c } else { best });
-        match widest.and_then(|c| self.w.colliders.get(c.0)) {
-            Some(co) => {
-                let t = co.position().translation / self.k;
-                Some([t.x, t.y, t.z])
-            }
-            None => Some(a.volume.center()),
-        }
+        let widest = a.parts.iter().filter(|p| p.part != WHOLE).reduce(|best, p| if p.radius > best.radius { p } else { best });
+        Some(widest.map_or_else(|| a.volume.center(), PartCapsule::center))
     }
 
     /// The centres of an actor's body part capsules, widest first (none without parts),
     /// game units.
     pub fn actor_part_centers(&self, form_id: u32) -> Vec<[f32; 3]> {
         let Some(a) = self.actors.get(&form_id) else { return Vec::new() };
-        let mut caps: Vec<(f32, [f32; 3])> = a
-            .colliders
-            .iter()
-            .filter(|c| c.1 != WHOLE)
-            .filter_map(|c| self.w.colliders.get(c.0).map(|co| (c.3, co.position().translation / self.k)))
-            .map(|(r, t)| (r, [t.x, t.y, t.z]))
-            .collect();
+        let mut caps: Vec<(f32, [f32; 3])> = a.parts.iter().filter(|p| p.part != WHOLE).map(|p| (p.radius, p.center())).collect();
         caps.sort_by(|x, y| y.0.total_cmp(&x.0));
         caps.into_iter().map(|c| c.1).collect()
     }
 
     /// The centre of an actor's first capsule for body part `part`, game units.
     pub fn actor_part_center(&self, form_id: u32, part: u8) -> Option<[f32; 3]> {
-        let c = self.actors.get(&form_id)?.colliders.iter().find(|c| c.1 == part && part != WHOLE)?;
-        let t = self.w.colliders.get(c.0)?.position().translation / self.k;
-        Some([t.x, t.y, t.z])
+        let p = self.actors.get(&form_id)?.parts.iter().find(|p| p.part == part && part != WHOLE)?;
+        Some(p.center())
     }
 
     /// The body state of an actor's hit volume.
@@ -572,5 +567,48 @@ mod hitvol_eps_tests {
         w.set_actor_parts(0x100, v, &head_turn);
         assert_eq!(w.refresh_stats().hitvol_written, 3);
         assert_eq!(w.refresh_stats().hitvol_skipped, 3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PhysParams;
+
+    #[test]
+    fn part_centers_reflect_submitted_parts_before_flush() {
+        for standalone in [true, false] {
+            let mut w = PhysWorld::new(PhysParams::default());
+            w.set_standalone_hit_volumes(standalone);
+            let vol = HitVolume { feet: [150.0, 0.0, 30.0], radius: 30.0, height: 160.0, dead: false };
+            let head = PartCapsule { part: 0, a: [148.0, 4.0, 117.0], b: [148.0, 4.0, 123.0], radius: 6.0 };
+            let torso = PartCapsule { part: 1, a: [150.0, -2.0, 95.0], b: [150.0, -2.0, 105.0], radius: 10.0 };
+            let arm = PartCapsule { part: 2, a: [150.0, 12.0, 97.0], b: [150.0, 12.0, 103.0], radius: 10.0 };
+
+            // Without calling `update_queries()` or `step()`, part queries must already return
+            // the submitted capsule midpoints rather than the unflushed `feet` origin.
+            w.set_actor_parts(0x10, vol, &[head, torso, arm]);
+            assert_eq!(w.actor_aim_point(0x10), Some([150.0, -2.0, 100.0]), "standalone={standalone}: widest (tie -> first)");
+            assert_eq!(
+                w.actor_part_centers(0x10),
+                vec![[150.0, -2.0, 100.0], [150.0, 12.0, 100.0], [148.0, 4.0, 120.0]],
+                "standalone={standalone}: widest first, stable on ties"
+            );
+            assert_eq!(w.actor_part_center(0x10, 0), Some([148.0, 4.0, 120.0]));
+            assert_eq!(w.actor_part_center(0x10, 1), Some([150.0, -2.0, 100.0]));
+            assert_eq!(w.actor_part_center(0x10, WHOLE), None);
+
+            // Moving parts in place updates queries immediately without flushing.
+            let moved_head = PartCapsule { part: 0, a: [160.0, 0.0, 127.0], b: [160.0, 0.0, 133.0], radius: 12.0 };
+            w.set_actor_parts(0x10, vol, &[moved_head, torso]);
+            assert_eq!(w.actor_aim_point(0x10), Some([160.0, 0.0, 130.0]), "standalone={standalone}: moved widest part");
+            assert_eq!(w.actor_part_center(0x10, 0), Some([160.0, 0.0, 130.0]));
+
+            // Reverting to a whole-actor volume clears parts and falls back to volume center.
+            w.set_actor_volume(0x10, vol);
+            assert_eq!(w.actor_aim_point(0x10), Some(vol.center()));
+            assert!(w.actor_part_centers(0x10).is_empty());
+            assert_eq!(w.actor_part_center(0x10, 0), None);
+        }
     }
 }

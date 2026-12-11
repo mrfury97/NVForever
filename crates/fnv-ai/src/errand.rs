@@ -435,11 +435,13 @@ impl Ai {
             for r in cells_around(game, centre, area.radius) {
                 consider(game, r, &mut found);
             }
-            // The player, when the package looks for actors.
-            if matches!(wanted, Wanted::Type(14 | 28)) {
-                consider(game, FormId::PLAYER_REF, &mut found);
-                found.retain(|(_, r)| *r != FormId::PLAYER_REF);
-            }
+            // The player is found only by a package that names them (`Wanted::Reference`,
+            // Cachino's, #2473), not by one looking for NPCs or "Actors: Any" (object types
+            // 14 / 28) or any other kind (#7076) [hypothesis: whether the masters' four NPC
+            // and one Actors: Any Find packages mean the player too is open, packages.md
+            // §3.1]. The area's references hold no player (no plugin places one,
+            // `World::initial`): this line only says so.
+            found.retain(|(_, r)| *r != FormId::PLAYER_REF);
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         found.dedup_by_key(|x| x.1);
@@ -637,7 +639,8 @@ impl Ai {
         let items: Vec<FormId> = carried(game, stock).into_iter().filter(|i| *i != CAPS && game.sells(vendor, *i) && item_wanted(game, stock, *i, wanted)).collect();
         let mut best: Option<(u32, FormId)> = None;
         for item in items {
-            let price = buying_price(game, buyer, item);
+            let base = buying_price(game, buyer, item);
+            let price = game.barter_quote(vendor, item, true, f64::from(base)).round() as u32;
             if price <= caps && best.is_none_or(|(p, i)| (price, item) < (p, i)) {
                 best = Some((price, item));
             }
@@ -676,7 +679,13 @@ impl Ai {
             Wanted::Nothing => None,
             w => {
                 let area = Area { centre: Some(centre), radius: u.area.radius };
-                let found = self.objects(game, actor, w, &area, centre, false, true, false, feet);
+                // Nearest to the package's location, not to the actor: The King, coming up
+                // from his throne, took a floor mattress a floor below the suite chair his
+                // package names (#6936) [hypothesis: the original's pick is not observed].
+                // An "in cell" location (no radius) has no point to measure from: nearest
+                // to the actor there.
+                let from = if u.area.radius.is_finite() { centre } else { feet };
+                let found = self.objects(game, actor, w, &area, centre, false, true, false, from);
                 found.into_iter().map(|x| x.1).filter(|r| free(game, *r)).filter(|r| !u.sit_down || sit(game, *r)).find(|r| self.furniture.fits_assigned(game, actor, *r))
             }
         };

@@ -383,6 +383,23 @@ impl Inventory {
         self.take(item, n).iter().map(|g| g.1).sum()
     }
 
+    /// Whether a removal of these units would include the equipped group.
+    pub fn take_would_unequip(&self, item: FormId, n: i32, pick: Pick) -> bool {
+        let Some(stack) = self.items.get(&item).filter(|_| self.is_equipped(item)) else { return false };
+        let mut remaining = n;
+        let mut equipped = false;
+        for &(extra, count) in &stack.groups {
+            if extra.picked(pick) {
+                if extra.equipped {
+                    equipped = true;
+                } else {
+                    remaining = remaining.saturating_sub(count);
+                }
+            }
+        }
+        equipped && remaining > 0
+    }
+
     /// Every unit of `item` carried, live ones ([`Extra::live`]) included.
     pub fn count(&self, item: FormId) -> i32 {
         self.items.get(&item).map_or(0, Stack::total)

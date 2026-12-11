@@ -160,6 +160,7 @@ pub fn drop_me(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let Some(key @ InstKey::Item { holder, item }) = ctx.inst else {
         return Err("DropMe outside the script of an inventory item".into());
     };
+    g.itr_before_weapon_stack_drop(holder, item, 1, fnv_sim::inventory::Pick::ANY);
     let made = g.world.drop_item_fresh(holder, item, 1).map_err(|e| e.to_string())?;
     if !made.is_empty() {
         g.emit(EventKind::ItemRemoved { from: holder, item, count: 1, silent: false });
@@ -185,6 +186,7 @@ pub fn drop(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if n <= 0 {
         return none();
     }
+    g.itr_before_weapon_stack_drop(actor, item, n, fnv_sim::inventory::Pick::ANY);
     let made = g.world.drop_item(actor, item, n).map_err(|e| e.to_string())?;
     g.emit(EventKind::ItemRemoved { from: actor, item, count: n, silent: false });
     for r in made {

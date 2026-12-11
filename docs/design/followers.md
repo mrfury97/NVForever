@@ -89,7 +89,8 @@ are not built.
   the player) becomes the companion's enemy too.
 - **Joining the player's fights** (`Game::teammates_assist`, with `Game::call_allies` after
   each round of measurements): a teammate that perceives the player (band Detected) gets an
-  alarm at every actor in a combat state with the player on its target list, so it goes
+  alarm at every actor in a combat state with the player or another teammate on its target
+  list (#7068), so it goes
   Alert, searches and fights when it detects that actor [design: the alarm as for an ally's
   Assistance (combat-ai.md §10.3), without the Assistance check: a teammate acts "as if in
   the player faction"]. Log: `provocation: CraigBooneREF … helps the player against …`.
@@ -104,7 +105,9 @@ are not built.
 
 A teammate is the player's ally (`Game::reaction_to`, combat-ai.md §10.1): in combat it
 ignores the player's hits, out of combat it lets 3 pass (iAllyHitNonCombatAllowed)
-[documented: GECK wiki Friendly Fire; hypothesis: that teammates count as allies]. The hire
+[documented: GECK wiki Friendly Fire; hypothesis: that teammates count as allies]. Two
+teammates are allies of each other too, whatever their factions (#7068) [hypothesis: as
+two members of the player faction would be]; a Frenzied one is no one's ally. The hire
 scripts also call `SetIgnoreFriendlyHits 1`, and an actor that ignores friendly hits lets
 every hit by an ally or friend pass (already built). Log: `provocation: CraigBooneREF …
 ignores a hit by the player: it ignores friendly hits`.
@@ -114,7 +117,10 @@ ignores a hit by the player: it ignores friendly hits`.
 - **OpenTeammateContainer** (26 calls, companions' "let's trade equipment" lines): the
   container menu on the companion's inventory, for teammates, or anyone with the flag 1
   [documented: GECK wiki]. The menu waits for the conversation to end [design]. Taking from
-  an actor's inventory is not theft (crime-karma.md).
+  an actor's inventory is not theft (crime-karma.md). What the player gives a teammate
+  stops at its Carry Weight, with its name and the load order's `sTeammateOverencumbered`
+  (#7067): One is refused whole, the whole stack and Store All give what fits, a
+  weightless item always fits [hypothesis] (`MenuModel::teammate_capacity`).
 - **The companion wheel** (built 2026-10-19, docs/spec-notes/companion-wheel.md): its
   commands say the companions' own VNPCFollowers command lines, whose scripts set Waiting,
   IsFollowingLong, FollowerSwitchAggressive and the combat style; a passive companion

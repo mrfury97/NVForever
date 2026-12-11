@@ -1598,6 +1598,54 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   scenarios that quote the start line now expect `hand-built HUD hidden` with nothing
   after it.
 
+### 14.3 Script relocation of `HUDMainMenu/Info` and `ReticleCenter` (#6842)
+
+- [design] **Write-on-change layout traits**: `HUDMainMenu/Info` (and its `InfoWrap`
+  wrapper when present) and `HUDMainMenu/ReticleCenter` seed their engine-owned `x`/`y`
+  layout traits once at HUD build time via `Ui::seed_code_trait` and write them each frame
+  only when the computed layout value changes (`Ui::write_changed`). Startup or runtime
+  script relocations via `SetUIFloat` (for example, **Dynamic Interaction Prompts** v1.6,
+  Nexus Mods `#91449` [observed: `nvse/plugins/scripts/ln_DynamicInteractionPrompts.txt`,
+  `DIP_HandlerUDF.gek`, `DIP_ProcessUDF.gek`], which moves `HUDMainMenu/ReticleCenter`
+  `x`/`y` offscreen when hiding the vanilla crosshair and reads/modifies
+  `HUDMainMenu/Info` children; and **JLM Grab Tweak** v1.1.0, Nexus Mods `#83847`
+  [observed: `NVSE/user_defined_functions/JLMGrabCrosshair.txt`, `JLMGrabHide.txt`,
+  `JLMGrabShow.txt`], which toggles `HUDMainMenu/Info/visible` and
+  `HUDMainMenu/InfoWrap/Info/visible`) therefore
+  persist across steady frames while still updating on resolution or UI-scale changes.
+- [design] **Suppression of hand-built prompt and crosshair**: in `reticle::draw`, the
+  hand-built crosshair prompt is suppressed whenever `hud_info_suppressed` sees `Info` or
+  `InfoWrap` hidden (`visible == 0` while `HUDMainMenu` is visible, or `alpha <= 0`) or
+  moved outside the virtual viewport (`tile_hidden_or_offscreen`), and the hand-built
+  crosshair is suppressed whenever `hud_reticle_suppressed` sees `ReticleCenter` hidden or
+  offscreen. Unmodded vanilla installs leave both tiles visible and onscreen, so vanilla
+  rendering is unchanged.
+- [design] **Thresholds in `hud_info_suppressed`**: when screen dimensions are unavailable,
+  both `tile_hidden_or_offscreen` and `hud_info_suppressed` fall back to a `1707 × 960`
+  virtual viewport (16:9 at 960 interface units high). As defense-in-depth for scripts that
+  push `Info`'s caption children (`justify_center_text:2`, `justify_center_hotrect`) far
+  offscreen rather than moving `Info` itself, `hud_info_suppressed` also treats child
+  positions outside a `±1000` margin (`x <= -1000`, `x >= view_w + 1000`, `y <= -1000`, or
+  `y >= 1960` at the 960-unit reference height) as suppressed.
+- [design] **Why `HardcoreMode` is the model to follow**: on `main`,
+  `crates/fnv-game/src/ui_hud.rs` already writes the `HardcoreMode` need-word `string`
+  traits (`Dehydration`, `Hunger`, `Sleep`, `Rads`, `LMBs`) only on change via
+  `Ui::write_changed`. That behaviour is backed by the `jip-probes` `gaps1` observation
+  (§14; golden `gaps1.json`), where `SetUIString "HUDMainMenu/HardcoreMode/Dehydration/string"`
+  persisted across frames (`"NVF one"`, then `"NVF 2"`) until the probe wrote `"H20"`
+  back — showing the original game keeps a script's write on those tiles until the HUD's
+  own value changes. Following that same `Ui::write_changed` pattern for
+  `HUDMainMenu/Info` and `ReticleCenter` coordinates preserves startup and runtime script
+  relocations without needing per-frame script re-writes.
+- [hypothesis] **The prompt flag before the crosshair events**: DIP's OnCrosshairOn handler
+  (`DIP_HandlerUDF.gek`) draws its prompt only when `GetIsActivationPromptShown` is 1 (or
+  the target is the one it last prompted for), so the original must have the flag for
+  the new target when the event runs. `activate::find_target` therefore sets
+  `senses.activation_prompt_shown` for this frame's target first and only then publishes
+  the crosshair reference (OnCrosshairOff/On). Before, the handler read the last frame's
+  flag: a look from nothing to a door read 0 and DIP's prompt never showed. Test:
+  `activate::tests::crosshair_prompt_tests::on_crosshair_on_handlers_read_the_new_targets_prompt_flag`.
+
 ## 15. The grenade indicator (2026-11-13, #1891)
 
 - **The files** [documented: `menus\main\hud_main_menu.xml`, `menus\prefabs\HUDTemplates.xml`]:

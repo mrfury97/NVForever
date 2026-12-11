@@ -767,6 +767,36 @@ fn a_talking_activators_own_line_and_its_actors_line_cut_each_other() {
     no_errors(&g);
 }
 
+/// A script's SayTo through a talking activator (#7075) is refused only where its line
+/// would be cut: the activator must be there, its talking actor need not be. A disabled
+/// Benny still speaks through it; a disabled activator says nothing, runs no begin script,
+/// and its SayToDone still runs.
+#[test]
+fn a_talking_activators_scripted_line_needs_the_activator_there_not_its_actor() {
+    let f = fixture();
+    let speaker = FormId(SPEAKER_REF);
+    let benny = FormId(BENNY_REF);
+    let mut g = game(&f);
+    call(&mut g, speaker, OP_SET_TALKING_ACTOR, &[ArgValue::Value(Value::Ref(BENNY_REF))]);
+    g.world.set_enabled(benny, false).unwrap();
+    assert_eq!(g.say_by_script(speaker, Some(P), FormId(T_SAY), true), Some(FormId(L_SAY_BENNY)));
+    g.tick();
+    assert!(g.speech.iter().any(|s| s.speaker == benny && s.through == Some(speaker)), "the line goes on");
+    // The activator disabled: refused up front.
+    let mut g = game(&f);
+    call(&mut g, speaker, OP_SET_TALKING_ACTOR, &[ArgValue::Value(Value::Ref(BENNY_REF))]);
+    g.world.set_enabled(speaker, false).unwrap();
+    let begin = g.world.global(FormId(G_BEGIN)).ok();
+    let from = g.events.len();
+    assert_eq!(g.say_by_script(speaker, Some(P), FormId(T_SAY), true), None);
+    assert!(g.speech.is_empty());
+    assert!(!g.events[from..].iter().any(|e| matches!(e.kind, EventKind::LineStarted { .. })), "no line starts");
+    assert_eq!(g.world.global(FormId(G_BEGIN)).ok(), begin, "no begin script ran");
+    g.tick();
+    let done = g.events[from..].iter().filter(|e| matches!(&e.kind, EventKind::BlockRun { block, on: Some(r), .. } if block == "SayToDone" && *r == speaker)).count();
+    assert_eq!(done, 1, "the refused SayTo still ends");
+}
+
 /// A conversation's line through a talking activator cuts the activator's own line, as a
 /// Say through it does (#2768): an actor talks to the loudspeaker while it says its own
 /// line, and Benny's answer through it takes over.
@@ -906,11 +936,17 @@ fn a_bare_activate_in_gamemode_uses_the_last_activator() {
         })
         .collect();
     assert_eq!(talks, vec![(P, Json::from("talk"))], "one default activation by the player");
-    // A reference nobody activated has no action reference: a bare Activate does nothing.
+    // A reference nobody activated has no action reference: a bare Activate is a silent no-op.
     let mut g = game(&f);
     let ctx = Ctx { unit: "test".into(), opcode: 0x100D, on: Some(FormId(INTERCOM_REF)), self_ref: Some(FormId(INTERCOM_REF)), action_ref: None, quest: None, inst: None, in_condition: false };
     g.call_function(&ctx, &[]);
+    no_errors(&g);
     assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::Activated { .. })));
+    // Explicit ActionRef still activates cleanly.
+    let ctx_with_action = Ctx { action_ref: Some(P), ..ctx };
+    g.call_function(&ctx_with_action, &[]);
+    no_errors(&g);
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::Activated { reference, by, .. } if reference == FormId(INTERCOM_REF) && by == P)));
 }
 
 /// The runner opens the conversation a talking activator's GameMode starts with a bare

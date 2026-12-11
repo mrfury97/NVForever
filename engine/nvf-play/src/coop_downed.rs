@@ -96,12 +96,35 @@ pub struct CoopPeerActors(pub std::collections::BTreeMap<u8, fnv_sim::FormId>);
 #[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
 pub struct CoopMeltdown(pub std::collections::BTreeSet<fnv_sim::FormId>);
 
+/// The seat this game has in a co-op session, kept by `nvforever`'s `coop.rs` (both false
+/// outside co-op). The host's world is the one world: what only the host may make (an NPC's
+/// death drop, `crate::combat`) is made there and replicated, never in a guest's game.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoopSeat {
+    pub host: bool,
+    pub guest: bool,
+}
+
+/// The first reference of the engine-only puppets that stand for the other players on a
+/// game that has no stand-in actor for them (a guest's; the puppet of player `id` is
+/// `PUPPET_BASE + id`).
+pub const PUPPET_BASE: u32 = 0xFE00_C000;
+/// How many puppet references there are (a lobby has far fewer players).
+pub const PUPPET_COUNT: u32 = 0x100;
+
+/// Whether reference `id` is a player's actor in any game: the player's own, a host's
+/// stand-in for another player (`coop_actors`), or a puppet of one. A player's weapon is
+/// that player's, so none of these ever drops one as it goes down or dies [design].
+pub fn is_player_actor(id: u32, stand_in: bool) -> bool {
+    id == fnv_sim::FormId::PLAYER_REF.0 || stand_in || (PUPPET_BASE..PUPPET_BASE + PUPPET_COUNT).contains(&id)
+}
+
 
 pub struct CoopDownedPlugin;
 
 impl Plugin for CoopDownedPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DownedScreen>().init_resource::<SyncingScreen>().init_resource::<DownedPlayers>().init_resource::<CoopPeerActors>().init_resource::<CoopMeltdown>();
+        app.init_resource::<DownedScreen>().init_resource::<SyncingScreen>().init_resource::<DownedPlayers>().init_resource::<CoopPeerActors>().init_resource::<CoopMeltdown>().init_resource::<CoopSeat>();
         if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
             app.add_systems(Update, (draw, draw_syncing).in_set(PlaySet::Ui));
         }
@@ -232,5 +255,29 @@ mod tests {
         assert_eq!(Downed::Waiting { seconds: 42 }.lines("E)"), ("Respawn in 42".into(), Some("or wait for a revive"), true));
         assert_eq!(Downed::Ready { by: Some("Emi".into()) }.lines("F)"), ("F) Respawn by Emi".into(), Some("or wait for a revive"), false));
         assert_eq!(Downed::Reviving { by: "Emi".into() }.lines("E)"), ("Emi is reviving you".into(), None, false));
+    }
+
+    /// Every player's actor, in any game, is one that drops nothing: the player's own, a
+    /// host's stand-in, and a guest's puppet of another player (the log's "0xFE00C000
+    /// died: its Cowboy Repeater could not be dropped", from a guest where `coop_actors`
+    /// is empty); an NPC is not.
+    #[test]
+    fn no_player_actor_drops_a_weapon_in_any_game() {
+        assert!(is_player_actor(fnv_sim::FormId::PLAYER_REF.0, false), "the player");
+        assert!(is_player_actor(0xFF00_1234, true), "a host's stand-in");
+        assert!(is_player_actor(PUPPET_BASE, false), "player 1's puppet on a guest");
+        assert!(is_player_actor(PUPPET_BASE + 3, false), "player 4's puppet");
+        assert!(!is_player_actor(PUPPET_BASE + PUPPET_COUNT, false), "past the puppets");
+        assert!(!is_player_actor(0x0010_4C1E, false), "a placed NPC");
+        assert!(!is_player_actor(0xFF00_1234, false), "a created NPC");
+    }
+
+    /// A seat: the host's and a single-player world make death drops, a guest's does not.
+    #[test]
+    fn a_guest_makes_no_death_drops() {
+        use crate::combat::makes_death_drops;
+        assert!(!makes_death_drops(CoopSeat { host: false, guest: true }), "a guest shows the host's");
+        assert!(makes_death_drops(CoopSeat { host: true, guest: false }), "the host makes them");
+        assert!(makes_death_drops(CoopSeat::default()), "single player makes them");
     }
 }

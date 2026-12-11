@@ -627,14 +627,40 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             crate::functions::refs::put_ref(g, r, cell, pos, None);
             yes(true)
         }
-        // To the reticle's point within the range (10,000 by default) [documented]; 0
-        // when it points at nothing within it (see docs/spec-notes/jip-physics-13.md §4).
+        // To the reticle's point within the range (10,000 by default) [documented:
+        // GECK wiki MoveToReticle, rev. 31518]; an explicit range of 0 places the
+        // reference at the reticle ray's origin (the player camera), plus any offsets,
+        // and returns 1 [observed]; a negative finite
+        // range casts backward (`-dir`) up to `|range|` units and places at the hit
+        // point plus offsets (returning 1 on hit) [observed: FalloutNV.exe 1.4.0.525,
+        // JIP LN 57.30, 2026-12-08, GSDocMitchellHouse, FalloutNV.esm only, probe
+        // `w4_p6852_move_to_reticle` in `tools/capture/nvse/catalogs/wave4_move_to_reticle.json`];
+        // 0 when a forward or backward cast hits nothing within range [hypothesis] or
+        // when the range is non-finite [design] (see docs/spec-notes/jip-physics-13.md §4).
         "movetoreticle" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
-            let range = num(args, 0).filter(|&x| x > 0.0).unwrap_or(10_000.0) as f32;
             let Some(ret) = g.senses.reticle else { return Some(Ok(zero)) };
-            let Some(d) = ret.hit.filter(|&d| d <= range) else { return Some(Ok(zero)) };
-            let p = [0, 1, 2].map(|k| ret.start[k] + ret.dir[k] * d);
+            let p = match args.first() {
+                Some(XVal::Num(x)) if !x.is_finite() => return Some(Ok(zero)),
+                Some(XVal::Num(0.0)) => ret.start,
+                Some(XVal::Num(x)) if *x < 0.0 => {
+                    let reach = (-*x) as f32;
+                    let to = [0, 1, 2].map(|k| ret.start[k] - ret.dir[k] * reach);
+                    let Some(hit) = crate::ray::cast_hit(ret.start, to, crate::ray::CastKind::World) else {
+                        return Some(Ok(zero));
+                    };
+                    hit.point
+                }
+                Some(XVal::Num(x)) => {
+                    let Some(d) = ret.hit.filter(|&d| d <= *x as f32) else { return Some(Ok(zero)) };
+                    [0, 1, 2].map(|k| ret.start[k] + ret.dir[k] * d)
+                }
+                Some(_) => return Some(Ok(zero)),
+                None => {
+                    let Some(d) = ret.hit.filter(|&d| d <= 10_000.0) else { return Some(Ok(zero)) };
+                    [0, 1, 2].map(|k| ret.start[k] + ret.dir[k] * d)
+                }
+            };
             let pos = [p[0] + num(args, 1).unwrap_or(0.0) as f32, p[1] + num(args, 2).unwrap_or(0.0) as f32, p[2] + num(args, 3).unwrap_or(0.0) as f32];
             let cell = g.cell_of(FormId::PLAYER_REF);
             crate::functions::refs::put_ref(g, r, cell, pos, None);

@@ -17,7 +17,11 @@
 //!   test run without it; `[Reports] Endpoint`; the project's server only from an official
 //!   build (or `NVF_REPORTS_PRODUCTION=1`). Otherwise the form says why and Send is off.
 //! - **Keys**: type into the description (Enter: a new line); Tab moves between the
-//!   description and the contact name; Ctrl+Enter sends; Esc closes. A click on a category, a
+//!   description and the contact name; Ctrl+Enter sends; Esc closes. Each field has a caret
+//!   (#6975): Left/Right move it a character, Up/Down a line of the description (by its
+//!   lines, not as they wrap), Home/End to the line's start or end (with Ctrl, the field's);
+//!   typing, Enter and Backspace act at it, Delete takes the character after it. It is drawn
+//!   as a lit block over the character it stands before. A click on a category, a
 //!   tick box, a field, Send or Cancel takes it. While the form is up the pause menu takes
 //!   no key or click (`nvf_play::pause::FormOver`).
 //! - **The answer**: the server's reference (`R-…`) is shown; a refusal or no answer says why and keeps the form to try again.
@@ -137,6 +141,9 @@ struct Form {
     ticks: [bool; 5],
     /// The keys type into the contact name (else the description).
     on_contact: bool,
+    /// The carets: byte offsets into `description` and `contact`, on a character boundary.
+    description_caret: usize,
+    contact_caret: usize,
     hidden: Vec<(Entity, Visibility)>,
     captured: Arc<Mutex<Option<Image>>>,
     thumb: Option<Handle<Image>>,
@@ -158,6 +165,22 @@ impl Form {
         let captured = self.captured.clone();
         let result = self.result.clone();
         *self = Form { captured, result, ticks: [true, true, true, false, false], ..Default::default() };
+    }
+
+    /// The field the keys type into, its caret and its length at most.
+    fn field(&mut self) -> (&mut String, &mut usize, usize) {
+        if self.on_contact {
+            (&mut self.contact, &mut self.contact_caret, MAX_CONTACT)
+        } else {
+            (&mut self.description, &mut self.description_caret, MAX_DESCRIPTION)
+        }
+    }
+
+    /// Focus a field from a click: its caret goes to its end.
+    fn focus(&mut self, contact: bool) {
+        self.on_contact = contact;
+        let (text, caret, _) = self.field();
+        *caret = text.len();
     }
 
     fn ticked(&self, t: Tick) -> bool {
@@ -493,26 +516,38 @@ fn keys((mut typed, switching): (MessageReader<KeyboardInput>, Option<Res<nvf_pl
                 form.dirty = true;
             }
             (Phase::Open, Key::Backspace) => {
-                let f = &mut *form;
-                if f.on_contact { f.contact.pop() } else { f.description.pop() };
-                f.dirty = true;
+                let (text, caret, _) = form.field();
+                if caret::backspace(text, caret) {
+                    form.dirty = true;
+                }
+            }
+            (Phase::Open, Key::Delete) => {
+                let (text, caret, _) = form.field();
+                if caret::delete(text, caret) {
+                    form.dirty = true;
+                }
             }
             (Phase::Open, Key::Enter) if !form.on_contact => {
-                if form.description.chars().count() < MAX_DESCRIPTION {
-                    form.description.push('\n');
+                let (text, caret, cap) = form.field();
+                if caret::insert(text, caret, "\n", cap) {
+                    form.dirty = true;
+                }
+            }
+            (Phase::Open, key @ (Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End)) => {
+                let key = key.clone();
+                let (text, caret, _) = form.field();
+                let to = caret::moved(text, *caret, &key, ctrl);
+                if to != *caret {
+                    *caret = to;
                     form.dirty = true;
                 }
             }
             (Phase::Open, _) if !ctrl && !other_mods => {
                 let Some(t) = k.text.as_deref().filter(|t| !t.is_empty() && t.chars().all(|c| !c.is_control())) else { continue };
-                let f = &mut *form;
-                let (field, cap) = if f.on_contact { (&mut f.contact, MAX_CONTACT) } else { (&mut f.description, MAX_DESCRIPTION) };
-                for c in t.chars() {
-                    if field.chars().count() < cap {
-                        field.push(c);
-                    }
+                let (text, caret, cap) = form.field();
+                if caret::insert(text, caret, t, cap) {
+                    form.dirty = true;
                 }
-                f.dirty = true;
             }
             _ => {}
         }
@@ -535,11 +570,12 @@ fn clicks(pressed: Query<(&PointerState, &FormAct), Changed<PointerState>>, mut 
         (FormAct::Tick(t), Phase::Open) if form.available(t) => {
             form.ticks[t as usize] = !form.ticks[t as usize];
             if t == Tick::Contact {
-                form.on_contact = form.ticks[t as usize];
+                let on = form.ticks[t as usize];
+                form.focus(on);
             }
         }
-        (FormAct::Description, Phase::Open) => form.on_contact = false,
-        (FormAct::Contact, Phase::Open) => form.on_contact = true,
+        (FormAct::Description, Phase::Open) => form.focus(false),
+        (FormAct::Contact, Phase::Open) => form.focus(true),
         _ => return,
     }
     form.dirty = true;
@@ -569,6 +605,8 @@ fn test_aid(mut form: ResMut<Form>, real: Res<Time<Real>>, mut saves: MessageWri
             other => warn!("test aid NVF_PLAY_TEST_REPORT_FORM: {other:?} is not save, contact=<name> or category=<id>"),
         }
     }
+    form.description_caret = form.description.len();
+    form.contact_caret = form.contact.len();
     info!("test aid NVF_PLAY_TEST_REPORT_FORM: the form filled and sent");
     send(&mut form, &mut saves, real.elapsed_secs_f64());
 }
@@ -791,9 +829,8 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
             p.spawn(text_bundle("Send a report", TEXT * 1.6, bright));
             p.spawn(text_bundle("What went wrong? What did you do, what happened, and what did you expect?", TEXT, dim));
             // The description.
-            let shown = tail_chars(&f.description, 1200);
-            let caret = if open && !f.on_contact { "_" } else { "" };
-            let (body, color) = if f.description.is_empty() && !(open && !f.on_contact) { ("Click here and type".to_string(), faint) } else { (format!("{shown}{caret}"), bright) };
+            let focused = open && !f.on_contact;
+            let shown = caret::window(&f.description, f.description_caret, SHOWN_BEFORE, SHOWN);
             p.spawn((
                 UiButton,
                 FormAct::Description,
@@ -801,7 +838,11 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
                 BorderColor::all(if open && !f.on_contact { bright } else { faint }),
             ))
             .with_children(|d| {
-                d.spawn((text_bundle(body, TEXT, color), Node { width: Val::Percent(100.0), ..default() }));
+                if f.description.is_empty() && !focused {
+                    d.spawn((text_bundle("Click here and type", TEXT, faint), Node { width: Val::Percent(100.0), ..default() }));
+                } else {
+                    field_text(d, Node { width: Val::Percent(100.0), ..default() }, shown, focused, bright);
+                }
             });
             // The category.
             p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: u(10.0), align_items: AlignItems::Center, ..default() }).with_children(|r| {
@@ -836,15 +877,15 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
                         }
                     }
                     if t == Tick::Contact && f.ticked(t) {
-                        let caret = if open && f.on_contact { "_" } else { "" };
+                        let focused = open && f.on_contact;
                         row.spawn((
                             UiButton,
                             FormAct::Contact,
                             Node { margin: UiRect::left(u(34.0)), width: u(360.0), padding: UiRect::all(u(4.0)), border: UiRect::all(Val::Px(1.0)), ..default() },
-                            BorderColor::all(if open && f.on_contact { bright } else { faint }),
+                            BorderColor::all(if focused { bright } else { faint }),
                         ))
                         .with_children(|c| {
-                            c.spawn(text_bundle(format!("{}{caret}", f.contact), TEXT, bright));
+                            field_text(c, Node::default(), caret::window(&f.contact, f.contact_caret, MAX_CONTACT, MAX_CONTACT), focused, bright);
                         });
                     }
                 });
@@ -889,14 +930,134 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
     });
 }
 
-/// The last `n` characters of `s` (a long description shows its end, where the caret is).
-fn tail_chars(s: &str, n: usize) -> std::borrow::Cow<'_, str> {
-    let count = s.chars().count();
-    if count <= n {
-        return s.into();
+/// The description's characters shown at most, and how many of them before the caret
+/// [our choice: the box holds about this much].
+const SHOWN: usize = 1200;
+const SHOWN_BEFORE: usize = 900;
+
+/// A field's text with its caret: the text before it, the character it stands before (a
+/// space at a line's end) lit, then the rest. Unfocused, the text alone.
+fn field_text(p: &mut ChildSpawnerCommands, node: Node, (before, under, after): (String, String, String), focused: bool, color: Color) {
+    if !focused {
+        p.spawn((text_bundle(format!("{before}{under}{after}"), TEXT, color), node));
+        return;
     }
-    let skip = s.char_indices().nth(count - n).map_or(0, |(i, _)| i);
-    format!("...{}", &s[skip..]).into()
+    let font = TextFont { font_size: font_units(TEXT), ..default() };
+    let under = if under.is_empty() || under == "\n" { format!(" {under}") } else { under };
+    let mut chars = under.chars();
+    let lit = chars.next().map(String::from).unwrap_or_default();
+    let rest: String = chars.collect();
+    p.spawn((text_bundle(before, TEXT, color), node)).with_children(|t| {
+        t.spawn((TextSpan::new(lit), font.clone(), TextColor(Color::BLACK), bevy::text::TextBackgroundColor(color)));
+        t.spawn((TextSpan::new(format!("{rest}{after}")), font, TextColor(color)));
+    });
+}
+
+/// Editing a field at its caret: a byte offset into the text, kept on a character boundary.
+mod caret {
+    use bevy::input::keyboard::Key;
+
+    /// `at` on a character boundary of `s`, at most its end.
+    pub fn clamp(s: &str, at: usize) -> usize {
+        let mut at = at.min(s.len());
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+
+    /// Put `text` in at the caret, while the field is under `cap` characters; the caret
+    /// follows it. Whether anything went in.
+    pub fn insert(s: &mut String, at: &mut usize, text: &str, cap: usize) -> bool {
+        *at = clamp(s, *at);
+        let room = cap.saturating_sub(s.chars().count());
+        let mut changed = false;
+        for c in text.chars().take(room) {
+            s.insert(*at, c);
+            *at += c.len_utf8();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Take the character before the caret.
+    pub fn backspace(s: &mut String, at: &mut usize) -> bool {
+        *at = clamp(s, *at);
+        let Some(c) = s[..*at].chars().next_back() else { return false };
+        *at -= c.len_utf8();
+        s.remove(*at);
+        true
+    }
+
+    /// Take the character after the caret.
+    pub fn delete(s: &mut String, at: &mut usize) -> bool {
+        *at = clamp(s, *at);
+        if *at >= s.len() {
+            return false;
+        }
+        s.remove(*at);
+        true
+    }
+
+    fn line_start(s: &str, at: usize) -> usize {
+        s[..at].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(s: &str, at: usize) -> usize {
+        s[at..].find('\n').map_or(s.len(), |i| at + i)
+    }
+
+    /// The offset `col` characters into the line starting at `start`, or its end.
+    fn column(s: &str, start: usize, col: usize) -> usize {
+        let end = line_end(s, start);
+        s[start..end].char_indices().nth(col).map_or(end, |(i, _)| start + i)
+    }
+
+    /// Where a movement key takes the caret (Ctrl with Home/End: the field's start/end).
+    /// Up on the first line goes to the start, Down on the last to the end.
+    pub fn moved(s: &str, at: usize, key: &Key, ctrl: bool) -> usize {
+        let at = clamp(s, at);
+        match key {
+            Key::ArrowLeft => s[..at].chars().next_back().map_or(at, |c| at - c.len_utf8()),
+            Key::ArrowRight => s[at..].chars().next().map_or(at, |c| at + c.len_utf8()),
+            Key::Home if ctrl => 0,
+            Key::End if ctrl => s.len(),
+            Key::Home => line_start(s, at),
+            Key::End => line_end(s, at),
+            Key::ArrowUp => {
+                let start = line_start(s, at);
+                if start == 0 {
+                    return 0;
+                }
+                column(s, line_start(s, start - 1), s[start..at].chars().count())
+            }
+            Key::ArrowDown => {
+                let end = line_end(s, at);
+                if end == s.len() {
+                    return s.len();
+                }
+                column(s, end + 1, s[line_start(s, at)..at].chars().count())
+            }
+            _ => at,
+        }
+    }
+
+    /// What of `s` is shown, around the caret: at most `shown` characters, `before` of them
+    /// before it when the text is long ("..." marks a cut end). The text before the caret,
+    /// the character it stands before (empty at the end), and the rest.
+    pub fn window(s: &str, at: usize, before: usize, shown: usize) -> (String, String, String) {
+        let at = clamp(s, at);
+        let count = s.chars().count();
+        let caret = s[..at].chars().count();
+        let first = caret.saturating_sub(before).min(count.saturating_sub(shown));
+        let byte = |n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+        let (b0, b1) = (byte(first), byte(first + shown));
+        let under_end = s[at..].chars().next().map_or(at, |c| at + c.len_utf8());
+        let end = b1.max(under_end);
+        let lead = if first > 0 { "..." } else { "" };
+        let tail = if end < s.len() { "..." } else { "" };
+        (format!("{lead}{}", &s[b0..at]), s[at..under_end].to_string(), format!("{}{tail}", &s[under_end..end]))
+    }
 }
 
 #[cfg(test)]
@@ -972,8 +1133,98 @@ mod tests {
     }
 
     #[test]
-    fn a_long_description_shows_its_end() {
-        assert_eq!(tail_chars("abc", 5), "abc");
-        assert_eq!(tail_chars("abcdef", 3), "...def");
+    fn a_long_description_shows_around_the_caret() {
+        let w = |s: &str, at, b, n| caret::window(s, at, b, n);
+        assert_eq!(w("abc", 3, 4, 5), ("abc".into(), "".into(), "".into()));
+        // At the end: its last characters, as before the caret.
+        assert_eq!(w("abcdef", 6, 2, 3), ("...def".into(), "".into(), "".into()));
+        assert_eq!(w("abcdef", 0, 2, 3), ("".into(), "a".into(), "bc...".into()));
+        assert_eq!(w("abcdefgh", 4, 2, 4), ("...cd".into(), "e".into(), "f...".into()));
+        assert_eq!(w("añb", 1, 4, 5), ("a".into(), "ñ".into(), "b".into()));
+    }
+
+    /// Run `keys` with these presses (Ctrl held when `ctrl`) on the form.
+    fn press(form: Form, keys_down: &[(Key, Option<&str>)], ctrl: bool) -> Form {
+        use bevy::input::ButtonState;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins).init_resource::<ButtonInput<KeyCode>>().add_message::<KeyboardInput>().insert_resource(form).add_message::<nvf_play::save::SaveRequest>().add_systems(Update, keys);
+        if ctrl {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
+        }
+        for (key, text) in keys_down {
+            app.world_mut().write_message(KeyboardInput { key_code: KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified), logical_key: key.clone(), state: ButtonState::Pressed, text: text.map(Into::into), repeat: false, window: Entity::PLACEHOLDER });
+        }
+        app.update();
+        app.world_mut().remove_resource::<Form>().unwrap()
+    }
+
+    fn typed(s: &str) -> (Key, Option<&str>) {
+        (Key::Character(s.into()), Some(s))
+    }
+
+    #[test]
+    fn typing_in_the_middle_of_the_description() {
+        let mut f = Form { phase: Phase::Open, description: "héllo wörld".into(), ..default() };
+        f.description_caret = f.description.len();
+        // Four left: before the "ö".
+        let f = press(f, &[(Key::ArrowLeft, None), (Key::ArrowLeft, None), (Key::ArrowLeft, None), (Key::ArrowLeft, None), typed("ß"), typed("!")], false);
+        assert_eq!(f.description, "héllo wß!örld");
+        let f = press(f, &[(Key::Backspace, None), (Key::Delete, None)], false);
+        assert_eq!(f.description, "héllo wßrld");
+        let f = press(f, &[(Key::Home, None), (Key::ArrowRight, None), (Key::ArrowRight, None), (Key::Delete, None), (Key::Enter, None)], false);
+        assert_eq!(f.description, "hé\nlo wßrld");
+        assert_eq!(&f.description[f.description_caret..], "lo wßrld");
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column() {
+        let s = "abcd\nxy\nñpqrs";
+        // From "c" (column 2) down: "xy" is shorter, its end; down again: column 2 of the last line.
+        let at = caret::moved(s, 2, &Key::ArrowDown, false);
+        assert_eq!(at, 7);
+        let at2 = caret::moved(s, at, &Key::ArrowDown, false);
+        assert_eq!(&s[at2..], "qrs");
+        assert_eq!(caret::moved(s, at2, &Key::ArrowUp, false), 7);
+        assert_eq!(caret::moved(s, 7, &Key::ArrowUp, false), 2);
+        assert_eq!(caret::moved(s, 2, &Key::ArrowUp, false), 0);
+        assert_eq!(caret::moved(s, at2, &Key::ArrowDown, false), s.len());
+        assert_eq!(caret::moved(s, 6, &Key::End, false), 7);
+        assert_eq!(caret::moved(s, 6, &Key::Home, false), 5);
+        assert_eq!(caret::moved(s, 6, &Key::Home, true), 0);
+        assert_eq!(caret::moved(s, 6, &Key::End, true), s.len());
+    }
+
+    #[test]
+    fn each_field_keeps_its_caret_and_cap() {
+        let mut f = Form { phase: Phase::Open, description: "abc".into(), contact: "zoë".into(), on_contact: true, ..default() };
+        f.ticks[Tick::Contact as usize] = true;
+        f.contact_caret = 2;
+        f.description_caret = 1;
+        let f = press(f, &[typed("ŭ"), (Key::Enter, None), (Key::Tab, None), typed("X")], false);
+        assert_eq!(f.contact, "zoŭë");
+        assert_eq!(f.description, "aXbc");
+        let mut f = Form { phase: Phase::Open, on_contact: true, contact: "a".repeat(MAX_CONTACT - 1), ..default() };
+        f.contact_caret = 0;
+        let f = press(f, &[typed("éé")], false);
+        assert_eq!(f.contact.chars().count(), MAX_CONTACT);
+        assert!(f.contact.starts_with('é') && f.contact_caret == 'é'.len_utf8());
+        // Ctrl+Home: the field's start.
+        let mut f = Form { phase: Phase::Open, description: "a\nb".into(), ..default() };
+        f.description_caret = 3;
+        let f = press(f, &[(Key::Home, None)], true);
+        assert_eq!(f.description_caret, 0);
+        assert_eq!(f.description, "a\nb");
+    }
+
+    #[test]
+    fn editing_past_the_ends_does_nothing() {
+        let mut s = String::from("ñ");
+        let mut at = 0;
+        assert!(!caret::backspace(&mut s, &mut at));
+        at = s.len();
+        assert!(!caret::delete(&mut s, &mut at));
+        assert_eq!(caret::clamp(&s, 1), 0);
+        assert_eq!(caret::moved(&s, 0, &Key::ArrowLeft, false), 0);
+        assert_eq!(caret::moved(&s, 2, &Key::ArrowRight, false), 2);
     }
 }

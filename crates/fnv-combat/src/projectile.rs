@@ -392,6 +392,9 @@ impl Projectile {
             match (self.motion, h.actor) {
                 // A flame goes on through actors, hitting each once.
                 (Motion::Flame, Some(a)) => {
+                    if self.hit_actors.contains(&a) {
+                        break;
+                    }
                     self.hit_actors.push(a);
                     out.push(ProjEvent::Hit { actor: Some(a), part: h.part, object: None, point: h.point, normal: h.normal, material: h.material, delay: 0.0 });
                     from = h.point;
@@ -623,4 +626,65 @@ pub fn blast(world: &dyn CombatWorld, t: &CombatTuning, e: &ExplosionStats, cent
         out.push(BlastHit { actor: a, distance: d, damage, push, force: e.force });
     }
     out
+}
+
+#[cfg(test)]
+mod flame_tests {
+    use super::*;
+
+    struct StickyActorWorld;
+
+    impl CombatWorld for StickyActorWorld {
+        fn ray(&self, from: V3, _to: V3, _ignore: &[ActorId]) -> Option<WorldHit> {
+            Some(WorldHit {
+                point: from,
+                normal: [0.0, -1.0, 0.0],
+                distance: 0.0,
+                actor: Some(1),
+                part: None,
+                object: None,
+                small_transparent: false,
+                material: None,
+            })
+        }
+        fn actors_near(&self, _point: V3, _radius: f32) -> Vec<(ActorId, V3)> { Vec::new() }
+    }
+
+    #[test]
+    fn flame_breaks_if_world_returns_same_actor_twice() {
+        let mut p = Projectile {
+            pos: [0.0, 0.0, 0.0],
+            vel: [0.0, 1000.0, 0.0],
+            gravity: 0.0,
+            speed: 1000.0,
+            range: 80.0,
+            travelled: 0.0,
+            age: 0.0,
+            motion: Motion::Flame,
+            hitscan: false,
+            pass_small_transparent: false,
+            alt_trigger: false,
+            detonates: false,
+            timer: 0.0,
+            proximity: 0.0,
+            rolls: false,
+            rolling: false,
+            bounce: 0.0,
+            mine: false,
+            roll_keep: 0.0,
+            roll_friction: 0.0,
+            restitution: 0.0,
+            landed: false,
+            alive: true,
+            splashed: false,
+            shooter: Some(99),
+            hit_actors: Vec::new(),
+            explosion: None,
+            launch: None,
+            first_contact: None,
+        };
+        let events = p.step(&StickyActorWorld, 0.016);
+        let hits = events.iter().filter(|e| matches!(e, ProjEvent::Hit { actor: Some(1), .. })).count();
+        assert_eq!(hits, 1, "flame hits each actor at most once and never loops");
+    }
 }

@@ -257,7 +257,7 @@ fn a_placeholder_brought_back_by_a_cell_reset_is_killed_by_its_on_load() {
     let spawn = FormId(SPAWN_REF);
     assert!(g.starts_dead(spawn), "Health 0 through the pick");
     assert!(g.respawns(spawn), "Respawn through the pick (Base Data)");
-    assert!(g.is_ghost(spawn), "Is Ghost through the pick (Base Data)");
+    assert!(g.is_ghost(spawn), "Is Ghost through the list's pick");
     g.new_game();
     g.player_entered(Some(FormId(CELL_A)));
     assert!(g.is_dead(spawn));

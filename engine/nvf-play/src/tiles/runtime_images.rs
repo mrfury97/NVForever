@@ -124,9 +124,13 @@ impl RuntimeImages {
 
     /// The generated raster stays WorldNorth. Present it in the explicitly
     /// configured orthonormal marker frame without changing generic XML angles.
+    /// Converts the marker frame into the XML counter-clockwise `Turn::angle`
+    /// convention so Bevy painting (`draw::turned`, rotating by `-turn.angle`)
+    /// applies `-atan2(sin, cos)` [design, #6770; observed: menu-xml.md §3.1.4,
+    /// pipboy.md §5.3].
     pub fn set_recipient_axes(&mut self, name: &str, recipient: TileId, cos: f64, sin: f64) -> bool {
         if ![cos,sin].into_iter().all(f64::is_finite) || (cos*cos+sin*sin-1.).abs() > 1e-9 { return false; }
-        self.set_recipient_turn(name, recipient, -sin.atan2(cos))
+        self.set_recipient_turn(name, recipient, sin.atan2(cos))
     }
 
     /// Present this generated entry in a declared marker frame, scoped to a full
@@ -316,6 +320,11 @@ mod tests {
         assert_eq!(pieces.iter().find(|p|p.tile==a).unwrap().turn,None);
         assert_eq!(pieces.iter().find(|p|p.tile==b).unwrap().turn.unwrap().angle,1.,"same runtime filename gives no authority over another TileId");
         assert_eq!(ui.get_float("Owned/A/rotateangle"),Some(1.));assert_eq!(ui.get_float("Owned/B/rotateangle"),Some(1.));
+        assert!(images.set_recipient_axes("one",a,0.,1.));
+        let (mut pieces,_) = super::super::draw::pieces(&ui,root,&|_,_,_|(0.,0.),super::super::draw::Select::Whole {kept:&[],strip:None},true);
+        mark(&mut pieces,Some(&images),&mut Told::default());present(&mut pieces,Some(&images),Some(&ui));
+        let turned = super::super::draw::turned(pieces.iter().find(|p|p.tile==a).unwrap());
+        assert!((turned.rotation.sin + 1.0).abs() < 1e-6 && turned.rotation.cos.abs() < 1e-6, "quarter-turn axes (0, 1) rotate Bevy quad by -pi/2");
     }
     #[test] fn ordinary_foreign_set_releases_presentation_while_invalid_axes_leave_it_unchanged() {
         let (ui,_,a,_)=ui_for_presentation();let mut images=RuntimeImages::default();images.set("one",Handle::default(),Vec2::splat(2.));

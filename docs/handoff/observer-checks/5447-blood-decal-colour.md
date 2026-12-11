@@ -9,9 +9,9 @@ The blood behind a shot human uses `BloodSpoutRedData` (IPCT 0x0002ED48): textur
 median 49), DODT colour (170, 0, 4), shininess 300 [observed: the masters and the texture].
 Ants and bugs use the same texture with near-white colours (255, 245, 176; 241, 255, 193).
 A plain multiply of texture and colour gives a near-black red, and grey for the insects.
-Ours since #5447: the texture is read as shading about its median, and that median shows
-the DODT colour itself (the human blood about (170, 0, 4) in sRGB before lighting)
-[design].
+Ours since #6939: the texture is read as shading up to its brightest opaque grey (74), which
+shows the DODT colour itself; the median texel shows the human blood at about (118, 0, 3) in
+sRGB before lighting (#5447 had the median show (170, 0, 4), reported too bright) [design].
 
 In the original, shoot Easy Pete (or any human) on the Prospector Saloon's porch so the
 blood lands on the wall and floor behind him, and screenshot it close (within 150 units)

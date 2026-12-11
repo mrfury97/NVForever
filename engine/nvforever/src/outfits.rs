@@ -388,6 +388,10 @@ fn follow_inventory(
         for e in &spawned.drawn {
             commands.entity(*e).insert(RefVisual(rig.reference));
         }
+        crate::codemod_visual::worn_model_extras(&mut commands, &spawned, rig.reference, &uses, |i| {
+            let part = &put_on.parts[part_index[i]];
+            world.actors.armors.contains_key(&part.form).then_some(part.form)
+        });
         let added = grouped(&put_on, &part_index, &spawned, pipboy);
         stats.parts_on += added.len();
         kept.extend(added);

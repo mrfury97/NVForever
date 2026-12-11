@@ -263,6 +263,7 @@ pub struct TweakSettings {
     pub repair_all_threshold: f32,
     /// `bHideEquippedItemsInBarter`: equipped items are not offered in barter.
     pub hide_equipped_barter: bool,
+    pub menu_list_virtualization: bool,
     /// `bHideEquippedItemsInContainers`: equipped items are not listed in containers.
     pub hide_equipped_containers: bool,
     /// `bNoCapitaliseContainerCategories`: category titles in title case.
@@ -505,8 +506,8 @@ pub struct TweakSettings {
     /// `bSkipVigorTesterSpecialPages`: the S.P.E.C.I.A.L. machine opens on its review
     /// page.
     pub vigor_review_first: bool,
-    /// `bScopeVisibilityDelay`: milliseconds a scope waits after the zoom is full before
-    /// it shows; 0 none.
+    /// `bScopeVisibilityDelay`: milliseconds a scope waits after the aim starts (#6972)
+    /// before it shows; 0 none.
     pub scope_delay_ms: f32,
     /// `bHideCursorInMessageMenu`: no mouse pointer over a message box.
     pub no_pointer_in_message_box: bool,
@@ -915,6 +916,7 @@ impl Default for TweakSettings {
             repair_all_confirm: false,
             repair_all_threshold: 0.0,
             hide_equipped_barter: false,
+            menu_list_virtualization: false,
             hide_equipped_containers: false,
             title_case_categories: false,
             no_right_click_drop: false,
@@ -1752,6 +1754,20 @@ impl Plugin for TweaksPlugin {
         switch!(app, "repair-all-confirm", "Repair All Confirmation", "Repair All at a vendor asks first; press it again to pay. (Stewie's Tweaks bRepairAllConfirmation)", repair_all_confirm);
         amount!(app, "repair-all-threshold", "Repair All Confirmation: From This Price", "Repair All asks only when it costs at least this many caps. (Stewie's Tweaks bRepairAllConfirmation, iPriceThreshold)", 5000.0, f32, repair_all_threshold);
         switch!(app, "take-all-stays", "Take All Stays Open", "Take All leaves the container open. (Stewie's Tweaks bContainerTakeAllDoesntCloseMenu)", take_all_stays);
+        add_setting(app, Setting {
+            key: "menu-list-virtualization",
+            group: GROUP,
+            label: "Virtualize long menu lists",
+            note: "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available.",
+            switches: "",
+            get: |w| w.get_resource::<TweakSettings>().is_some_and(|t| t.menu_list_virtualization),
+            set: |w, on| {
+                if let Some(mut t) = w.get_resource_mut::<TweakSettings>() {
+                    t.menu_list_virtualization = on;
+                }
+            },
+            slider: None,
+        });
         switch!(app, "hide-equipped-barter", "Hide Worn Items in Barter", "Equipped items are not offered in barter. (Stewie's Tweaks bHideEquippedItemsInBarter)", hide_equipped_barter);
         switch!(app, "hide-equipped-containers", "Hide Worn Items in Containers", "Equipped items are not listed on the player's side of a container. (Stewie's Tweaks bHideEquippedItemsInContainers)", hide_equipped_containers);
         switch!(app, "title-case-categories", "Quiet Category Titles", "Container category titles in title case, not capitals. (Stewie's Tweaks bNoCapitaliseContainerCategories)", title_case_categories);
@@ -1997,6 +2013,8 @@ impl Plugin for TweaksPlugin {
         switch!(app, "no-pipboy-in-combat", "No Pip-Boy In Combat", "The Pip-Boy does not open while something fights the player; a corner message says so. (Stewie's Tweaks bNoPipBoyInCombat)", no_pipboy_in_combat);
         switch!(app, "frenzy-kill-xp", "Frenzied Kills Earn Experience", "A kill by a frenzied actor (Aggression Frenzied) earns the player experience. (Stewie's Tweaks bFrenzyGrantsPlayerXP)", game.frenzy_kill_xp);
         switch!(app, "free-wild-wasteland", "Free Wild Wasteland", "Wild Wasteland can be taken without using one of the trait choices. (Stewie's Tweaks bFreeWildWasteland)", game.free_wild_wasteland);
+        switch!(app, "merge-race-hairs-and-eyes", "Merge Race Hairs and Eyes", "Combine hair and eye lists from every plugin that edits a race instead of letting the last plugin win. Takes effect in character creation at the next start.", game.merge_race_hairs_and_eyes);
+        switch!(app, "share-playable-hairs-and-eyes", "Share Playable Hairs and Eyes", "Offer every playable hair and eye option to every playable race, keeping each race's own entries first. Takes effect in character creation at the next start.", game.share_playable_hairs_and_eyes);
         switch!(app, "stats-xp-percent", "Experience as a Percentage", "The Stats page shows experience as how far through the level the player is, in percent. (Stewie's Tweaks bStatsMenuPercentageXP)", game.stats_xp_percent);
         switch!(app, "repair-same-first", "Repair List: Same Item First", "In the Pip-Boy repair list, parts that are the same item come first, the rest by name. (Stewie's Tweaks bSortPipboyRepairMenu)", game.repair_same_first);
         switch!(app, "repair-low-first", "Repair List: Low Condition First", "In the Pip-Boy repair list, parts in worse condition come first and the best at the bottom. (Stewie's Tweaks bInvertPipboyRepairMenuSorting)", game.repair_low_first);
@@ -2136,7 +2154,7 @@ impl Plugin for TweaksPlugin {
         switch!(app, "mark-notes-unread", "Mark Notes Unread", "A right click on a note in the Pip-Boy marks it unread again. (Stewie's Tweaks bMarkNotesUnread)", game.mark_notes_unread);
         switch!(app, "full-barter-total", "Barter Total Past the Merchant's Caps", "Barter shows the whole total past the merchant's caps, though it pays only those. (Stewie's Tweaks bShowBarterTotalWhenOverSellLimit)", full_barter_total);
         switch!(app, "compass-fade-left", "Compass Fades on the Left", "Marks on the compass fade toward its left end (quest marks stay whole), for a compass seen from its middle. (Stewie's Tweaks bCompassFadeLeftSide)", compass_fade_left);
-        switch!(app, "custom-dead-zones", "Controller Dead Zones", "The sticks use the dead zones below instead of the game's (12% of a push); 0% takes every movement. (Stewie's Tweaks bDisableControllerDeadzones)", custom_dead_zones);
+        switch!(app, "custom-dead-zones", "Controller Dead Zones", "The sticks use the dead zones below, not the game's (left 24%, right 12%); 0% takes every movement. (Stewie's Tweaks bDisableControllerDeadzones)", custom_dead_zones);
         part!(app, "left-dead-zone", "Left Stick Dead Zone", "The share of a push the left stick ignores, with Controller Dead Zones on. (Stewie's Tweaks iControllerDeadzone)", left_dead_zone);
         part!(app, "right-dead-zone", "Right Stick Dead Zone", "The share of a push the right stick ignores, with Controller Dead Zones on. (Stewie's Tweaks iControllerDeadzoneRS)", right_dead_zone);
         switch!(app, "custom-trigger-dead-zones", "Trigger Dead Zones", "LT and RT count as pressed at the points below instead of three quarters down. (Stewie's Tweaks bControllerTriggerDeadzones)", custom_trigger_dead_zones);
@@ -2248,7 +2266,7 @@ impl Plugin for TweaksPlugin {
         switch!(app, "no-land-clip", "No Landing Animation", "Your character does not play a landing movement after a jump or a fall. (Stewie's Tweaks bRemoveLandingAnim)", no_land_clip);
         switch!(app, "hide-unmapped-places", "Compass: Only Mapped Places", "A place you have not found yet shows on the compass only if it is already marked on your map. (Stewie's Tweaks bHideInvisibleUndiscoveredLocations)", hide_unmapped_places);
         switch!(app, "vigor-review-first", "S.P.E.C.I.A.L. Machine: Start on Summary", "The machine that sets your S.P.E.C.I.A.L. opens on its last page, all seven at once, instead of one page each. (Stewie's Tweaks bSkipVigorTesterSpecialPages)", vigor_review_first);
-        amount!(app, "scope-delay", "Scope Delay (ms)", "Milliseconds (to 1000) a scope waits once zoomed before covering the screen; 0 shows it at once. (Stewie's Tweaks bScopeVisibilityDelay)", 1000.0, f32, scope_delay_ms);
+        amount!(app, "scope-delay", "Scope Delay (ms)", "Milliseconds (to 1000) a scope waits after you aim before covering the screen; 0 shows it at once. (Stewie's Tweaks bScopeVisibilityDelay)", 1000.0, f32, scope_delay_ms);
         switch!(app, "no-pointer-message-box", "No Pointer Over Message Boxes", "The mouse pointer is hidden while a message box is up; choose with the keys or the controller. (Stewie's Tweaks bHideCursorInMessageMenu)", no_pointer_in_message_box);
         switch!(app, "no-pointer-dialogue", "No Pointer in Conversations", "The mouse pointer is hidden over a conversation's choices; choose with keys, the wheel or the controller. (Stewie's Tweaks bHideCursorInDialog)", no_pointer_in_dialogue);
         switch!(app, "levelup-wheel", "Level Up: Wheel Sets Skills", "On level-up screens the mouse wheel raises or lowers the stat under the pointer. (Stewie's Tweaks bLevelUpScrollWheelSupport)", levelup_wheel);
@@ -2428,7 +2446,7 @@ fn trigger_dead_zones(tweaks: Res<TweakSettings>, mut pads: Query<&mut bevy::inp
 /// The Last Weapon key: the weapon the player held before the one now is equipped
 /// again (put away, as a hotkey's new weapon is) [design: docs/design/tweaks.md]. The weapons are followed
 /// each frame: `(now, before)`.
-fn last_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::PlayState>>, mut sim: ResMut<crate::sim::SimState>, mut control: ResMut<crate::control::PlayerControl>, mut seen: Local<(Option<fnv_sim::FormId>, Option<fnv_sim::FormId>)>) {
+fn last_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::PlayState>>, mut sim: ResMut<crate::sim::SimState>, mut control: ResMut<crate::control::PlayerControl>, mut seen: Local<(Option<fnv_sim::FormId>, Option<fnv_sim::FormId>)>, mut script: Option<ResMut<crate::script::ScriptState>>) {
     use fnv_sim::FormId;
     let forms = sim.forms;
     let equipped = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.equipped()).unwrap_or_default();
@@ -2446,6 +2464,9 @@ fn last_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::Pla
         info!("tweaks: Last Weapon: none to go back to");
         return;
     };
+    crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
+        game.itr_before_weapon_equip(FormId::PLAYER_REF, before, fnv_sim::inventory::Pick::ANY, false);
+    });
     match sim.world.equip(FormId::PLAYER_REF, before) {
         Ok(_) => {
             control.weapon_out = false;
@@ -2476,7 +2497,7 @@ fn radio_volume_keys(input: crate::bindings::ControlInput, volumes: Option<Res<c
 /// The Drop Weapon key: the equipped weapon falls in front of the player as the
 /// Pip-Boy's Drop puts it (a new reference turned as the player faces, `RefChanged`)
 /// [design: docs/design/tweaks.md]. Not one that can't be dropped (a quest's).
-fn drop_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::PlayState>>, mut sim: ResMut<crate::sim::SimState>, mut changed: MessageWriter<crate::RefChanged>) {
+fn drop_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::PlayState>>, mut sim: ResMut<crate::sim::SimState>, mut changed: MessageWriter<crate::RefChanged>, mut script: Option<ResMut<crate::script::ScriptState>>) {
     use fnv_sim::FormId;
     if *state.get() != crate::PlayState::Playing || !input.just_pressed(crate::bindings::Control::DropWeapon) {
         return;
@@ -2491,6 +2512,9 @@ fn drop_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::Pla
         info!("tweaks: Drop Weapon: {item} can't be dropped");
         return;
     }
+    crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
+        game.itr_before_weapon_drop(FormId::PLAYER_REF, item);
+    });
     match sim.world.drop_equipped(FormId::PLAYER_REF, item) {
         Ok(refs) => {
             let heading = sim.world.peek(FormId::PLAYER_REF).map_or(0.0, |p| p.rot[2]);
@@ -2537,9 +2561,9 @@ fn objectives_on_arrival(
         .objectives
         .iter()
         .filter(|(_, o)| o.displayed && !o.completed)
-        .filter_map(|(i, _)| rt.game.objective_text(fnv_sim::FormId(q), *i).map(|t| rt.game.expand_codes(&t)))
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| crate::script_events::Objective { quest: q, text: t.trim().to_string(), completed: false })
+        .filter_map(|(i, _)| rt.game.objective_text(fnv_sim::FormId(q), *i).map(|t| (*i, rt.game.expand_codes(&t))))
+        .filter(|(_, t)| !t.trim().is_empty())
+        .map(|(index, t)| crate::script_events::Objective { quest: q, index, text: t.trim().to_string(), completed: false })
         .collect();
     if !list.is_empty() {
         last.1 = now;
@@ -2837,7 +2861,7 @@ fn hold_breath_asked(hold_breath: bool, scope_on: bool, shift_held: bool, breath
 /// paying [`TweakSettings::breath_ap`] Action Points a second; with none left it is let
 /// go. In god mode nothing is paid.
 fn hold_breath(
-    time: Res<Time>,
+    (time, state): (Res<Time>, Res<State<crate::PlayState>>),
     tweaks: Res<TweakSettings>,
     keys: Res<ButtonInput<KeyCode>>,
     control: crate::bindings::ControlInput,
@@ -2853,7 +2877,10 @@ fn hold_breath(
         control.pressed(crate::bindings::Control::Activate),
     );
     let mut held = asked;
-    if asked && !crate::combat::god_mode() && tweaks.breath_ap > 0.0 {
+    // Nothing is paid while a menu holds game logic: its frames still carry seconds under
+    // `--menu-pause living` (`crate::pause::game_logic_held`, issue #7009).
+    let held_logic = crate::pause::game_logic_held_in(*state.get(), script.as_deref());
+    if asked && !held_logic && !crate::combat::god_mode() && tweaks.breath_ap > 0.0 {
         if let (Some(rt), Some(mut sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim) {
             let cost = f64::from(tweaks.breath_ap * time.delta_secs());
             held = crate::script::with_world(rt, &mut sim, |rt| {

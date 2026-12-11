@@ -35,9 +35,9 @@
 //!   line in response", and the same for the others; design: who is valid and how near,
 //!   as DeathResponse]. NormalToAlert is answered by NormalToAlertResponse and
 //!   NormalToCombat by StartCombatResponse [hypothesis: the topics are not on the page;
-//!   NormalToAlertResponse's lines answer a noise heard ("Yeah, I heard it too"),
-//!   StartCombatResponse's are a fighter's word as a fight begins ("Ready as I'll ever
-//!   be"), observed in FalloutNV.esm's lines].
+//!   NormalToAlertResponse's lines agree that a noise was heard, StartCombatResponse's
+//!   are a fighter's word of readiness as a fight begins, observed in FalloutNV.esm's
+//!   lines].
 //! - **OnFire, Poisoned** ([`Game::effect_started_lines`], from
 //!   `Game::apply_hit_effect`): when a hit's effect resisted by Fire Resistance or Poison
 //!   Resistance takes hold (not when it only lasts longer) [documented: Combat Tab, "Said

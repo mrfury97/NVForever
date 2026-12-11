@@ -140,6 +140,7 @@ impl Game<'_> {
 
     fn arm_one_by_style(&mut self, actor: FormId) -> Option<FormId> {
         let weapon = self.style_weapon_swap(actor)?;
+        self.itr_before_weapon_equip(actor, weapon, fnv_sim::inventory::Pick::ANY, false);
         let e = self.world.equip(actor, weapon).ok()?;
         let why = match self.combat_style(actor).map_or(0, |s| s.weapon_restrictions) {
             1 => "its combat style is Melee Only",

@@ -484,6 +484,28 @@ pub fn mask_uniform(size: (u32, u32), hud: [u8; 3], pulse: f32, thin: f32) -> Ma
     }
 }
 
+/// Dead Eye's thinning factor for `style` on `on`: full width (1.0) in Classic VATS,
+/// scaled down for smaller targets in Dead Eye ([`thinned`]).
+fn view_thin(
+    style: nvf_play::vats_classic::VatsStyle,
+    on: Option<(u32, Option<u8>)>,
+    phys: Option<&nvf_play::phys::PhysState>,
+    who: Option<&nvf_play::player::Player>,
+    projection: &Projection,
+) -> f32 {
+    match (style, on, phys, who, projection) {
+        (nvf_play::vats_classic::VatsStyle::DeadEye, Some((actor, _)), Some(phys), Some(who), Projection::Perspective(p)) => {
+            let seen = phys.world.actor_volume(actor).zip(phys.world.actor_aim_point(actor));
+            seen.map_or(1.0, |(v, at)| {
+                let eye = who.eye();
+                let away = ((at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt().max(1.0);
+                thinned(v.height / (2.0 * away * (p.fov * 0.5).tan()).max(1e-3))
+            })
+        }
+        _ => 1.0,
+    }
+}
+
 /// Keep the mask's camera, its picture and the node drawn from it (the module's notes):
 /// made the first time a part is lit, the camera at the player's with its field of view,
 /// the picture the window's size, both at work only while a part is lit.
@@ -498,23 +520,16 @@ fn view(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<PartMaskMaterial>>,
     real: Res<Time<Real>>,
-    (style, phys, who): (Option<Res<nvf_play::vats_classic::VatsStyle>>, Option<Res<nvf_play::phys::PhysState>>, Option<Res<nvf_play::player::Player>>),
+    (vats, phys, who): (Option<Res<VatsMode>>, Option<Res<nvf_play::phys::PhysState>>, Option<Res<nvf_play::player::Player>>),
 ) {
     let on = st.on.is_some();
     let pulse = nvf_play::hud::sight_alpha(real.elapsed_secs());
     let (Ok(window), Ok((eye, projection))) = (windows.single(), player.single()) else { return };
     // Dead Eye: the lines as thin as its target is small in the view ([`thinned`]).
-    let thin = match (style.as_deref(), st.on, phys.as_deref(), who.as_deref(), projection) {
-        (Some(nvf_play::vats_classic::VatsStyle::DeadEye), Some((actor, _)), Some(phys), Some(who), Projection::Perspective(p)) => {
-            let seen = phys.world.actor_volume(actor).zip(phys.world.actor_aim_point(actor));
-            seen.map_or(1.0, |(v, at)| {
-                let eye = who.eye();
-                let away = ((at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt().max(1.0);
-                thinned(v.height / (2.0 * away * (p.fov * 0.5).tan()).max(1e-3))
-            })
-        }
-        _ => 1.0,
-    };
+    // Follow the active stay's style (`VatsMode::style`) rather than the live settings
+    // resource, matching `glow`.
+    let style = vats.as_deref().map(VatsMode::style).unwrap_or_default();
+    let thin = view_thin(style, st.on, phys.as_deref(), who.as_deref(), projection);
     let size = (window.physical_width().max(1), window.physical_height().max(1));
     if st.view.is_none() {
         if !on {
@@ -662,5 +677,42 @@ mod tests {
         assert_eq!((half.shape.z, half.shape.w), (3.0, 6.0));
         let least = mask_uniform((1280, 720), [255, 255, 255], 1.0, 0.0);
         assert_eq!((least.shape.z, least.shape.w), (OUTLINE_THINNEST, SCAN_THINNEST));
+    }
+
+    #[test]
+    fn view_follows_vats_mode_style_instead_of_settings_resource() {
+        use nvf_play::vats_classic::VatsStyle;
+
+        const ACTOR: u32 = 0x500;
+        let mut phys = nvf_play::phys::PhysState::default();
+        phys.world.set_actor_volume(ACTOR, fnv_phys::HitVolume { feet: [2000.0, 0.0, 0.0], radius: 20.0, height: 120.0, dead: false });
+        let who = nvf_play::player::Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let projection = Projection::Perspective(PerspectiveProjection::default());
+
+        // Helper thins for Dead Eye on a distant actor, and stays 1.0 for Classic.
+        let dead_eye_thin = view_thin(VatsStyle::DeadEye, Some((ACTOR, None)), Some(&phys), Some(&who), &projection);
+        assert!(dead_eye_thin < 0.5, "distant Dead Eye target should thin lines: {dead_eye_thin}");
+        assert_eq!(view_thin(VatsStyle::Classic, Some((ACTOR, None)), Some(&phys), Some(&who), &projection), 1.0);
+
+        // Even when the settings resource `VatsStyle` is changed to DeadEye mid-stay,
+        // `view` reads `VatsMode::style()` (Classic here) and keeps full line thickness.
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<PartMaskMaterial>>()
+            .insert_resource(VatsStyle::DeadEye)
+            .insert_resource(VatsMode::default())
+            .insert_resource(phys)
+            .insert_resource(who)
+            .insert_resource(Glow { on: Some((ACTOR, None)), ..Default::default() })
+            .add_systems(Update, view);
+        app.world_mut().spawn((Window { resolution: bevy::window::WindowResolution::new(1280, 720), ..default() }, PrimaryWindow));
+        app.world_mut().spawn((projection, nvf_play::PlayerCamera));
+        app.update();
+
+        let material = app.world().resource::<Glow>().view.as_ref().expect("view created").material.clone();
+        let u = app.world().resource::<Assets<PartMaskMaterial>>().get(&material).unwrap().u;
+        let expected = mask_uniform((1280, 720), nvf_play::interface::hud_rgb(), u.more.z, 1.0);
+        assert_eq!(u.shape, expected.shape, "view must use VatsMode::style() (Classic), not Res<VatsStyle> (DeadEye)");
     }
 }

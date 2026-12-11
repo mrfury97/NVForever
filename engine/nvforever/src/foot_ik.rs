@@ -151,10 +151,11 @@ impl Plugin for FootIkPlugin {
     fn build(&self, app: &mut App) {
         info!("foot ik: {} (--no-foot-ik)", if self.enabled { "on" } else { "off" });
         // After the frame's animation (and the player's body, in BodySet) posed the
-        // skeletons; transforms are propagated in PostUpdate.
+        // skeletons, and after NPC diagonal movement turned the legs it bends
+        // (npc_diagonal.rs); transforms are propagated in PostUpdate.
         app.insert_resource(FootIkSettings { enabled: self.enabled })
             .init_resource::<FootIkStats>()
-            .add_systems(Update, (attach, place).chain().after(crate::locomotion::drive).after(nvf_play::player::BodySet))
+            .add_systems(Update, (attach, place).chain().after(crate::locomotion::drive).after(nvf_play::player::BodySet).after(crate::npc_diagonal::turn))
             .add_systems(Last, report);
     }
 }
@@ -305,7 +306,7 @@ type Ground = Option<(f32, Vec3)>;
 
 /// The drawn landscape surface of exterior cells (smoothed or stored), without `--play`.
 #[derive(Default)]
-struct LandCache(HashMap<(i32, i32), Option<fnv_world::land_surface::Surface>>);
+pub(crate) struct LandCache(HashMap<(i32, i32), Option<fnv_world::land_surface::Surface>>);
 
 impl LandCache {
     fn height(&mut self, world: &WorldData, x: f32, y: f32) -> Option<f32> {
@@ -328,7 +329,7 @@ impl LandCache {
 type Actor = (Entity, &'static ActorRig, &'static ChildOf, &'static InheritedVisibility, Has<Dying>, Has<Corpse>, Has<OnFurniture>);
 
 #[allow(clippy::too_many_arguments)]
-fn place(
+pub(crate) fn place(
     time: Res<Time>,
     settings: Res<FootIkSettings>,
     script: Option<Res<ScriptState>>,

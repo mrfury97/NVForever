@@ -95,7 +95,12 @@ Code: `crates/fnv-game/src/respawn.rs` (from `Game::set_loaded`),
   run: each dead actor reference placed in it (its authored cell) whose base respawns is
   recreated: alive, at its authored place and facing, its run-time state dropped (actor
   values and damage, killer, factions and packages set by scripts), its inventory rolled
-  again [hypothesis: "recreated" read as starting again as authored]. Respawning
+  again [hypothesis: "recreated" read as starting again as authored]. Its ash or goo pile
+  is removed and the effect shaders scripts played on its body stop, as ResurrectActor's
+  (ash-piles.md §3, resurrect.md) [hypothesis: as ResurrectActor, #7044]. Its active
+  effects end (no finish block runs), and its combat and awareness state, detections and
+  the script orders it was carrying out (UseWeapon, a walk-up greeting, Look) are dropped
+  with the rest of its run-time state; crimes against the player stay [design, #7044]. Respawning
   containers in the cell get their contents back (`World::attach_cell`, simulation.md §3;
   until now nothing in the engine called it). The engine takes the corpse away (death
   pose, ragdoll, the remembered resting pose) and the residents start the actor again

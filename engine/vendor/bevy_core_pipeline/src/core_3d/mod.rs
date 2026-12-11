@@ -32,7 +32,7 @@ pub const DEPTH_PREPASS_TEXTURE_SUPPORTED: bool = true;
 
 use core::ops::Range;
 
-use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp};
+use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp, NormalizedRenderTarget};
 use bevy_diagnostic::FrameCount;
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
@@ -675,8 +675,12 @@ pub fn prepare_core_3d_depth_textures(
         &Camera3d,
         &Msaa,
     )>,
+    // NVForever (#5873): Reuse Local scratch maps across frames in prepare_core_3d_depth_textures.
+    mut render_target_usage: Local<HashMap<Option<NormalizedRenderTarget>, TextureUsages>>,
+    mut textures: Local<HashMap<(Option<NormalizedRenderTarget>, Msaa), CachedTexture>>,
 ) {
-    let mut render_target_usage = <HashMap<_, _>>::default();
+    render_target_usage.clear();
+    textures.clear();
     for (_, camera, depth_prepass, camera_3d, _msaa) in &views_3d {
         // Default usage required to write to the depth texture
         let mut usage: TextureUsages = camera_3d.depth_texture_usages.into();
@@ -690,17 +694,16 @@ pub fn prepare_core_3d_depth_textures(
             .or_insert_with(|| usage);
     }
 
-    let mut textures = <HashMap<_, _>>::default();
     for (entity, camera, _, camera_3d, msaa) in &views_3d {
         let Some(physical_target_size) = camera.physical_target_size else {
             continue;
         };
 
         let cached_texture = textures
-            .entry((camera.target.clone(), msaa))
+            .entry((camera.target.clone(), *msaa))
             .or_insert_with(|| {
                 let usage = *render_target_usage
-                    .get(&camera.target.clone())
+                    .get(&camera.target)
                     .expect("The depth texture usage should already exist for this target");
 
                 let descriptor = TextureDescriptor {
@@ -728,6 +731,8 @@ pub fn prepare_core_3d_depth_textures(
             None,
         ));
     }
+    render_target_usage.clear();
+    textures.clear();
 }
 
 /// Sets the `TEXTURE_BINDING` flag on the depth texture if necessary for
@@ -764,6 +769,30 @@ pub fn check_msaa(mut deferred_views: Query<&mut Msaa, (With<Camera>, With<Defer
     }
 }
 
+// NVForever (#5873): Reuse Local scratch maps across frames in prepare_prepass_textures.
+#[derive(Default)]
+pub struct PrepassTextureScratch {
+    depth_textures1: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    depth_textures2: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    normal_textures: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    deferred_textures1: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    deferred_textures2: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    deferred_lighting_id_textures: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    motion_vectors_textures: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+}
+
+impl PrepassTextureScratch {
+    fn clear(&mut self) {
+        self.depth_textures1.clear();
+        self.depth_textures2.clear();
+        self.normal_textures.clear();
+        self.deferred_textures1.clear();
+        self.deferred_textures2.clear();
+        self.deferred_lighting_id_textures.clear();
+        self.motion_vectors_textures.clear();
+    }
+}
+
 // Prepares the textures used by the prepass
 pub fn prepare_prepass_textures(
     mut commands: Commands,
@@ -787,19 +816,23 @@ pub fn prepare_prepass_textures(
         Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepassDoubleBuffer>,
     )>,
+    mut scratch: Local<PrepassTextureScratch>,
 ) {
     let motion_vector_storage_binding = render_adapter
         .get_texture_format_features(MOTION_VECTOR_PREPASS_FORMAT)
         .allowed_usages
         .contains(TextureUsages::STORAGE_BINDING);
 
-    let mut depth_textures1 = <HashMap<_, _>>::default();
-    let mut depth_textures2 = <HashMap<_, _>>::default();
-    let mut normal_textures = <HashMap<_, _>>::default();
-    let mut deferred_textures1: HashMap<_, _> = <HashMap<_, _>>::default();
-    let mut deferred_textures2: HashMap<_, _> = <HashMap<_, _>>::default();
-    let mut deferred_lighting_id_textures = <HashMap<_, _>>::default();
-    let mut motion_vectors_textures = <HashMap<_, _>>::default();
+    scratch.clear();
+    let PrepassTextureScratch {
+        depth_textures1,
+        depth_textures2,
+        normal_textures,
+        deferred_textures1,
+        deferred_textures2,
+        deferred_lighting_id_textures,
+        motion_vectors_textures,
+    } = &mut *scratch;
     for (
         entity,
         camera,
@@ -1008,6 +1041,7 @@ pub fn prepare_prepass_textures(
             size,
         });
     }
+    scratch.clear();
 }
 
 fn package_double_buffered_texture(

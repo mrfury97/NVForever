@@ -53,6 +53,10 @@ impl Game<'_> {
             self.tweaks.faster_sleep_wait
         } else if section.eq_ignore_ascii_case("Tweaks") && key.eq_ignore_ascii_case("bUseWASDAsArrowKeys") {
             self.tweaks.wasd_as_arrow_keys
+        } else if section.eq_ignore_ascii_case("Tweaks") && key.eq_ignore_ascii_case("bRadiationCausesRadioStatic") {
+            self.tweaks.radiation_radio_static
+        } else if section.eq_ignore_ascii_case("Tweaks") && key.eq_ignore_ascii_case("bShowModNameInPerkDescriptions") {
+            self.tweaks.perk_plugin_names
         } else {
             return None;
         };
