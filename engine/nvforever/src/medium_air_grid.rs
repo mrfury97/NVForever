@@ -647,7 +647,12 @@ impl Plugin for MediumAirPlugin {
 /// render world.
 fn add_main_world(app: &mut App) -> AirGate {
     let gate = AirGate::default();
-    app.add_plugins(AirDemandPlugin).insert_resource(gate.clone()).init_resource::<AirCloudMean>().init_resource::<crate::medium_air_local::AirLocalLights>().add_systems(
+    app.add_plugins(AirDemandPlugin)
+        .insert_resource(gate.clone())
+        .init_resource::<AirCloudMean>()
+        .init_resource::<crate::medium_air_local::AirLocalLights>()
+        .init_resource::<crate::medium_air_local::AirLocalTuning>()
+        .add_systems(
         PostUpdate,
         (
             // After underwater.rs too: this frame's fog and whether the camera is under water.

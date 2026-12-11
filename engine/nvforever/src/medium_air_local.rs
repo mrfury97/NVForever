@@ -285,9 +285,28 @@ fn consider_light(
 /// lights plus weather/terrain-driven Mojave ground dust and valley/water mist parameters
 /// under Physical lighting when Volumetric light is enabled.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// Live overlay tuning for Physical near-field volumetric local lights & ground haze (`medium_air_local.rs`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct AirLocalTuning {
+    /// Enable the Physical companion froxel pass for point/spot local lights & valley/dust mist.
+    pub enabled: bool,
+    /// Multiplier on local-light & ground-haze volumetric scattering (`1.0` = shipped default).
+    pub strength_scale: f32,
+}
+
+impl Default for AirLocalTuning {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strength_scale: 1.0,
+        }
+    }
+}
+
 pub(crate) fn collect_air_local_lights(
     wanted: Option<Res<AirWanted>>,
     strength: Option<Res<AirStrengthSetting>>,
+    tuning: Option<Res<AirLocalTuning>>,
     sky: Option<Res<crate::sky::SkyState>>,
     world: Option<Res<crate::world::WorldData>>,
     time: Option<Res<Time>>,
@@ -303,8 +322,13 @@ pub(crate) fn collect_air_local_lights(
     mut wind_drift: Local<Vec2>,
     mut out: ResMut<AirLocalLights>,
 ) {
-    let active = nvf_assets::authored::physical_pbr() && !crate::lights::display_clip() && wanted.is_some_and(|w| w.0);
-    let k = strength.map_or(crate::medium_air_demand::STRENGTH_DEFAULT, |s| s.0).max(0.0);
+    let tune = tuning.as_deref().copied().unwrap_or_default();
+    let active = nvf_assets::authored::physical_pbr()
+        && !crate::lights::display_clip()
+        && wanted.is_some_and(|w| w.0)
+        && tune.enabled;
+    let k = strength.map_or(crate::medium_air_demand::STRENGTH_DEFAULT, |s| s.0).max(0.0)
+        * tune.strength_scale.clamp(0.0, 4.0);
     if !active || k <= 0.0 {
         if out.count != 0 || out.uniform.haze_active() {
             out.count = 0;

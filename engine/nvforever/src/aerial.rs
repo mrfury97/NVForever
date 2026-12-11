@@ -584,12 +584,14 @@ fn patch_aerial(mut state: ResMut<AerialShader>, mut shaders: ResMut<Assets<Shad
 
 // ---- Following the sky ----
 
-/// Live overlay tuning parameters for Aerial Perspective (`aerial.rs`).
+/// Live overlay tuning parameters for Aerial Perspective (`aerial.rs` & `physical_aerial.rs`).
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct AerialTuning {
     pub strength_scale: f32,
     pub dome_mix_scale: f32,
     pub lobe_scale: f32,
+    /// Enable the Physical 32x16x32 camera-frustum 3D Aerial Perspective LUT (`#6073`).
+    pub physical_lut: bool,
 }
 
 impl Default for AerialTuning {
@@ -598,6 +600,7 @@ impl Default for AerialTuning {
             strength_scale: 1.0,
             dome_mix_scale: 1.0,
             lobe_scale: 1.0,
+            physical_lut: true,
         }
     }
 }

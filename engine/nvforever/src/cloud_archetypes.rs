@@ -1096,9 +1096,31 @@ pub fn shape_params(weights: [f32; 4], amount: f32) -> ShapeParams {
     }
 }
 
+/// Live overlay tuning for Physical Cloud Archetypes, Cloud-Aware IBL & 8 km Cirrus (`#6078`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct CloudArchetypeTuning {
+    /// Use the Physical Cloud Archetype march instead of falling back to the classic Refined march.
+    pub enabled: bool,
+    /// Compose GPU cloud-aware sky IBL cubemaps from the active cloud archetypes.
+    pub cloud_ibl: bool,
+    /// Multiplier on the 8 km high-altitude cirrus veil (`0.0` hides cirrus, `1.0` shipped default).
+    pub cirrus_scale: f32,
+}
+
+impl Default for CloudArchetypeTuning {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cloud_ibl: true,
+            cirrus_scale: 1.0,
+        }
+    }
+}
+
 #[derive(Resource, Default, Clone)]
 struct MainCloudArchetype {
     active: bool,
+    cloud_ibl_enabled: bool,
     uniform: CloudArchetypeUniform,
     archetype_array: Option<Handle<Image>>,
     height_lut: Option<Handle<Image>>,
@@ -1110,6 +1132,7 @@ struct MainCloudArchetype {
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedCloudArchetype {
     pub(crate) active: bool,
+    pub(crate) cloud_ibl_enabled: bool,
     pub(crate) uniform: CloudArchetypeUniform,
     /// [`CloudMarch::Archetype`] this frame: the light volume is not swept (medium.rs `prepare_medium`).
     pub(crate) march_draws: bool,
@@ -1258,6 +1281,7 @@ impl Plugin for CloudArchetypesPlugin {
         load_internal_asset!(app, SHADOW_SHADER_HANDLE, "cloud_shadow_field.wesl", |s, _| {
             Shader::from_wgsl(s, "embedded://nvforever/cloud_shadow_field.wesl")
         });
+        app.init_resource::<CloudArchetypeTuning>();
         if !nvf_assets::authored::physical_pbr() {
             return;
         }
@@ -1877,12 +1901,19 @@ fn update_cloud_archetype_uniform(
     atmo: Option<Res<CloudAtmosphereState>>,
     assets: Option<Res<CloudArchetypeAssets>>,
     tune: Option<Res<crate::volumetric_clouds_tune::CloudTune>>,
+    arch_tuning: Option<Res<CloudArchetypeTuning>>,
     cam: Query<&GlobalTransform, With<crate::fly::FlyCam>>,
     time: Res<Time>,
     mut out: ResMut<MainCloudArchetype>,
     mut logged_amount: Local<Option<f32>>,
     mut lightning: Local<LightningStrikeState>,
 ) {
+    let arch_cfg = arch_tuning.as_deref().copied().unwrap_or_default();
+    if !arch_cfg.enabled {
+        out.active = false;
+        out.cloud_ibl_enabled = false;
+        return;
+    }
     let (Some(sky), Some(assets)) = (sky, assets) else {
         out.active = false;
         return;
@@ -2009,26 +2040,32 @@ fn update_cloud_archetype_uniform(
     // mean free path ~525 units at the peak core, falling smoothly across 4.8 stops to ~14,700 u
     // in gossamer outer wisps for true varying translucency without losing thick dark bellies.
     // Forward live O-menu Atmosphere > Volumetric Clouds tuning relative to its shipped defaults
-    // (0.76 density, 1.26 erosion, 1.30 sun gain, 1.12 level) so defaults stay 1.0x unchanged.
-    let (tune_density, tune_erosion, tune_sun, tune_level) = tune
+    // (0.76 density, 1.00 shape, 1.26 erosion, 0.52 wisp, 1.65 backscatter, 1.30 sun, 1.12 level)
+    // so defaults stay 1.0x unchanged.
+    let (tune_density, tune_shape, tune_erosion, tune_wisp, tune_backscatter, tune_sun, tune_level) = tune
         .as_deref()
         .map(|t| {
             use crate::volumetric_clouds_light::LightWeight;
             let a = t.effective();
             (
                 (a.density / 0.76).clamp(0.0, 4.0),
+                a.shape.clamp(0.25, 2.5),
                 (a.erosion / 1.26).clamp(0.25, 2.5),
+                (a.wisp / 0.52).clamp(0.0, 3.0),
+                (a.light.weight(LightWeight::Backscatter) / 1.65).clamp(0.25, 2.5),
                 (a.light.weight(LightWeight::Sun) / 1.30).clamp(0.25, 3.0),
                 (a.light.weight(LightWeight::Level) / 1.12).clamp(0.25, 3.0),
             )
         })
-        .unwrap_or((1.0, 1.0, 1.0, 1.0));
+        .unwrap_or((1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0));
     let density_mult = (0.00190 * weights.x + 0.00178 * weights.y + 0.00225 * weights.z + 0.0034 * weights.w)
         .clamp(0.0008, 0.0100)
         * tune_density;
-    let cirrus_strength = (0.52 + 0.42 * (1.0 - clearness))
+    let cirrus_strength = ((0.52 + 0.42 * (1.0 - clearness))
         .clamp(0.24, 0.98)
-        * (0.55 + 0.45 * twilight_vis);
+        * (0.55 + 0.45 * twilight_vis)
+        * arch_cfg.cirrus_scale.clamp(0.0, 2.0))
+        .clamp(0.0, 2.0);
     let boil_clock = ((c.drift[0] * 420.0) + cloud_secs * 0.04) as f32;
     // The same function the ground shadow map is cut with (`compose_shadow_map`).
     let shape = shape_params(weights.to_array(), amount);
@@ -2044,6 +2081,9 @@ fn update_cloud_archetype_uniform(
     lab1[0] *= tune_erosion;
     lab1[1] *= tune_level;
     lab1[2] *= tune_sun * tune_level;
+    let mut lab2 = cloud_lab().lab2;
+    lab2[0] *= tune_backscatter;
+    lab2[2] *= tune_wisp;
     let mut lab7 = cloud_lab().lab7;
     if lab7[2] > 0.0 && lab7[3] > 0.0 {
         lab7[2] = lab7[2].clamp(0.16, 0.85);
@@ -2098,6 +2138,7 @@ fn update_cloud_archetype_uniform(
     );
 
     out.active = true;
+    out.cloud_ibl_enabled = arch_cfg.cloud_ibl;
     out.archetype_array = Some(assets.archetype_array.clone());
     out.height_lut = Some(assets.height_lut.clone());
     out.curl_map = Some(assets.curl_map.clone());
@@ -2123,14 +2164,14 @@ fn update_cloud_archetype_uniform(
         ),
         shape2: Vec4::new(top0, top1, row0, row1),
         carve: Vec4::new(
-            cloud_lab().carve.unwrap_or(shape.carve),
+            (cloud_lab().carve.unwrap_or(shape.carve) * tune_shape).clamp(0.15, 1.8),
             assets.detail_means[0],
             assets.detail_means[1],
             cloud_lab().stops.unwrap_or(stops),
         ),
         lab0: Vec4::from_array(cloud_lab().lab0),
         lab1: Vec4::from_array(lab1),
-        lab2: Vec4::from_array(cloud_lab().lab2),
+        lab2: Vec4::from_array(lab2),
         lab3: Vec4::from_array(cloud_lab().lab3),
         lab4: Vec4::from_array(cloud_lab().lab4),
         lab5: Vec4::from_array(cloud_lab().lab5),
@@ -2262,9 +2303,11 @@ fn extract_cloud_archetype(
     extracted.march_draws = march.as_deref().is_some_and(|m| m.archetype());
     let Some(main) = main.as_deref() else {
         extracted.active = false;
+        extracted.cloud_ibl_enabled = false;
         return;
     };
     extracted.active = main.active;
+    extracted.cloud_ibl_enabled = main.cloud_ibl_enabled;
     extracted.uniform = main.uniform;
     extracted.archetype_array = main.archetype_array.clone();
     extracted.height_lut = main.height_lut.clone();

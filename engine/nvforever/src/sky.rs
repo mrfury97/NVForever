@@ -3182,10 +3182,11 @@ pub fn update_sky(
     mut dome_shown: Local<Option<DomeShown>>,
     mut last_interior_fog: Local<Option<(f32, f32, f32)>>,
     screen: Option<Res<crate::imagespace::ScreenModifiers>>,
-    (tweaks, fog_tuning, sky_tuning): (
+    (tweaks, fog_tuning, sky_tuning, light_shadow_tuning): (
         Option<Res<nvf_play::tweaks::TweakSettings>>,
         Option<Res<crate::fog::FogTuning>>,
         Option<Res<SkyTuning>>,
+        Option<Res<crate::light_shadows::LightShadowTuning>>,
     ),
     volume: (
         Option<Res<crate::volumetric_clouds::CloudVolumeShown>>,
@@ -3305,7 +3306,9 @@ pub fn update_sky(
     if let Ok((mut light, mut t)) = sun.single_mut() {
         let base_full = PI * unit * sky.sun_scale() * sun_mod;
         let full = if preset_light.sun == 1.0 { base_full } else { base_full * preset_light.sun };
-        aim_sun(&mut light, &mut t, light_dir, to_bevy.rotation * Vec3::Y, full, moon_mult);
+        let pcss_on = light_shadow_tuning.as_deref().map_or(true, |t| t.pcss_sun_shadows);
+        let pcss_softness = light_shadow_tuning.as_deref().map_or(1.0, |t| t.pcss_softness.clamp(0.1, 3.0));
+        aim_sun(&mut light, &mut t, light_dir, to_bevy.rotation * Vec3::Y, full, moon_mult, pcss_on, pcss_softness);
         // The display lighting's illuminance, whatever the mode (DisplayLights).
         sky.display_lights.sun_illuminance = sun_illuminance(light_dir.y, full, moon_mult, false);
     }
@@ -3483,7 +3486,16 @@ pub fn initial_fog() -> DistanceFog {
 /// about it as the sun moves, instead of also rolling as they did with the world's up:
 /// less crawl along the shadows' edges while the sun light follows the clock every frame
 /// (`SkyState::sun_light_hour`). [engineering choice]
-pub(crate) fn aim_sun(light: &mut Mut<DirectionalLight>, t: &mut Mut<Transform>, sun_dir: Vec3, axis: Vec3, full: f32, moon_mult: f32) {
+pub(crate) fn aim_sun(
+    light: &mut Mut<DirectionalLight>,
+    t: &mut Mut<Transform>,
+    sun_dir: Vec3,
+    axis: Vec3,
+    full: f32,
+    moon_mult: f32,
+    pcss_enabled: bool,
+    pcss_softness: f32,
+) {
     // Below the horizon the light comes from the opposite side (moonlight colour is the
     // weather's night "sunlight") [hypothesis].
     let from = if sun_dir.y >= 0.0 { sun_dir } else { -sun_dir };
@@ -3493,7 +3505,7 @@ pub(crate) fn aim_sun(light: &mut Mut<DirectionalLight>, t: &mut Mut<Transform>,
     if light.illuminance != illuminance {
         light.illuminance = illuminance;
     }
-    let pcss = physical_sun_pcss_size(sun_dir.y, physical);
+    let pcss = physical_sun_pcss_size(sun_dir.y, physical && pcss_enabled).map(|s| s * pcss_softness);
     let pcss_changed = match (light.soft_shadow_size, pcss) {
         (Some(a), Some(b)) => (a - b).abs() > 1e-4,
         (None, None) => false,

@@ -323,6 +323,8 @@ pub struct TerrainLayers {
     /// diffuse's alpha (module notes, "Heights from
     /// a diffuse's alpha"); none while the switch is off ([`sync_alpha_heights`]).
     pub alpha_heights: u32,
+    /// Offset from `1.0` applied to Physical POM self-shadowing (`0.0` = 1.0x default, `-1.0` = off).
+    pub pom_shadow_delta: f32,
     #[texture(51)]
     pub diffuse0: Option<Handle<Image>>,
     #[texture(52)]
@@ -601,7 +603,7 @@ impl From<&TerrainLayers> for TerrainLayersUniform {
             height: height_blend_params().uniform(),
             parallax,
             depths_low: Vec4::new(d[0], d[1], d[2], d[3]),
-            depths_high: Vec4::new(d[4], d[5], l.marched_base_depth(), 0.0),
+            depths_high: Vec4::new(d[4], d[5], l.marched_base_depth(), l.pom_shadow_delta),
         }
     }
 }
@@ -709,10 +711,66 @@ impl Plugin for TerrainPlugin {
 /// before the parallax and the alpha heights, which follow it (anti-tiling keeps both off):
 /// without the order Bevy may run them either way round, a different way per build, and the
 /// smoke scenario `terrain-alpha-height-anti-tiling` checks the heights come after the flip.
+/// Live overlay tuning for Physical terrain POM self-shadowing (`terrain.rs` / `terrain.wesl`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct TerrainTuning {
+    /// Enable 5-step Tatarchuk tangent-space POM self-shadowing under Physical lighting (`#6075`).
+    pub pom_self_shadow: bool,
+    /// Strength multiplier on POM crevice self-shadow occlusion (`1.0` = shipped default).
+    pub pom_shadow_strength: f32,
+}
+
+impl Default for TerrainTuning {
+    fn default() -> Self {
+        Self {
+            pom_self_shadow: true,
+            pom_shadow_strength: 1.0,
+        }
+    }
+}
+
+impl TerrainTuning {
+    pub fn shadow_delta(self) -> f32 {
+        if self.pom_self_shadow {
+            self.pom_shadow_strength.clamp(0.0, 2.5) - 1.0
+        } else {
+            -1.0
+        }
+    }
+}
+
+fn sync_terrain_tuning(
+    tuning: Option<Res<TerrainTuning>>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+    mut edits: Option<ResMut<ParallaxEdits>>,
+    mut last: Local<Option<f32>>,
+) {
+    let want = tuning.as_deref().copied().unwrap_or_default().shadow_delta();
+    let changed = !last.is_some_and(|prev| (prev - want).abs() < 1e-4);
+    if !changed && (want.abs() < 1e-4 || !materials.is_changed()) {
+        return;
+    }
+    *last = Some(want);
+    let ids: Vec<AssetId<TerrainMaterial>> = materials
+        .iter()
+        .filter(|(_, m)| (m.extension.pom_shadow_delta - want).abs() >= 1e-4)
+        .map(|(id, _)| id)
+        .collect();
+    for id in ids {
+        if let Some(mut m) = materials.get_mut(id) {
+            m.extension.pom_shadow_delta = want;
+            if let Some(edits) = edits.as_deref_mut() {
+                *edits.0.entry(id).or_default() += 1;
+            }
+        }
+    }
+}
+
 fn add_switch_systems(app: &mut App) {
     app.init_resource::<ParallaxEdits>()
         .init_resource::<AlphaHeightSync>()
-        .add_systems(PostUpdate, (sync_height_blend, (sync_anti_tiling, sync_parallax, alpha_heights_system()).chain()).before(bevy::asset::AssetEventSystems))
+        .init_resource::<TerrainTuning>()
+        .add_systems(PostUpdate, (sync_height_blend, sync_terrain_tuning, (sync_anti_tiling, sync_parallax, alpha_heights_system()).chain()).before(bevy::asset::AssetEventSystems))
         .add_systems(Last, (|mut edits: ResMut<ParallaxEdits>| edits.0.clear(), release_terrain_materials));
 }
 

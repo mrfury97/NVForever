@@ -1132,7 +1132,9 @@ fn write_physical_ibl(
         base_wrote = true;
     }
 
-    let arch_ready = arch_extracted.as_deref().is_some_and(|a| a.active && a.uniform.map_xform.w > 0.002)
+    let arch_ready = arch_extracted
+        .as_deref()
+        .is_some_and(|a| a.active && a.cloud_ibl_enabled && a.uniform.map_xform.w > 0.002)
         && arch_gpu.as_deref().and_then(|g| g.trace_bind_group()).is_some();
     let want_gpu = textures_ready && upload.outdoors && gpu.base_ready && arch_ready;
 

@@ -309,11 +309,13 @@ pub fn modified_bright_pass(scale: f32, scale_ratio: f32, clamp_ratio: f32) -> P
 
 /// Set the light glow's strength on [`ImageSpaceGlow`] cameras from the image space now,
 /// and the bright pass ([`bright_pass`]) that goes with a high "Bright Scale".
-/// Live overlay tuning multipliers for Bloom knee & HDR BrightPass (`post.rs`).
+/// Live overlay tuning multipliers for Bloom knee, HDR BrightPass & Physical halation (`post.rs`).
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct PostTuning {
     pub bloom_knee_scale: f32,
     pub bright_pass_scale: f32,
+    /// Enable Physical lighting wide low-frequency solar halation base boost (`#6073`).
+    pub physical_halation: bool,
 }
 
 impl Default for PostTuning {
@@ -321,6 +323,7 @@ impl Default for PostTuning {
         Self {
             bloom_knee_scale: 1.0,
             bright_pass_scale: 1.0,
+            physical_halation: true,
         }
     }
 }
@@ -354,7 +357,12 @@ fn image_space_glow(
         info!("light glow: bright pass {:.2} (Bright Scale {:.1})", pass.strength, hdr.v[fnv_world::imagespace::HDR_BRIGHT_SCALE]);
         *told = pass.strength;
     }
-    let want_bloom = glow_bloom_with_preset(base_intensity, bloom_preset, physical, interior);
+    let mut want_bloom = glow_bloom_with_preset(base_intensity, bloom_preset, physical, interior);
+    if physical && !tuning.as_deref().map_or(true, |t| t.physical_halation) {
+        let (_, low_freq) = glow_with_preset(base_intensity, bloom_preset);
+        want_bloom.low_frequency_boost = halation_boost(GLOW_LOW_FREQUENCY_BOOST, low_freq - GLOW_LOW_FREQUENCY_BOOST);
+        want_bloom.low_frequency_boost_curvature = bevy::post_process::bloom::Bloom::NATURAL.low_frequency_boost_curvature;
+    }
     for (mut b, effects) in &mut cams {
         let changed = b.intensity != want_bloom.intensity
             || b.low_frequency_boost != want_bloom.low_frequency_boost

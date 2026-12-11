@@ -5,8 +5,9 @@ use super::config::{
     self, LightingSlotConfig, SectionGradeConfig, VisualPresetConfig, AERIAL_SCALE_RANGE,
     AO_EXPONENT_RANGE, AO_FADE_END_RANGE, AO_FADE_START_RANGE, AO_LAMPS_RANGE, AO_RADIUS_RANGE,
     AO_STRENGTH_SCALE_RANGE, BEND_BILINEAR_RANGE, BEND_CONTRAST_RANGE, BEND_SAMPLES_RANGE,
-    BEND_THICKNESS_RANGE, CLOUD_DENSITY_RANGE, CLOUD_NIGHT_PULL_RANGE, CLOUD_STEPS_RANGE,
-    CLOUD_SUN_COLOUR_RANGE, CLOUD_WEIGHT_RANGE, DISTANT_LIGHTS_SCALE_RANGE,
+    BEND_THICKNESS_RANGE, CLOUD_CIRRUS_SCALE_RANGE, CLOUD_DENSITY_RANGE, CLOUD_NIGHT_PULL_RANGE,
+    CLOUD_STEPS_RANGE, CLOUD_SUN_COLOUR_RANGE, CLOUD_WEIGHT_RANGE, DISTANT_LIGHTS_SCALE_RANGE,
+    AIR_LOCAL_STRENGTH_RANGE, PCSS_SOFTNESS_RANGE, POM_SHADOW_STRENGTH_RANGE,
     DOF_ADS_APERTURE_RANGE, DOF_ADS_CLEAR_RANGE, DOF_ANAMORPHIC_RANGE, DOF_APERTURE_RANGE,
     DOF_BLUR_SCALE_RANGE, DOF_CROP_FACTOR_RANGE, DOF_DISTANT_END_RANGE, DOF_DISTANT_START_RANGE,
     DOF_DISTANT_STRENGTH_RANGE, DOF_DISTORTION_RANGE, DOF_FOCAL_LENGTH_RANGE,
@@ -180,6 +181,16 @@ pub(super) enum ToggleKey {
     PbrDofScatter,
     PbrDofDistantBlur,
     GrassEnabled,
+    GrassCastShadows,
+    GrassScrubTranslucency,
+    CloudPhysicalArchetypes,
+    CloudIbl,
+    AerialPhysicalLut,
+    PcssSunShadows,
+    AoBentNormals,
+    AirLocalLights,
+    PostPhysicalHalation,
+    TerrainPomSelfShadow,
     EnvFreezeClock,
 }
 
@@ -370,6 +381,10 @@ pub(super) enum SliderKey {
     DofDistantStart,
     DofDistantEnd,
     DofDistantStrength,
+    CloudCirrusScale,
+    PcssSunSoftness,
+    AirLocalStrength,
+    TerrainPomShadowStrength,
     EnvGameHour,
 }
 
@@ -520,6 +535,10 @@ impl SliderKey {
             Self::DofDistantStart => (DOF_DISTANT_START_RANGE.0, DOF_DISTANT_START_RANGE.1, 1000.0, false),
             Self::DofDistantEnd => (DOF_DISTANT_END_RANGE.0, DOF_DISTANT_END_RANGE.1, 2000.0, false),
             Self::DofDistantStrength => (DOF_DISTANT_STRENGTH_RANGE.0, DOF_DISTANT_STRENGTH_RANGE.1, 0.05, false),
+            Self::CloudCirrusScale => (CLOUD_CIRRUS_SCALE_RANGE.0, CLOUD_CIRRUS_SCALE_RANGE.1, 0.05, false),
+            Self::PcssSunSoftness => (PCSS_SOFTNESS_RANGE.0, PCSS_SOFTNESS_RANGE.1, 0.05, false),
+            Self::AirLocalStrength => (AIR_LOCAL_STRENGTH_RANGE.0, AIR_LOCAL_STRENGTH_RANGE.1, 0.05, false),
+            Self::TerrainPomShadowStrength => (POM_SHADOW_STRENGTH_RANGE.0, POM_SHADOW_STRENGTH_RANGE.1, 0.05, false),
             Self::EnvGameHour => (0.0, 23.95, 0.25, false),
         }
     }
@@ -664,6 +683,10 @@ impl SliderKey {
             Self::DofDistantStart => cfg.depth_of_field.distant_blur_start,
             Self::DofDistantEnd => cfg.depth_of_field.distant_blur_end,
             Self::DofDistantStrength => cfg.depth_of_field.distant_blur_strength,
+            Self::CloudCirrusScale => cfg.clouds.cirrus_scale,
+            Self::PcssSunSoftness => cfg.light_shadows.pcss_softness,
+            Self::AirLocalStrength => cfg.air_local.strength_scale,
+            Self::TerrainPomShadowStrength => cfg.terrain.pom_shadow_strength,
             Self::EnvGameHour => 12.0,
         }
     }
@@ -908,6 +931,10 @@ impl SliderKey {
                 }
             }
             Self::DofDistantStrength => cfg.depth_of_field.distant_blur_strength = clamped,
+            Self::CloudCirrusScale => cfg.clouds.cirrus_scale = clamped,
+            Self::PcssSunSoftness => cfg.light_shadows.pcss_softness = clamped,
+            Self::AirLocalStrength => cfg.air_local.strength_scale = clamped,
+            Self::TerrainPomShadowStrength => cfg.terrain.pom_shadow_strength = clamped,
             Self::EnvGameHour => {}
         }
     }
@@ -1565,6 +1592,60 @@ pub(super) fn update_overlay_ui(
                     state.status_line = format!("Grass {}", if next { "ON" } else { "OFF" });
                 }
             }
+            ToggleKey::GrassCastShadows => {
+                let next = !state.config.grass.cast_shadows;
+                state.config.grass.cast_shadows = next;
+                state.status_line = format!("Grass Cascade-0 shadows {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::GrassScrubTranslucency => {
+                let next = !state.config.grass.scrub_translucency;
+                state.config.grass.scrub_translucency = next;
+                state.status_line = format!("Grass scrub translucency {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::CloudPhysicalArchetypes => {
+                let next = !state.config.clouds.physical_archetypes;
+                state.config.clouds.physical_archetypes = next;
+                state.status_line = format!(
+                    "Physical cloud archetypes {} ({})",
+                    if next { "ON" } else { "OFF" },
+                    if next { "archetype march" } else { "classic refined march" }
+                );
+            }
+            ToggleKey::CloudIbl => {
+                let next = !state.config.clouds.cloud_ibl;
+                state.config.clouds.cloud_ibl = next;
+                state.status_line = format!("Cloud-aware sky IBL {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::AerialPhysicalLut => {
+                let next = !state.config.aerial.physical_lut;
+                state.config.aerial.physical_lut = next;
+                state.status_line = format!("Physical 3D Aerial LUT {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::PcssSunShadows => {
+                let next = !state.config.light_shadows.pcss_sun_shadows;
+                state.config.light_shadows.pcss_sun_shadows = next;
+                state.status_line = format!("PCSS contact-hardening sun {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::AoBentNormals => {
+                let next = !state.config.ao.bent_normals;
+                state.config.ao.bent_normals = next;
+                state.status_line = format!("GTAO bent normals (IBL) {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::AirLocalLights => {
+                let next = !state.config.air_local.enabled;
+                state.config.air_local.enabled = next;
+                state.status_line = format!("Volumetric local lights {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::PostPhysicalHalation => {
+                let next = !state.config.post_extra.physical_halation;
+                state.config.post_extra.physical_halation = next;
+                state.status_line = format!("Physical solar halation {}", if next { "ON" } else { "OFF" });
+            }
+            ToggleKey::TerrainPomSelfShadow => {
+                let next = !state.config.terrain.pom_self_shadow;
+                state.config.terrain.pom_self_shadow = next;
+                state.status_line = format!("Terrain POM self-shadow {}", if next { "ON" } else { "OFF" });
+            }
             ToggleKey::EnvFreezeClock => {
                 if let Some(ref mut ec) = game_res.7 {
                     let next = !ec.freeze_clock;
@@ -1900,6 +1981,16 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PbrDofScatter => cfg.depth_of_field.scatter_enabled,
         ToggleKey::PbrDofDistantBlur => cfg.depth_of_field.distant_blur,
         ToggleKey::GrassEnabled => game_res.10.as_deref().is_some_and(|g| g.enabled),
+        ToggleKey::GrassCastShadows => cfg.grass.cast_shadows,
+        ToggleKey::GrassScrubTranslucency => cfg.grass.scrub_translucency,
+        ToggleKey::CloudPhysicalArchetypes => cfg.clouds.physical_archetypes,
+        ToggleKey::CloudIbl => cfg.clouds.cloud_ibl,
+        ToggleKey::AerialPhysicalLut => cfg.aerial.physical_lut,
+        ToggleKey::PcssSunShadows => cfg.light_shadows.pcss_sun_shadows,
+        ToggleKey::AoBentNormals => cfg.ao.bent_normals,
+        ToggleKey::AirLocalLights => cfg.air_local.enabled,
+        ToggleKey::PostPhysicalHalation => cfg.post_extra.physical_halation,
+        ToggleKey::TerrainPomSelfShadow => cfg.terrain.pom_self_shadow,
         ToggleKey::EnvFreezeClock => game_res.7.as_deref().is_some_and(|e| e.freeze_clock),
     };
     let all_toggle_keys = [
@@ -1947,6 +2038,16 @@ pub(super) fn update_overlay_ui(
         ToggleKey::PbrDofScatter,
         ToggleKey::PbrDofDistantBlur,
         ToggleKey::GrassEnabled,
+        ToggleKey::GrassCastShadows,
+        ToggleKey::GrassScrubTranslucency,
+        ToggleKey::CloudPhysicalArchetypes,
+        ToggleKey::CloudIbl,
+        ToggleKey::AerialPhysicalLut,
+        ToggleKey::PcssSunShadows,
+        ToggleKey::AoBentNormals,
+        ToggleKey::AirLocalLights,
+        ToggleKey::PostPhysicalHalation,
+        ToggleKey::TerrainPomSelfShadow,
         ToggleKey::EnvFreezeClock,
     ];
     for tk in all_toggle_keys {
@@ -2148,6 +2249,36 @@ pub(super) fn update_overlay_ui(
                     }
                     ToggleKey::PbrDofDistantBlur => {
                         state.config.depth_of_field.distant_blur != state.saved_config.depth_of_field.distant_blur
+                    }
+                    ToggleKey::GrassCastShadows => {
+                        state.config.grass.cast_shadows != state.saved_config.grass.cast_shadows
+                    }
+                    ToggleKey::GrassScrubTranslucency => {
+                        state.config.grass.scrub_translucency != state.saved_config.grass.scrub_translucency
+                    }
+                    ToggleKey::CloudPhysicalArchetypes => {
+                        state.config.clouds.physical_archetypes != state.saved_config.clouds.physical_archetypes
+                    }
+                    ToggleKey::CloudIbl => {
+                        state.config.clouds.cloud_ibl != state.saved_config.clouds.cloud_ibl
+                    }
+                    ToggleKey::AerialPhysicalLut => {
+                        state.config.aerial.physical_lut != state.saved_config.aerial.physical_lut
+                    }
+                    ToggleKey::PcssSunShadows => {
+                        state.config.light_shadows.pcss_sun_shadows != state.saved_config.light_shadows.pcss_sun_shadows
+                    }
+                    ToggleKey::AoBentNormals => {
+                        state.config.ao.bent_normals != state.saved_config.ao.bent_normals
+                    }
+                    ToggleKey::AirLocalLights => {
+                        state.config.air_local.enabled != state.saved_config.air_local.enabled
+                    }
+                    ToggleKey::PostPhysicalHalation => {
+                        state.config.post_extra.physical_halation != state.saved_config.post_extra.physical_halation
+                    }
+                    ToggleKey::TerrainPomSelfShadow => {
+                        state.config.terrain.pom_self_shadow != state.saved_config.terrain.pom_self_shadow
                     }
                     ToggleKey::PresetBypass
                     | ToggleKey::Gfx(_)
@@ -3102,6 +3233,10 @@ fn slider_label(skey: SliderKey) -> &'static str {
         SliderKey::DofDistantStart => "Distant blur start",
         SliderKey::DofDistantEnd => "Distant blur end",
         SliderKey::DofDistantStrength => "Distant blur strength",
+        SliderKey::CloudCirrusScale => "High-altitude cirrus (8 km)",
+        SliderKey::PcssSunSoftness => "PCSS sun softness",
+        SliderKey::AirLocalStrength => "Local light haze strength",
+        SliderKey::TerrainPomShadowStrength => "POM self-shadow strength",
         SliderKey::EnvGameHour => "Game hour (00:00-23:57)",
     }
 }
@@ -3152,6 +3287,16 @@ fn toggle_label(tk: ToggleKey) -> &'static str {
         ToggleKey::PbrDofScatter => "GPU HDR bokeh scatter",
         ToggleKey::PbrDofDistantBlur => "Distant terrain blur",
         ToggleKey::GrassEnabled => "Enable grass",
+        ToggleKey::GrassCastShadows => "Grass Cascade-0 shadows",
+        ToggleKey::GrassScrubTranslucency => "Grass scrub translucency",
+        ToggleKey::CloudPhysicalArchetypes => "Physical cloud archetypes",
+        ToggleKey::CloudIbl => "Cloud-aware sky IBL",
+        ToggleKey::AerialPhysicalLut => "Physical 3D Aerial LUT",
+        ToggleKey::PcssSunShadows => "PCSS contact-hardening sun",
+        ToggleKey::AoBentNormals => "GTAO bent normals (IBL)",
+        ToggleKey::AirLocalLights => "Volumetric local lights",
+        ToggleKey::PostPhysicalHalation => "Physical solar halation",
+        ToggleKey::TerrainPomSelfShadow => "Terrain POM self-shadow",
         ToggleKey::EnvFreezeClock => "Freeze time-of-day clock",
     }
 }
@@ -3190,6 +3335,12 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::VolumetricClouds)), key: ToggleKey::Gfx(GfxBoolKey::VolumetricClouds), restart: false },
             RowSpec::Choice { label: "Cloud quality level", key: ChoiceKey::CloudLevel },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::CloudShadows)), key: ToggleKey::Gfx(GfxBoolKey::CloudShadows), restart: false },
+            RowSpec::SubHeader("Physical Cloud Suite"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::CloudPhysicalArchetypes), key: ToggleKey::CloudPhysicalArchetypes, restart: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::CloudIbl), key: ToggleKey::CloudIbl, restart: false },
+            slider_row(SliderKey::CloudCirrusScale),
+            RowSpec::Note("Turning Physical cloud archetypes OFF falls back live to the classic refined cloud march."),
+            RowSpec::SubHeader("Cloud Shape & Coverage"),
             RowSpec::Choice { label: "Force cloud type", key: ChoiceKey::CloudForcedType },
             slider_row(SliderKey::CloudDensity),
             slider_row(SliderKey::CloudSteps),
@@ -3213,6 +3364,7 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::DesertHazeScale),
             RowSpec::Note("Fog density scale thins fade alpha (<1); Preset fog density pulls/pushes fog distance."),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::AerialPerspective)), key: ToggleKey::Gfx(GfxBoolKey::AerialPerspective), restart: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::AerialPhysicalLut), key: ToggleKey::AerialPhysicalLut, restart: false },
             slider_row(SliderKey::AerialStrength),
             slider_row(SliderKey::AerialDomeMix),
             slider_row(SliderKey::AerialLobe),
@@ -3236,8 +3388,10 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::BendThickness),
             slider_row(SliderKey::BendBilinear),
             slider_row(SliderKey::BendContrast),
-            RowSpec::SubHeader("Cascades & Skin"),
+            RowSpec::SubHeader("Sun Cascades, PCSS & Skin"),
             RowSpec::Choice { label: "Shadow filtering", key: ChoiceKey::ShadowFilter },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::PcssSunShadows), key: ToggleKey::PcssSunShadows, restart: false },
+            slider_row(SliderKey::PcssSunSoftness),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainShadows)), key: ToggleKey::Gfx(GfxBoolKey::TerrainShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::FineShadows)), key: ToggleKey::Gfx(GfxBoolKey::FineShadows), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::SubsurfaceScattering)), key: ToggleKey::Gfx(GfxBoolKey::SubsurfaceScattering), restart: true },
@@ -3250,6 +3404,7 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::SubHeader("Ambient Occlusion & Bounce"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::AmbientOcclusion)), key: ToggleKey::Gfx(GfxBoolKey::AmbientOcclusion), restart: false },
             RowSpec::Choice { label: "AO quality", key: ChoiceKey::AoLevel },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::AoBentNormals), key: ToggleKey::AoBentNormals, restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::Ssgi)), key: ToggleKey::Gfx(GfxBoolKey::Ssgi), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::MeshTerrainBlend)), key: ToggleKey::Gfx(GfxBoolKey::MeshTerrainBlend), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::DistantLights)), key: ToggleKey::Gfx(GfxBoolKey::DistantLights), restart: false },
@@ -3292,6 +3447,8 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::SubHeader("Volumetric Scattering"),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::VolumetricLight)), key: ToggleKey::Gfx(GfxBoolKey::VolumetricLight), restart: false },
             RowSpec::Slider { label: slider_label(SliderKey::AirStrength), key: SliderKey::AirStrength, revertable: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::AirLocalLights), key: ToggleKey::AirLocalLights, restart: false },
+            slider_row(SliderKey::AirLocalStrength),
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::LightShafts)), key: ToggleKey::Gfx(GfxBoolKey::LightShafts), restart: false },
             slider_row(SliderKey::ShaftsScale),
             slider_row(SliderKey::ShaftsLength),
@@ -3338,6 +3495,7 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::NeonGlow)), key: ToggleKey::Gfx(GfxBoolKey::NeonGlow), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::Sharpen)), key: ToggleKey::Gfx(GfxBoolKey::Sharpen), restart: false },
             RowSpec::SubHeader("Bloom & Halation"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::PostPhysicalHalation), key: ToggleKey::PostPhysicalHalation, restart: false },
             slider_row(SliderKey::BloomIntensity),
             slider_row(SliderKey::BloomThreshold),
             slider_row(SliderKey::BloomHalation),
@@ -3409,6 +3567,9 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::GrassDensityScale),
             slider_row(SliderKey::GrassMinSize),
             RowSpec::Note("Density scales spawn chance (0.0-2.0). Lowering spacing (default 80) packs more tufts per cell; loaded cells regrow live."),
+            RowSpec::SubHeader("Grass Lighting & Shadows (Physical PBR)"),
+            RowSpec::Toggle { label: toggle_label(ToggleKey::GrassCastShadows), key: ToggleKey::GrassCastShadows, restart: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::GrassScrubTranslucency), key: ToggleKey::GrassScrubTranslucency, restart: false },
             RowSpec::SubHeader("Wind & Fade Distance"),
             slider_row(SliderKey::GrassWindScale),
             slider_row(SliderKey::GrassFadeStartScale),
@@ -3424,6 +3585,8 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend)), key: ToggleKey::Gfx(GfxBoolKey::TerrainHeightBlend), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling)), key: ToggleKey::Gfx(GfxBoolKey::TerrainAntiTiling), restart: false },
             RowSpec::Toggle { label: toggle_label(ToggleKey::Gfx(GfxBoolKey::TerrainParallax)), key: ToggleKey::Gfx(GfxBoolKey::TerrainParallax), restart: false },
+            RowSpec::Toggle { label: toggle_label(ToggleKey::TerrainPomSelfShadow), key: ToggleKey::TerrainPomSelfShadow, restart: false },
+            slider_row(SliderKey::TerrainPomShadowStrength),
             RowSpec::SubHeader("Anti-Aliasing & Upscaling"),
             RowSpec::Choice { label: "Anti-aliasing", key: ChoiceKey::ScreenAa },
             RowSpec::Choice { label: "Upscaler", key: ChoiceKey::Upscaler },
@@ -3590,6 +3753,16 @@ fn spawn_row(
                 ToggleKey::PbrDofScatter => state.config.depth_of_field.scatter_enabled,
                 ToggleKey::PbrDofDistantBlur => state.config.depth_of_field.distant_blur,
                 ToggleKey::GrassEnabled => grass_cfg.is_some_and(|g| g.enabled),
+                ToggleKey::GrassCastShadows => state.config.grass.cast_shadows,
+                ToggleKey::GrassScrubTranslucency => state.config.grass.scrub_translucency,
+                ToggleKey::CloudPhysicalArchetypes => state.config.clouds.physical_archetypes,
+                ToggleKey::CloudIbl => state.config.clouds.cloud_ibl,
+                ToggleKey::AerialPhysicalLut => state.config.aerial.physical_lut,
+                ToggleKey::PcssSunShadows => state.config.light_shadows.pcss_sun_shadows,
+                ToggleKey::AoBentNormals => state.config.ao.bent_normals,
+                ToggleKey::AirLocalLights => state.config.air_local.enabled,
+                ToggleKey::PostPhysicalHalation => state.config.post_extra.physical_halation,
+                ToggleKey::TerrainPomSelfShadow => state.config.terrain.pom_self_shadow,
                 ToggleKey::EnvFreezeClock => env_ctrl.is_some_and(|e| e.freeze_clock),
             };
             p.spawn(Node {

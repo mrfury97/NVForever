@@ -10,6 +10,7 @@ mod ui;
 
 use crate::aerial::AerialTuning;
 use crate::bend_shadows::BendTuning;
+use crate::cloud_archetypes::CloudArchetypeTuning;
 use crate::distant_lights::DistantLightsTuning;
 use crate::fog::FogTuning;
 use crate::graphics::Graphics;
@@ -18,6 +19,7 @@ use crate::haze::HazeTuning;
 use crate::heat_haze::HeatHazeTuning;
 use crate::light_shadows::LightShadowTuning;
 use crate::medium_air_demand::AirStrengthSetting;
+use crate::medium_air_local::AirLocalTuning;
 use crate::night_sky::NightSkyTuning;
 use crate::pbr_dof::PbrDofTuning;
 use crate::physical_ibl::PhysicalIblTuning;
@@ -27,6 +29,7 @@ use crate::sky::SkyTuning;
 use crate::ssao::AoTuning;
 use crate::ssgi::SsgiTuning;
 use crate::taa::TaaTuning;
+use crate::terrain::TerrainTuning;
 use crate::tone_presets::{TonePreset, TonePresets};
 use crate::volumetric_clouds_tune::CloudTune;
 use crate::water::WaterTuning;
@@ -311,6 +314,7 @@ impl ShaderOverlayState {
             PageId::VolumetricLight => {
                 (vp.shafts_strength - svp.shafts_strength).abs() > 1e-4
                     || self.config.shafts != self.saved_config.shafts
+                    || self.config.air_local != self.saved_config.air_local
             }
             PageId::Tonemapping => vp.is_tonemapping_dirty(svp),
             PageId::GlowBloom => {
@@ -319,7 +323,10 @@ impl ShaderOverlayState {
                     || self.config.taa != self.saved_config.taa
             }
             PageId::DepthOfField => self.config.depth_of_field != self.saved_config.depth_of_field,
-            PageId::WaterMisc => self.config.water != self.saved_config.water,
+            PageId::WaterMisc => {
+                self.config.water != self.saved_config.water
+                    || self.config.terrain != self.saved_config.terrain
+            }
             PageId::Grass => self.config.grass != self.saved_config.grass,
             _ => false,
         }
@@ -415,9 +422,13 @@ impl ShaderOverlayState {
                 }
                 self.config.visual_preset.shafts_strength = def.visual_preset.shafts_strength;
                 self.config.shafts = def.shafts;
+                self.config.air_local = def.air_local;
             }
             PageId::DepthOfField => self.config.depth_of_field = def.depth_of_field,
-            PageId::WaterMisc => self.config.water = def.water,
+            PageId::WaterMisc => {
+                self.config.water = def.water;
+                self.config.terrain = def.terrain;
+            }
             PageId::Grass => self.config.grass = def.grass,
             _ => {}
         }
@@ -444,6 +455,8 @@ impl ShaderOverlayState {
         self.config.taa = def.taa;
         self.config.water = def.water;
         self.config.grass = def.grass;
+        self.config.air_local = def.air_local;
+        self.config.terrain = def.terrain;
         self.config.tonemapping = def.tonemapping;
         self.config.visual_preset = def.visual_preset;
         self.config.depth_of_field = def.depth_of_field;
@@ -567,6 +580,9 @@ impl Plugin for ShaderOverlayPlugin {
         let taa_tuning: TaaTuning = state.config.taa.into();
         let water_tuning: WaterTuning = state.config.water.into();
         let grass_tuning: GrassTuning = state.config.grass.into();
+        let cloud_arch_tuning: CloudArchetypeTuning = state.config.clouds.to_archetype_tuning();
+        let air_local_tuning: AirLocalTuning = state.config.air_local.into();
+        let terrain_tuning: TerrainTuning = state.config.terrain.into();
         let dof_tuning: PbrDofTuning = state.config.depth_of_field.into();
 
         app.init_resource::<OverlayCapture>()
@@ -591,6 +607,9 @@ impl Plugin for ShaderOverlayPlugin {
             .insert_resource(taa_tuning)
             .insert_resource(water_tuning)
             .insert_resource(grass_tuning)
+            .insert_resource(cloud_arch_tuning)
+            .insert_resource(air_local_tuning)
+            .insert_resource(terrain_tuning)
             .insert_resource(dof_tuning)
             .add_systems(Startup, load_overlay_font)
             .add_systems(
@@ -813,6 +832,9 @@ fn sync_live_tuning_b(
         Option<ResMut<TaaTuning>>,
         Option<ResMut<WaterTuning>>,
         Option<ResMut<GrassTuning>>,
+        Option<ResMut<CloudArchetypeTuning>>,
+        Option<ResMut<AirLocalTuning>>,
+        Option<ResMut<TerrainTuning>>,
     ),
 ) {
     if let Some(ref mut r) = atmo.0 {
@@ -850,6 +872,15 @@ fn sync_live_tuning_b(
     }
     if let Some(ref mut r) = world_fx.5 {
         r.set_if_neq(state.config.grass.into());
+    }
+    if let Some(ref mut r) = world_fx.6 {
+        r.set_if_neq(state.config.clouds.to_archetype_tuning());
+    }
+    if let Some(ref mut r) = world_fx.7 {
+        r.set_if_neq(state.config.air_local.into());
+    }
+    if let Some(ref mut r) = world_fx.8 {
+        r.set_if_neq(state.config.terrain.into());
     }
 }
 
@@ -1024,6 +1055,130 @@ mod tests {
         assert_eq!(st.config.taa, def.taa);
         assert_eq!(st.config.water, def.water);
         assert_eq!(st.config.grass, def.grass);
+        assert_eq!(st.config.air_local, def.air_local);
+        assert_eq!(st.config.terrain, def.terrain);
         assert_eq!(st.config.style.skin, "Pip-Boy");
+    }
+
+    #[test]
+    fn all_old_gfx_bool_keys_toggle_independently_without_collision() {
+        let all = [
+            GfxBoolKey::NightSkyDetail,
+            GfxBoolKey::PhysicalPbr,
+            GfxBoolKey::VolumetricClouds,
+            GfxBoolKey::CloudShadows,
+            GfxBoolKey::AerialPerspective,
+            GfxBoolKey::DesertHaze,
+            GfxBoolKey::HeatHaze,
+            GfxBoolKey::ScreenSpaceShadows,
+            GfxBoolKey::TerrainShadows,
+            GfxBoolKey::FineShadows,
+            GfxBoolKey::SubsurfaceScattering,
+            GfxBoolKey::AmbientOcclusion,
+            GfxBoolKey::Ssgi,
+            GfxBoolKey::MeshTerrainBlend,
+            GfxBoolKey::DistantLights,
+            GfxBoolKey::VolumetricLight,
+            GfxBoolKey::LightShafts,
+            GfxBoolKey::Bloom,
+            GfxBoolKey::Glow,
+            GfxBoolKey::EyeAdaptation,
+            GfxBoolKey::NeonGlow,
+            GfxBoolKey::Sharpen,
+            GfxBoolKey::Anisotropic,
+            GfxBoolKey::AuthoredMaterials,
+            GfxBoolKey::AuthoredReflections,
+            GfxBoolKey::WaterMirror,
+            GfxBoolKey::WaterReflections,
+            GfxBoolKey::WaterEffects,
+            GfxBoolKey::TerrainHeightBlend,
+            GfxBoolKey::TerrainAntiTiling,
+            GfxBoolKey::TerrainParallax,
+        ];
+        let mut g = Graphics::preset(crate::graphics::Preset::Enhanced);
+        let initial: Vec<bool> = all.iter().map(|k| k.get(&g)).collect();
+        for (i, &key) in all.iter().enumerate() {
+            let next = key.toggle(&mut g);
+            assert_eq!(next, !initial[i], "{key:?} toggle return value");
+            assert_eq!(key.get(&g), !initial[i], "{key:?} get after toggle");
+            for (j, &other) in all.iter().enumerate() {
+                if j != i {
+                    assert_eq!(other.get(&g), initial[j], "toggling {key:?} unexpectedly mutated {other:?}");
+                }
+            }
+            let back = key.toggle(&mut g);
+            assert_eq!(back, initial[i], "{key:?} restore");
+        }
+    }
+
+    #[test]
+    fn sync_live_tuning_propagates_all_old_and_unwound_pbr_controls() {
+        let mut app = App::new();
+        let mut st = ShaderOverlayState::default();
+        st.config.grass.cast_shadows = false;
+        st.config.grass.scrub_translucency = false;
+        st.config.clouds.physical_archetypes = false;
+        st.config.clouds.cloud_ibl = false;
+        st.config.clouds.cirrus_scale = 0.0;
+        st.config.aerial.physical_lut = false;
+        st.config.aerial.strength_scale = 1.75;
+        st.config.light_shadows.pcss_sun_shadows = false;
+        st.config.light_shadows.pcss_softness = 1.6;
+        st.config.ao.bent_normals = false;
+        st.config.ao.multibounce = false;
+        st.config.air_local.enabled = false;
+        st.config.air_local.strength_scale = 2.0;
+        st.config.post_extra.physical_halation = false;
+        st.config.terrain.pom_self_shadow = false;
+        st.config.terrain.pom_shadow_strength = 0.5;
+        st.config.gi.enabled = true;
+        st.config.depth_of_field.enabled = true;
+
+        app.insert_resource(st)
+            .init_resource::<BendTuning>()
+            .init_resource::<FogTuning>()
+            .init_resource::<SkyTuning>()
+            .init_resource::<SsgiTuning>()
+            .init_resource::<crate::gi::GiTuning>()
+            .init_resource::<AoTuning>()
+            .init_resource::<PbrDofTuning>()
+            .init_resource::<AerialTuning>()
+            .init_resource::<HazeTuning>()
+            .init_resource::<HeatHazeTuning>()
+            .init_resource::<ShaftsTuning>()
+            .init_resource::<PhysicalIblTuning>()
+            .init_resource::<NightSkyTuning>()
+            .init_resource::<LightShadowTuning>()
+            .init_resource::<DistantLightsTuning>()
+            .init_resource::<PostTuning>()
+            .init_resource::<TaaTuning>()
+            .init_resource::<WaterTuning>()
+            .init_resource::<GrassTuning>()
+            .init_resource::<CloudArchetypeTuning>()
+            .init_resource::<AirLocalTuning>()
+            .init_resource::<TerrainTuning>()
+            .add_systems(Update, (sync_live_tuning_a, sync_live_tuning_b).chain());
+
+        app.update();
+
+        let w = app.world();
+        assert!(!w.resource::<GrassTuning>().cast_shadows);
+        assert!(!w.resource::<GrassTuning>().scrub_translucency);
+        assert!(!w.resource::<CloudArchetypeTuning>().enabled);
+        assert!(!w.resource::<CloudArchetypeTuning>().cloud_ibl);
+        assert_eq!(w.resource::<CloudArchetypeTuning>().cirrus_scale, 0.0);
+        assert!(!w.resource::<AerialTuning>().physical_lut);
+        assert_eq!(w.resource::<AerialTuning>().strength_scale, 1.75);
+        assert!(!w.resource::<LightShadowTuning>().pcss_sun_shadows);
+        assert_eq!(w.resource::<LightShadowTuning>().pcss_softness, 1.6);
+        assert!(!w.resource::<AoTuning>().bent_normals);
+        assert!(!w.resource::<AoTuning>().multibounce);
+        assert!(!w.resource::<AirLocalTuning>().enabled);
+        assert_eq!(w.resource::<AirLocalTuning>().strength_scale, 2.0);
+        assert!(!w.resource::<PostTuning>().physical_halation);
+        assert!(!w.resource::<TerrainTuning>().pom_self_shadow);
+        assert_eq!(w.resource::<TerrainTuning>().shadow_delta(), -1.0);
+        assert!(w.resource::<crate::gi::GiTuning>().enabled);
+        assert!(w.resource::<PbrDofTuning>().enabled);
     }
 }

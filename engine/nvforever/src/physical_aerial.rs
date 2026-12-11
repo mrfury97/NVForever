@@ -214,6 +214,8 @@ pub(crate) fn update_physical_aerial(
     cover: Option<Res<crate::cloud_shadows::CloudCoverPublished>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    graphics: Option<Res<crate::graphics::Graphics>>,
+    aerial_tuning: Option<Res<crate::aerial::AerialTuning>>,
     cams: Query<(&GlobalTransform, &Projection, Option<&DistanceFog>), With<FlyCam>>,
     mut out: ResMut<MainPhysicalAerial>,
 ) {
@@ -221,7 +223,12 @@ pub(crate) fn update_physical_aerial(
         out.active = false;
         return;
     };
-    if !shader_in_place() || sky.interior.is_some() || crate::lights::display_clip() {
+    if !shader_in_place()
+        || sky.interior.is_some()
+        || crate::lights::display_clip()
+        || graphics.as_deref().is_some_and(|g| !g.aerial_perspective)
+        || aerial_tuning.as_deref().is_some_and(|t| !t.physical_lut)
+    {
         out.active = false;
         return;
     }
@@ -284,13 +291,19 @@ pub(crate) fn update_physical_aerial(
         Vec4::new(v.lighting.resolve(false, sky.sun_elevation()).sky, v.atmosphere.sky_saturation, 0.0, 0.0)
     });
 
+    let aerial_strength = aerial_tuning.as_deref().map_or(1.0, |t| t.strength_scale.clamp(0.0, 4.0));
     out.active = true;
     out.atmo_lut = Some(lut_handle);
     out.uniform = PhysicalAerialUniform {
         world_from_clip,
         unjittered_clip_from_world,
         sun_dir: sun_dir.extend(clearness),
-        params: Vec4::new(AERIAL_MAX_DISTANCE, effective_km_per_unit(fog_far), phys_weight, fog_alpha),
+        params: Vec4::new(
+            AERIAL_MAX_DISTANCE,
+            effective_km_per_unit(fog_far) * aerial_strength,
+            phys_weight,
+            (fog_alpha * aerial_strength.min(1.0)).clamp(0.0, 1.0),
+        ),
         weather_fog: weather_fog_rgb.extend(fog_near),
         weather_range: Vec4::new(fog_far, fog_power, ATMO_H0, 1.0),
         mist,

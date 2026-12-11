@@ -6,6 +6,7 @@ use crate::bend_shadows::{
     BendTuning, DEFAULT_BILINEAR_THRESHOLD, DEFAULT_SAMPLE_MULTIPLIER, DEFAULT_SHADOW_CONTRAST,
     DEFAULT_SURFACE_THICKNESS,
 };
+use crate::cloud_archetypes::CloudArchetypeTuning;
 use crate::distant_lights::DistantLightsTuning;
 use crate::fog::FogTuning;
 use crate::gi::GiTuning;
@@ -13,6 +14,7 @@ use crate::grass::GrassTuning;
 use crate::haze::HazeTuning;
 use crate::heat_haze::HeatHazeTuning;
 use crate::light_shadows::LightShadowTuning;
+use crate::medium_air_local::AirLocalTuning;
 use crate::night_sky::NightSkyTuning;
 use crate::pbr_dof::PbrDofTuning;
 use crate::physical_ibl::PhysicalIblTuning;
@@ -22,6 +24,7 @@ use crate::sky::SkyTuning;
 use crate::ssao::AoTuning;
 use crate::ssgi::SsgiTuning;
 use crate::taa::TaaTuning;
+use crate::terrain::TerrainTuning;
 use crate::water::WaterTuning;
 use crate::volumetric_clouds::{CloudType, CloudView, MAX_STEPS, MIN_STEPS, START_VALUES, VIEW_STEPS};
 use crate::volumetric_clouds_light::{LightWeight, LIGHT_WEIGHTS, START_LIGHT};
@@ -87,6 +90,10 @@ pub const CLOUD_STRENGTH_RANGE: (f32, f32) = (0.0, 4.0);
 pub const CLOUD_SUN_COLOUR_RANGE: (f32, f32) = (0.0, 1.0);
 pub const CLOUD_NIGHT_PULL_RANGE: (f32, f32) = (0.0, 2.0);
 pub const CLOUD_WEIGHT_RANGE: (f32, f32) = (0.0, 4.0);
+pub const CLOUD_CIRRUS_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
+pub const PCSS_SOFTNESS_RANGE: (f32, f32) = (0.25, 2.5);
+pub const AIR_LOCAL_STRENGTH_RANGE: (f32, f32) = (0.0, 3.0);
+pub const POM_SHADOW_STRENGTH_RANGE: (f32, f32) = (0.0, 2.0);
 
 pub const SSGI_STRENGTH_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
 pub const SSGI_RADIUS_SCALE_RANGE: (f32, f32) = (0.25, 2.5);
@@ -772,6 +779,12 @@ pub struct CloudConfig {
     pub forced_type: u32,
     /// 0 = Off, 1..=9 = CloudView variants
     pub debug_view: u32,
+    /// Use Physical Cloud Archetype march instead of Classic Refined march (`#6078`).
+    pub physical_archetypes: bool,
+    /// Compose GPU cloud-aware sky IBL cubemaps (`#6078`).
+    pub cloud_ibl: bool,
+    /// 8 km high-altitude cirrus veil strength multiplier (`0.0` = off, `1.0` = default).
+    pub cirrus_scale: f32,
 }
 
 impl Default for CloudConfig {
@@ -791,6 +804,9 @@ impl Default for CloudConfig {
             powder: START_LIGHT.weights[LightWeight::Powder.index()],
             forced_type: 0,
             debug_view: 0,
+            physical_archetypes: true,
+            cloud_ibl: true,
+            cirrus_scale: 1.0,
         }
     }
 }
@@ -827,6 +843,15 @@ impl CloudConfig {
         self.powder = sanitize_f32(self.powder, d.powder, CLOUD_WEIGHT_RANGE);
         self.forced_type = self.forced_type.min(3);
         self.debug_view = self.debug_view.min(9);
+        self.cirrus_scale = sanitize_f32(self.cirrus_scale, d.cirrus_scale, CLOUD_CIRRUS_SCALE_RANGE);
+    }
+
+    pub fn to_archetype_tuning(self) -> CloudArchetypeTuning {
+        CloudArchetypeTuning {
+            enabled: self.physical_archetypes,
+            cloud_ibl: self.cloud_ibl,
+            cirrus_scale: self.cirrus_scale,
+        }
     }
 
     pub fn to_tune_overrides(self) -> TuneOverrides {
@@ -997,6 +1022,7 @@ pub struct AoConfig {
     pub exponent: f32,
     pub multibounce: bool,
     pub debug_view: bool,
+    pub bent_normals: bool,
 }
 
 impl Default for AoConfig {
@@ -1016,6 +1042,7 @@ impl From<AoTuning> for AoConfig {
             exponent: t.exponent,
             multibounce: t.multibounce,
             debug_view: t.debug_view,
+            bent_normals: t.bent_normals,
         }
     }
 }
@@ -1031,6 +1058,7 @@ impl From<AoConfig> for AoTuning {
             exponent: c.exponent,
             multibounce: c.multibounce,
             debug_view: c.debug_view,
+            bent_normals: c.bent_normals,
         }
     }
 }
@@ -1053,6 +1081,7 @@ pub struct AerialConfig {
     pub strength_scale: f32,
     pub dome_mix_scale: f32,
     pub lobe_scale: f32,
+    pub physical_lut: bool,
 }
 
 impl Default for AerialConfig {
@@ -1067,6 +1096,7 @@ impl From<AerialTuning> for AerialConfig {
             strength_scale: t.strength_scale,
             dome_mix_scale: t.dome_mix_scale,
             lobe_scale: t.lobe_scale,
+            physical_lut: t.physical_lut,
         }
     }
 }
@@ -1077,6 +1107,7 @@ impl From<AerialConfig> for AerialTuning {
             strength_scale: c.strength_scale,
             dome_mix_scale: c.dome_mix_scale,
             lobe_scale: c.lobe_scale,
+            physical_lut: c.physical_lut,
         }
     }
 }
@@ -1285,11 +1316,19 @@ impl NightSkyConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct LightShadowConfig {
     pub max_lights: u32,
     pub draws_per_frame: u32,
+    pub pcss_sun_shadows: bool,
+    pub pcss_softness: f32,
+}
+
+impl Default for LightShadowConfig {
+    fn default() -> Self {
+        Self::from(LightShadowTuning::default())
+    }
 }
 
 impl From<LightShadowTuning> for LightShadowConfig {
@@ -1297,6 +1336,8 @@ impl From<LightShadowTuning> for LightShadowConfig {
         Self {
             max_lights: t.max_lights,
             draws_per_frame: t.draws_per_frame,
+            pcss_sun_shadows: t.pcss_sun_shadows,
+            pcss_softness: t.pcss_softness,
         }
     }
 }
@@ -1306,14 +1347,18 @@ impl From<LightShadowConfig> for LightShadowTuning {
         Self {
             max_lights: c.max_lights,
             draws_per_frame: c.draws_per_frame,
+            pcss_sun_shadows: c.pcss_sun_shadows,
+            pcss_softness: c.pcss_softness,
         }
     }
 }
 
 impl LightShadowConfig {
     pub fn clamp_all(&mut self) {
+        let d = Self::default();
         self.max_lights = self.max_lights.clamp(LIGHT_SHADOW_MAX_RANGE.0, LIGHT_SHADOW_MAX_RANGE.1);
         self.draws_per_frame = self.draws_per_frame.clamp(LIGHT_SHADOW_DRAWS_RANGE.0, LIGHT_SHADOW_DRAWS_RANGE.1);
+        self.pcss_softness = sanitize_f32(self.pcss_softness, d.pcss_softness, PCSS_SOFTNESS_RANGE);
     }
 }
 
@@ -1365,6 +1410,7 @@ impl DistantLightsConfig {
 pub struct PostExtraConfig {
     pub bloom_knee_scale: f32,
     pub bright_pass_scale: f32,
+    pub physical_halation: bool,
 }
 
 impl Default for PostExtraConfig {
@@ -1378,6 +1424,7 @@ impl From<PostTuning> for PostExtraConfig {
         Self {
             bloom_knee_scale: t.bloom_knee_scale,
             bright_pass_scale: t.bright_pass_scale,
+            physical_halation: t.physical_halation,
         }
     }
 }
@@ -1387,6 +1434,7 @@ impl From<PostExtraConfig> for PostTuning {
         Self {
             bloom_knee_scale: c.bloom_knee_scale,
             bright_pass_scale: c.bright_pass_scale,
+            physical_halation: c.physical_halation,
         }
     }
 }
@@ -1477,6 +1525,8 @@ pub struct GrassConfigOverlay {
     pub wind_scale: f32,
     pub fade_start_scale: f32,
     pub fade_range_scale: f32,
+    pub cast_shadows: bool,
+    pub scrub_translucency: bool,
 }
 
 impl Default for GrassConfigOverlay {
@@ -1493,6 +1543,8 @@ impl From<GrassTuning> for GrassConfigOverlay {
             wind_scale: t.wind_scale,
             fade_start_scale: t.fade_start_scale,
             fade_range_scale: t.fade_range_scale,
+            cast_shadows: t.cast_shadows,
+            scrub_translucency: t.scrub_translucency,
         }
     }
 }
@@ -1505,6 +1557,8 @@ impl From<GrassConfigOverlay> for GrassTuning {
             wind_scale: c.wind_scale,
             fade_start_scale: c.fade_start_scale,
             fade_range_scale: c.fade_range_scale,
+            cast_shadows: c.cast_shadows,
+            scrub_translucency: c.scrub_translucency,
         }
     }
 }
@@ -1517,6 +1571,82 @@ impl GrassConfigOverlay {
         self.wind_scale = sanitize_f32(self.wind_scale, d.wind_scale, GRASS_WIND_SCALE_RANGE);
         self.fade_start_scale = sanitize_f32(self.fade_start_scale, d.fade_start_scale, GRASS_DIST_SCALE_RANGE);
         self.fade_range_scale = sanitize_f32(self.fade_range_scale, d.fade_range_scale, GRASS_DIST_SCALE_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AirLocalConfig {
+    pub enabled: bool,
+    pub strength_scale: f32,
+}
+
+impl Default for AirLocalConfig {
+    fn default() -> Self {
+        Self::from(AirLocalTuning::default())
+    }
+}
+
+impl From<AirLocalTuning> for AirLocalConfig {
+    fn from(t: AirLocalTuning) -> Self {
+        Self {
+            enabled: t.enabled,
+            strength_scale: t.strength_scale,
+        }
+    }
+}
+
+impl From<AirLocalConfig> for AirLocalTuning {
+    fn from(c: AirLocalConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            strength_scale: c.strength_scale,
+        }
+    }
+}
+
+impl AirLocalConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.strength_scale = sanitize_f32(self.strength_scale, d.strength_scale, AIR_LOCAL_STRENGTH_RANGE);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TerrainConfig {
+    pub pom_self_shadow: bool,
+    pub pom_shadow_strength: f32,
+}
+
+impl Default for TerrainConfig {
+    fn default() -> Self {
+        Self::from(TerrainTuning::default())
+    }
+}
+
+impl From<TerrainTuning> for TerrainConfig {
+    fn from(t: TerrainTuning) -> Self {
+        Self {
+            pom_self_shadow: t.pom_self_shadow,
+            pom_shadow_strength: t.pom_shadow_strength,
+        }
+    }
+}
+
+impl From<TerrainConfig> for TerrainTuning {
+    fn from(c: TerrainConfig) -> Self {
+        Self {
+            pom_self_shadow: c.pom_self_shadow,
+            pom_shadow_strength: c.pom_shadow_strength,
+        }
+    }
+}
+
+impl TerrainConfig {
+    pub fn clamp_all(&mut self) {
+        let d = Self::default();
+        self.pom_shadow_strength = sanitize_f32(self.pom_shadow_strength, d.pom_shadow_strength, POM_SHADOW_STRENGTH_RANGE);
     }
 }
 
@@ -1545,6 +1675,8 @@ pub struct ShaderConfig {
     pub taa: TaaConfig,
     pub water: WaterConfig,
     pub grass: GrassConfigOverlay,
+    pub air_local: AirLocalConfig,
+    pub terrain: TerrainConfig,
     pub depth_of_field: PbrDofConfig,
 }
 
@@ -1591,6 +1723,8 @@ impl ShaderConfig {
         self.taa.clamp_all();
         self.water.clamp_all();
         self.grass.clamp_all();
+        self.air_local.clamp_all();
+        self.terrain.clamp_all();
         self.depth_of_field.clamp_all();
 
         let st = StyleConfig::default();
@@ -1659,7 +1793,10 @@ impl ShaderConfig {
              level_weight = {:.4}\n\
              powder = {:.4}\n\
              forced_type = {}\n\
-             debug_view = {}\n\n\
+             debug_view = {}\n\
+             physical_archetypes = {}\n\
+             cloud_ibl = {}\n\
+             cirrus_scale = {:.4}\n\n\
              [ssgi]\n\
              strength_scale = {:.4}\n\
              radius_scale = {:.4}\n\
@@ -1672,11 +1809,13 @@ impl ShaderConfig {
              lamps = {:.4}\n\
              exponent = {:.4}\n\
              multibounce = {}\n\
-             debug_view = {}\n\n\
+             debug_view = {}\n\
+             bent_normals = {}\n\n\
              [aerial]\n\
              strength_scale = {:.4}\n\
              dome_mix_scale = {:.4}\n\
-             lobe_scale = {:.4}\n\n\
+             lobe_scale = {:.4}\n\
+             physical_lut = {}\n\n\
              [haze]\n\
              density_scale = {:.4}\n\
              sun_mix = {:.4}\n\n\
@@ -1697,14 +1836,17 @@ impl ShaderConfig {
              detail_scale = {:.4}\n\n\
              [light_shadows]\n\
              max_lights = {}\n\
-             draws_per_frame = {}\n\n\
+             draws_per_frame = {}\n\
+             pcss_sun_shadows = {}\n\
+             pcss_softness = {:.4}\n\n\
              [distant_lights]\n\
              brightness_scale = {:.4}\n\
              shimmer_scale = {:.4}\n\
              halo_scale = {:.4}\n\n\
              [post_extra]\n\
              bloom_knee_scale = {:.4}\n\
-             bright_pass_scale = {:.4}\n\n\
+             bright_pass_scale = {:.4}\n\
+             physical_halation = {}\n\n\
              [taa]\n\
              camera_locked = {:.2}\n\n\
              [water]\n\
@@ -1715,7 +1857,15 @@ impl ShaderConfig {
              min_size = {:.2}\n\
              wind_scale = {:.4}\n\
              fade_start_scale = {:.4}\n\
-             fade_range_scale = {:.4}\n",
+             fade_range_scale = {:.4}\n\
+             cast_shadows = {}\n\
+             scrub_translucency = {}\n\n\
+             [air_local]\n\
+             enabled = {}\n\
+             strength_scale = {:.4}\n\n\
+             [terrain]\n\
+             pom_self_shadow = {}\n\
+             pom_shadow_strength = {:.4}\n",
             c.clouds.density,
             c.clouds.steps,
             c.clouds.shape,
@@ -1730,6 +1880,9 @@ impl ShaderConfig {
             c.clouds.powder,
             c.clouds.forced_type,
             c.clouds.debug_view,
+            c.clouds.physical_archetypes,
+            c.clouds.cloud_ibl,
+            c.clouds.cirrus_scale,
             c.ssgi.strength_scale,
             c.ssgi.radius_scale,
             c.ssgi.debug_view,
@@ -1741,9 +1894,11 @@ impl ShaderConfig {
             c.ao.exponent,
             c.ao.multibounce,
             c.ao.debug_view,
+            c.ao.bent_normals,
             c.aerial.strength_scale,
             c.aerial.dome_mix_scale,
             c.aerial.lobe_scale,
+            c.aerial.physical_lut,
             c.haze.density_scale,
             c.haze.sun_mix,
             c.heat_haze.amplitude_scale,
@@ -1759,11 +1914,14 @@ impl ShaderConfig {
             c.night_sky.detail_scale,
             c.light_shadows.max_lights,
             c.light_shadows.draws_per_frame,
+            c.light_shadows.pcss_sun_shadows,
+            c.light_shadows.pcss_softness,
             c.distant_lights.brightness_scale,
             c.distant_lights.shimmer_scale,
             c.distant_lights.halo_scale,
             c.post_extra.bloom_knee_scale,
             c.post_extra.bright_pass_scale,
+            c.post_extra.physical_halation,
             c.taa.camera_locked,
             c.water.caustic_strength,
             c.water.sky_reflect_scale,
@@ -1772,6 +1930,12 @@ impl ShaderConfig {
             c.grass.wind_scale,
             c.grass.fade_start_scale,
             c.grass.fade_range_scale,
+            c.grass.cast_shadows,
+            c.grass.scrub_translucency,
+            c.air_local.enabled,
+            c.air_local.strength_scale,
+            c.terrain.pom_self_shadow,
+            c.terrain.pom_shadow_strength,
         );
         let d = &c.depth_of_field;
         let dof_toml = format!(
@@ -2275,5 +2439,59 @@ gamma = 0.92
         assert_eq!(dirty.grass.density_scale, GRASS_DENSITY_SCALE_RANGE.0);
         assert_eq!(dirty.grass.min_size, GRASS_MIN_SIZE_RANGE.0);
         assert_eq!(dirty.grass.wind_scale, GrassConfigOverlay::default().wind_scale);
+    }
+
+    #[test]
+    fn unwound_physical_pbr_controls_roundtrip_and_default_on_legacy_toml() {
+        // Legacy TOML lacking the newly unwound Physical PBR keys must load with defaults preserving
+        // current Physical PBR behavior (all toggles true, all multipliers 1.0).
+        let legacy = "[grass]\ndensity_scale = 1.5\n[clouds]\ndensity = 0.9\n";
+        let loaded = ShaderConfig::from_toml(legacy).expect("legacy toml loads");
+        assert!(loaded.grass.cast_shadows);
+        assert!(loaded.grass.scrub_translucency);
+        assert!(loaded.clouds.physical_archetypes);
+        assert!(loaded.clouds.cloud_ibl);
+        assert_eq!(loaded.clouds.cirrus_scale, 1.0);
+        assert!(loaded.aerial.physical_lut);
+        assert!(loaded.light_shadows.pcss_sun_shadows);
+        assert_eq!(loaded.light_shadows.pcss_softness, 1.0);
+        assert!(loaded.ao.bent_normals);
+        assert!(loaded.air_local.enabled);
+        assert_eq!(loaded.air_local.strength_scale, 1.0);
+        assert!(loaded.post_extra.physical_halation);
+        assert!(loaded.terrain.pom_self_shadow);
+        assert_eq!(loaded.terrain.pom_shadow_strength, 1.0);
+
+        // Flip every single unwound Physical PBR toggle OFF and adjust every new slider, then round-trip.
+        let mut cfg = ShaderConfig::default();
+        cfg.grass.cast_shadows = false;
+        cfg.grass.scrub_translucency = false;
+        cfg.clouds.physical_archetypes = false;
+        cfg.clouds.cloud_ibl = false;
+        cfg.clouds.cirrus_scale = 0.35;
+        cfg.aerial.physical_lut = false;
+        cfg.light_shadows.pcss_sun_shadows = false;
+        cfg.light_shadows.pcss_softness = 1.85;
+        cfg.ao.bent_normals = false;
+        cfg.air_local.enabled = false;
+        cfg.air_local.strength_scale = 2.25;
+        cfg.post_extra.physical_halation = false;
+        cfg.terrain.pom_self_shadow = false;
+        cfg.terrain.pom_shadow_strength = 1.45;
+
+        let reparsed = ShaderConfig::from_toml(&cfg.to_toml()).expect("unwound pbr toml roundtrips");
+        assert_eq!(reparsed, cfg);
+
+        // Verify clamping on new sliders.
+        let mut bad = ShaderConfig::default();
+        bad.clouds.cirrus_scale = 99.0;
+        bad.light_shadows.pcss_softness = -2.0;
+        bad.air_local.strength_scale = f32::NAN;
+        bad.terrain.pom_shadow_strength = 10.0;
+        bad.clamp_all();
+        assert_eq!(bad.clouds.cirrus_scale, CLOUD_CIRRUS_SCALE_RANGE.1);
+        assert_eq!(bad.light_shadows.pcss_softness, PCSS_SOFTNESS_RANGE.0);
+        assert_eq!(bad.air_local.strength_scale, 1.0);
+        assert_eq!(bad.terrain.pom_shadow_strength, POM_SHADOW_STRENGTH_RANGE.1);
     }
 }

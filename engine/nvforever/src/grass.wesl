@@ -315,7 +315,7 @@ fn fragment(
     // loop shades the surface's own: the cascade shadow C (read past the blade, toward the
     // light), the contact shadows S (the occlusion pass's, Bevy's), then V = K * min(C, T)
     // for the outdoor sun [design, #6075].
-    @if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS) {
+    @if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS) if grass.change_frame.z != 0u {
         let view_z = dot(vec4<f32>(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z, view.view_from_world[3].z), in.world_position);
         let albedo = pbr_input.material.base_color.rgb;
         let tip_weight = mix(0.35, 1.0, canopy_tip);

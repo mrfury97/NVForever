@@ -571,10 +571,16 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
 // grazing sun angles without affecting display-value mode. It runs only where the parallax
 // march runs, so never while Terrain anti-tiling is on (terrain.rs `TerrainLayersKey`); a
 // variant with both defs composes with the default single tap [design, #6075].
+@if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR) fn parallax_shadow_delta(instance_index: u32) -> f32 {
+    @if(BINDLESS) return terrain_layers[terrain_indices[material_slot(instance_index)].layers].depths_high.w;
+    @if(!BINDLESS) return terrain_layer_values.depths_high.w;
+}
+
 @if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR) fn parallax_self_shadow(instance_index: u32, taps: TerrainTaps, world: vec4<f32>, tbn: mat3x3<f32>, w: array<f32, 7>, n: u32, footprint: f32) -> f32 {
+    let shadow_strength = clamp(1.0 + parallax_shadow_delta(instance_index), 0.0, 2.5);
     let values = parallax_values(instance_index);
     let fade = 1.0 - smoothstep(values.z, values.w, length(view.world_position.xyz - world.xyz));
-    if values.x <= 0.0 || fade <= 0.0 {
+    if shadow_strength <= 0.0 || values.x <= 0.0 || fade <= 0.0 {
         return 1.0;
     }
     let scale = parallax_scales(instance_index, values.x);
@@ -618,7 +624,7 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
         let penumbra = (ray_depth - sample_depth) / max(frac, 0.15);
         max_occ = max(max_occ, penumbra);
     }
-    let self_vis = 1.0 - saturate(max_occ * 1.8) * fade * grazing;
+    let self_vis = 1.0 - saturate(max_occ * 1.8 * shadow_strength) * fade * grazing;
     return mix(0.28, 1.0, self_vis);
 }
 

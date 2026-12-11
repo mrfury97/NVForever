@@ -66,10 +66,25 @@ pub struct GrassParams {
     pub change_frame: UVec4,
 }
 
+/// Pipeline specialization key for [`GrassSway`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GrassSwayKey {
+    pub translucency: bool,
+}
+
+impl From<&GrassSway> for GrassSwayKey {
+    fn from(s: &GrassSway) -> Self {
+        Self { translucency: s.translucency }
+    }
+}
+
 /// The extension part of [`GrassMaterial`]: GPU-instanced vertex pulling from prototype
 /// shape buffers + per-chunk plant storage buffer, used for main pass, prepass and shadows.
-#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[bind_group_data(GrassSwayKey)]
 pub struct GrassSway {
+    /// Whether grass backlit scrub translucency / foliage SSS is enabled for this chunk.
+    pub translucency: bool,
     #[uniform(100)]
     pub params: GrassParams,
     /// The grass fires' burn map ([`GrassBurn`]), read by the vertex and fragment shaders.
@@ -84,6 +99,19 @@ pub struct GrassSway {
     /// Per-chunk plant instances (`GrassPlant`, 3 × vec4 = 48 bytes per plant).
     #[storage(104, read_only)]
     pub plants: Handle<ShaderBuffer>,
+}
+
+impl Default for GrassSway {
+    fn default() -> Self {
+        Self {
+            translucency: true,
+            params: GrassParams::default(),
+            burn: Handle::default(),
+            shape_verts: Handle::default(),
+            shape_indices: Handle::default(),
+            plants: Handle::default(),
+        }
+    }
 }
 
 /// The grass fires' burn map as a texture: one texel per patch, wrapping
@@ -134,7 +162,8 @@ impl MaterialExtension for GrassSway {
         // Grass fades in and out with its cell (fade.rs).
         nvf_assets::fade_prepass(descriptor, key.mesh_key);
         nvf_assets::enable_foliage_canopy(descriptor);
-        if nvf_assets::authored::physical_pbr()
+        if key.bind_group_data.translucency
+            && nvf_assets::authored::physical_pbr()
             && nvf_assets::authored::sss_enabled()
             && !descriptor.vertex.shader_defs.contains(&"PREPASS_PIPELINE".into())
         {
@@ -285,9 +314,10 @@ pub struct GrassCtx<'w> {
     materials: ResMut<'w, Assets<GrassMaterial>>,
     burn: Res<'w, GrassBurn>,
     fires: Option<ResMut<'w, GrassFires>>,
+    tuning: Option<Res<'w, GrassTuning>>,
 }
 
-/// Live overlay tuning for grass generation, wind & fade distance (`grass.rs`).
+/// Live overlay tuning for grass generation, wind, fade distance & Physical PBR grass features (`grass.rs`).
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct GrassTuning {
     pub density_scale: f32,
@@ -295,6 +325,10 @@ pub struct GrassTuning {
     pub wind_scale: f32,
     pub fade_start_scale: f32,
     pub fade_range_scale: f32,
+    /// Cast sun/moon shadows into Cascade 0 under Physical lighting (`#6075`).
+    pub cast_shadows: bool,
+    /// Enable backlit grass/scrub translucency & foliage SSS under Physical lighting (`#6075`).
+    pub scrub_translucency: bool,
 }
 
 impl Default for GrassTuning {
@@ -306,6 +340,41 @@ impl Default for GrassTuning {
             wind_scale: 1.0,
             fade_start_scale: 1.0,
             fade_range_scale: 1.0,
+            cast_shadows: true,
+            scrub_translucency: true,
+        }
+    }
+}
+
+/// Live-sync `GrassTuning.cast_shadows` and `GrassTuning.scrub_translucency` onto existing chunks
+/// and materials without regrowing grass.
+fn sync_grass_pbr_toggles(
+    tuning: Option<Res<GrassTuning>>,
+    mut commands: Commands,
+    chunks: Query<(Entity, Option<&NotShadowCaster>), With<GrassChunk>>,
+    mut materials: ResMut<Assets<GrassMaterial>>,
+    mut last: Local<Option<(bool, bool)>>,
+) {
+    let Some(tuning) = tuning else { return };
+    let want_shadows = nvf_assets::authored::physical_pbr() && tuning.cast_shadows;
+    let want_trans = tuning.scrub_translucency;
+    let state = (want_shadows, want_trans);
+    if *last == Some(state) {
+        return;
+    }
+    *last = Some(state);
+    for (entity, has_no_shadow) in &chunks {
+        if want_shadows && has_no_shadow.is_some() {
+            commands.entity(entity).remove::<NotShadowCaster>();
+        } else if !want_shadows && has_no_shadow.is_none() {
+            commands.entity(entity).insert(NotShadowCaster);
+        }
+    }
+    let trans_flag = u32::from(want_trans);
+    for (_, mat) in materials.iter_mut() {
+        if mat.extension.translucency != want_trans || mat.extension.params.change_frame.z != trans_flag {
+            mat.extension.translucency = want_trans;
+            mat.extension.params.change_frame.z = trans_flag;
         }
     }
 }
@@ -320,7 +389,7 @@ impl Plugin for GrassPlugin {
             .init_resource::<GrassTuning>()
             .init_resource::<GrassCache>()
             .init_resource::<GrassBurn>()
-            .add_systems(Update, (wind.after(crate::sky::update_sky), cull.after(crate::world::stream)))
+            .add_systems(Update, (wind.after(crate::sky::update_sky), cull.after(crate::world::stream), sync_grass_pbr_toggles.after(grow_owed)))
             // Sync live density/spacing before growing owed cells and applying cell fades.
             .add_systems(
                 Update,
@@ -641,7 +710,9 @@ impl GrassCtx<'_> {
         if grown.chunks.is_empty() {
             return;
         }
-        let cast_shadows = nvf_assets::authored::physical_pbr();
+        let physical = nvf_assets::authored::physical_pbr();
+        let cast_shadows = physical && self.tuning.as_deref().map_or(true, |t| t.cast_shadows);
+        let translucency = self.tuning.as_deref().map_or(true, |t| t.scrub_translucency);
         let dummy = self.dummy_mesh(&mut models.meshes);
         let wind_init = self.cache.wind_initialized;
         let cur_wind = self.cache.current_wind;
@@ -661,12 +732,14 @@ impl GrassCtx<'_> {
                 params.motion.y = fade_default.x;
                 params.motion.z = fade_default.y;
             }
-            params.light.w = if cast_shadows { 1.0 } else { 0.0 };
+            params.light.w = if physical { 1.0 } else { 0.0 };
             params.change_frame.y = gc.index_count;
+            params.change_frame.z = u32::from(translucency);
             let plants_buf = buffers.add(ShaderBuffer::new(gc.plants_data, RenderAssetUsages::RENDER_WORLD));
             let material = self.materials.add(GrassMaterial {
                 base: gc.base_material,
                 extension: GrassSway {
+                    translucency,
                     params,
                     burn: self.burn.0.clone(),
                     shape_verts: gc.verts_buf,

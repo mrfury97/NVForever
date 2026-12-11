@@ -211,10 +211,26 @@ pub const CHOICES: [&str; 3] = ["Off", "Performance", "Quality"];
 
 /// The ALC shadows row's choice: an index into [`CHOICES`] (0: off).
 /// Live overlay tuning overrides for ALCS Lamp Shadows (`light_shadows.rs`). Zero keeps the preset's limit.
-#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// Live overlay tuning for ALCS lamp shadows and Physical PCSS sun shadows.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct LightShadowTuning {
     pub max_lights: u32,
     pub draws_per_frame: u32,
+    /// Enable Physical lighting PCSS contact-hardening sun penumbras (`#6076`).
+    pub pcss_sun_shadows: bool,
+    /// Multiplier on the PCSS sun angular penumbra slope (`1.0` = shipped default).
+    pub pcss_softness: f32,
+}
+
+impl Default for LightShadowTuning {
+    fn default() -> Self {
+        Self {
+            max_lights: 0,
+            draws_per_frame: 0,
+            pcss_sun_shadows: true,
+            pcss_softness: 1.0,
+        }
+    }
 }
 
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
