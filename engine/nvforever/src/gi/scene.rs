@@ -25,6 +25,7 @@ use bevy::render::Extract;
 use nvf_assets::nif_material::NifMaterial;
 
 use crate::fly::FlyCam;
+use crate::grass::GrassChunk;
 use crate::sky::{light_unit, CloudLayer, SkyDome, SkyState, Sun};
 use crate::terrain::TerrainMaterial;
 
@@ -395,8 +396,8 @@ pub fn update_gi_scene_cache(
     mut cache: ResMut<GiSceneCache>,
     tuning: Option<Res<GiTuning>>,
     mut removed: RemovedComponents<Mesh3d>,
-    all_meshes: Query<GiCacheItem<'static, 'static>, (Without<SkyDome>, Without<CloudLayer>)>,
-    changed_meshes: Query<GiCacheItem<'static, 'static>, (Without<SkyDome>, Without<CloudLayer>, GiChangedFilter)>,
+    all_meshes: Query<GiCacheItem<'static, 'static>, (Without<SkyDome>, Without<CloudLayer>, Without<GrassChunk>)>,
+    changed_meshes: Query<GiCacheItem<'static, 'static>, (Without<SkyDome>, Without<CloudLayer>, Without<GrassChunk>, GiChangedFilter)>,
     changed_materials_only: Query<(), (Or<(Added<Mesh3d>, Changed<Mesh3d>, Changed<MeshMaterial3d<NifMaterial>>, Changed<MeshMaterial3d<StandardMaterial>>, Changed<MeshMaterial3d<TerrainMaterial>>)>,)>,
     nif_mats: Option<Res<Assets<NifMaterial>>>,
     std_mats: Option<Res<Assets<StandardMaterial>>>,
@@ -970,6 +971,17 @@ pub fn prepare_gi_scene(
         render_queue.write_buffer(buf, 0, light_bytes);
     }
 
+    // Immediately prune any BLAS whose mesh was unloaded or lost its vertex slab slice so
+    // fast travel / cell unloads never retain dead acceleration structures in VRAM.
+    let mut pruned_any = false;
+    if !gpu.blases.is_empty() {
+        let before = gpu.blases.len();
+        gpu.blases.retain(|id, _| {
+            render_meshes.get(*id).is_some() && mesh_allocator.mesh_vertex_slice(id).is_some()
+        });
+        pruned_any = gpu.blases.len() != before;
+    }
+
     // Invalidate any BLAS relocated when its MeshAllocator slab grew.
     let mut displaced_any = false;
     for displaced in mesh_allocator.meshes_displaced_by_slab_growth() {
@@ -977,17 +989,12 @@ pub fn prepare_gi_scene(
             displaced_any = true;
         }
     }
-    if displaced_any && !extracted.instances_updated {
+    if (displaced_any || pruned_any) && !extracted.instances_updated {
         gpu.has_pending_blases = true;
     }
 
     if !extracted.instances_updated && gpu.tlas.is_some() {
         return;
-    }
-
-    // Periodically prune stale BLAS entries no longer loaded in RenderAssets<RenderMesh>.
-    if gpu.frame.is_multiple_of(120) {
-        gpu.blases.retain(|id, _| render_meshes.get(*id).is_some());
     }
 
     let wgpu_device = render_device.wgpu_device();

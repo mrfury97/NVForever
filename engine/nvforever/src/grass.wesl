@@ -37,8 +37,8 @@ import bevy_pbr::{
     render::view_transformations::position_world_to_clip,
 };
 import bevy_render::globals::Globals;
-@if(PREPASS_PIPELINE) import bevy_pbr::prepass::io::{Vertex, VertexOutput};
-@if(!PREPASS_PIPELINE) import bevy_pbr::render::forward_io::{Vertex, VertexOutput, FragmentOutput};
+@if(PREPASS_PIPELINE) import bevy_pbr::prepass::io::VertexOutput;
+@if(!PREPASS_PIPELINE) import bevy_pbr::render::forward_io::{VertexOutput, FragmentOutput};
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::globals;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::pbr_fragment::pbr_input_from_standard_material;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::pbr_functions::{nvf_apply_pbr_lighting, main_pass_post_lighting_processing};
@@ -66,17 +66,40 @@ struct GrassParams {
     // weight 1 moves (game units).
     wind: vec4<f32>,
     // x: wave angular speed (rad/s); y: distance at which the grass starts to go; z:
-    // distance over which it goes; w: unused.
+    // distance over which it goes; w: tuft height before plant scale (game units).
     motion: vec4<f32>,
-    // x: factor on the ambient light; y: factor on every other light (the sun).
+    // x: factor on the ambient light; y: factor on every other light (the sun);
+    // z: tuft horizontal radius before plant scale (game units); w: >0.5 uses canopy normals.
     light: vec4<f32>,
     previous_wind: vec4<f32>,
     previous_motion: vec4<f32>,
+    // x: rendered frame of wind/motion change; y: shape index count per plant.
     change_frame: vec4<u32>,
+}
+
+struct GrassProtoVertex {
+    // xyz: model-space position (game units), w: sway weight (model vertex alpha).
+    pos_sway: vec4<f32>,
+    // xy: uv, zw: unused.
+    uv_pad: vec4<f32>,
+    // rgb: linear vertex colour, a: unused.
+    color: vec4<f32>,
+}
+
+struct GrassPlant {
+    // xyz: cell-local foot position (game space), w: horizontal scale.
+    pos_scale_x: vec4<f32>,
+    // xyz: unit ground normal (game space), w: vertical scale.
+    normal_scale_y: vec4<f32>,
+    // x: yaw (rad), y: linear shade multiplier, z: >0.5 fits to slope, w: unused.
+    yaw_shade_fit: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> grass: GrassParams;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var burn_map: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<storage, read> shape_verts: array<GrassProtoVertex>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> shape_indices: array<u32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var<storage, read> plants: array<GrassPlant>;
 
 // The burn map's patch size (game units) and size (patches); nvf_play grass_fire PATCH, MAP.
 const BURN_PATCH: f32 = 64.0;
@@ -84,13 +107,40 @@ const BURN_MAP: i32 = 512;
 // How dark burnt grass gets (a factor on its colour) [chosen].
 const CHARRED: f32 = 0.05;
 
-// A vertex's plant's foot (Bevy world space): the vertex colour's alpha holds the way
-// there, game x and y packed as (x + 1024) × 2048 + (y + 1024) (grass.rs `pack_foot`).
-fn foot_of(world: vec3<f32>, packed: f32) -> vec3<f32> {
-    let qx = floor(packed / 2048.0);
-    let qy = packed - qx * 2048.0;
-    // Game (x, y) is Bevy (x, -z).
-    return world + vec3<f32>(qx - 1024.0, 0.0, -(qy - 1024.0));
+// Rotate `v` by the shortest arc mapping +Z to `ground` (matches Quat::from_rotation_arc(Z, ground)).
+fn lean_onto_slope(v: vec3<f32>, ground: vec3<f32>) -> vec3<f32> {
+    let g_len = length(ground);
+    let g = select(vec3<f32>(0.0, 0.0, 1.0), ground / g_len, g_len > 1e-6);
+    if g.z >= 0.99999 {
+        return v;
+    }
+    if g.z <= -0.99999 {
+        return vec3<f32>(v.x, -v.y, -v.z);
+    }
+    let q_xyz = vec3<f32>(-g.y, g.x, 0.0);
+    let q_w = 1.0 + g.z;
+    let inv_len = inverseSqrt(dot(q_xyz, q_xyz) + q_w * q_w);
+    let qv = q_xyz * inv_len;
+    let qw = q_w * inv_len;
+    let t = 2.0 * cross(qv, v);
+    return v + qw * t + cross(qv, t);
+}
+
+// Canopy normal (Physical lighting): upright at the dense root, tilting radially outward at the tips.
+fn grass_canopy_normal(w: vec3<f32>, foot: vec3<f32>, ground: vec3<f32>, max_h: f32, max_r: f32) -> vec3<f32> {
+    let g_len = length(ground);
+    let g = select(vec3<f32>(0.0, 0.0, 1.0), ground / g_len, g_len > 1e-6);
+    let offset = w - foot;
+    let proj = dot(offset, g);
+    let height = max(proj, 0.0);
+    let horiz = offset - g * proj;
+    let tip = clamp(height / max(max_h, 1.0), 0.0, 1.0);
+    let rad = clamp(length(horiz) / max(max_r, 1.0), 0.0, 1.0);
+    let horiz_scale = 0.55 + 0.65 * max(tip, rad * 0.7);
+    let up_scale = max(0.85 - 0.30 * tip, 0.40) * max(max_r, 6.0);
+    let combined = horiz * horiz_scale + g * up_scale;
+    let c_len = length(combined);
+    return select(g, combined / c_len, c_len > 1e-6);
 }
 
 // The burn map's value at a point (Bevy world space): game (x, y) is Bevy (x, -z)
@@ -111,7 +161,6 @@ const WAVE_ACROSS: f32 = 2300.0;
 // Evaluate the identical deformation at either frame's model, time and camera.
 // `distance_sink` is disabled in orthographic shadow prepasses where `view.world_position`
 // is the shadow cascade camera origin rather than the player camera.
-@if(VERTEX_UVS_B)
 fn deform(base: vec3<f32>, uv_b: vec2<f32>, wind: vec4<f32>, motion: vec4<f32>, time: f32, camera: vec3<f32>, burn: f32, distance_sink: bool) -> vec3<f32> {
     var world = base;
     let along = wind.xyz;
@@ -127,59 +176,84 @@ fn deform(base: vec3<f32>, uv_b: vec2<f32>, wind: vec4<f32>, motion: vec4<f32>, 
 }
 
 @vertex
-fn vertex(vertex: Vertex) -> VertexOutput {
+fn vertex(
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> VertexOutput {
     var out: VertexOutput;
-    let world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
-    var world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0)).xyz;
+    let idx_count = max(grass.change_frame.y, 1u);
+    let plant_idx = vertex_index / idx_count;
+    let tri_idx = vertex_index - plant_idx * idx_count;
+    let src_idx = shape_indices[tri_idx];
+    let pv = shape_verts[src_idx];
+    let pl = plants[plant_idx];
 
-    // At the plant's foot, so the whole plant chars and sinks as one.
-    var foot = world;
-    @if(VERTEX_COLORS) foot = foot_of(world, vertex.color.a);
+    let foot_local = pl.pos_scale_x.xyz;
+    let ground_local = pl.normal_scale_y.xyz;
+    let scale_x = pl.pos_scale_x.w;
+    let scale_y = pl.normal_scale_y.w;
+    let scaled = pv.pos_sway.xyz * vec3<f32>(scale_x, scale_x, scale_y);
+    let cy = cos(pl.yaw_shade_fit.x);
+    let sy = sin(pl.yaw_shade_fit.x);
+    var rotated = vec3<f32>(scaled.x * cy - scaled.y * sy, scaled.x * sy + scaled.y * cy, scaled.z);
+    if pl.yaw_shade_fit.z > 0.5 {
+        rotated = lean_onto_slope(rotated, ground_local);
+    }
+    let local_pos = foot_local + rotated;
+    let uv_b = vec2<f32>(pv.pos_sway.w, max(local_pos.z - foot_local.z, 0.0));
+
+    let world_from_local = mesh_functions::get_world_from_local(instance_index);
+    var world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(local_pos, 1.0)).xyz;
+    let foot = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(foot_local, 1.0)).xyz;
     let burn = burn_at(foot);
     @if(PREPASS_PIPELINE && VIEW_PROJECTION_ORTHOGRAPHIC) let distance_sink = false;
     @if(!PREPASS_PIPELINE || !VIEW_PROJECTION_ORTHOGRAPHIC) let distance_sink = true;
-    @if(VERTEX_UVS_B) world = deform(world, vertex.uv_b, grass.wind, grass.motion, globals.time, view.world_position.xyz, burn, distance_sink);
-    @if(VERTEX_UVS_B) out.uv_b = vertex.uv_b;
+    world = deform(world, uv_b, grass.wind, grass.motion, globals.time, view.world_position.xyz, burn, distance_sink);
+    @if(VERTEX_UVS_B) out.uv_b = uv_b;
 
     out.world_position = vec4<f32>(world, 1.0);
     out.position = position_world_to_clip(world);
-    @if(VERTEX_UVS_A) out.uv = vertex.uv;
+    @if(VERTEX_UVS_A) out.uv = pv.uv_pad.xy;
+
+    var local_normal = ground_local;
+    if grass.light.w > 0.5 {
+        let max_h = max(grass.motion.w * scale_y, 6.0);
+        let max_r = max(grass.light.z * scale_x, 4.0);
+        local_normal = grass_canopy_normal(local_pos, foot_local, ground_local, max_h, max_r);
+    }
 
     @if(PREPASS_PIPELINE && UNCLIPPED_DEPTH_ORTHO_EMULATION) out.unclipped_depth = out.position.z;
     @if(PREPASS_PIPELINE && UNCLIPPED_DEPTH_ORTHO_EMULATION) out.position.z = min(out.position.z, 1.0);
-    @if(PREPASS_PIPELINE && NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(vertex.normal, vertex.instance_index);
+    @if(PREPASS_PIPELINE && NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(local_normal, instance_index);
     @if(PREPASS_PIPELINE && NORMAL_PREPASS_OR_DEFERRED_PREPASS && !VERTEX_NORMALS) out.world_normal = view.world_from_view[2].xyz;
     @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) {
-        let previous_model = mesh_functions::get_previous_world_from_local(vertex.instance_index);
-        var previous_world = mesh_functions::mesh_position_local_to_world(previous_model, vec4(vertex.position, 1.0)).xyz;
-        @if(VERTEX_UVS_B) {
-            // The view transform is rigid: its transposed rotation and translation
-            // recover the previous camera position without a matrix inverse.
-            let v = previous_view_uniforms.view_from_world;
-            let rotation = transpose(mat3x3(v[0].xyz, v[1].xyz, v[2].xyz));
-            let camera = -(rotation * v[3].xyz);
-            let changed = globals.frame_count == grass.change_frame.x;
-            let wind = select(grass.wind, grass.previous_wind, changed);
-            let motion = select(grass.motion, grass.previous_motion, changed);
-            let previous_time_unwrapped = globals.time - globals.delta_time;
-            let previous_time = select(previous_time_unwrapped, previous_time_unwrapped + 3600.0, previous_time_unwrapped < 0.0);
-            previous_world = deform(previous_world, vertex.uv_b, wind, motion, previous_time, camera, burn, distance_sink);
-        }
+        let previous_model = mesh_functions::get_previous_world_from_local(instance_index);
+        var previous_world = mesh_functions::mesh_position_local_to_world(previous_model, vec4(local_pos, 1.0)).xyz;
+        // The view transform is rigid: its transposed rotation and translation
+        // recover the previous camera position without a matrix inverse.
+        let v = previous_view_uniforms.view_from_world;
+        let rotation = transpose(mat3x3(v[0].xyz, v[1].xyz, v[2].xyz));
+        let camera = -(rotation * v[3].xyz);
+        let changed = globals.frame_count == grass.change_frame.x;
+        let wind = select(grass.wind, grass.previous_wind, changed);
+        let motion = select(grass.motion, grass.previous_motion, changed);
+        let previous_time_unwrapped = globals.time - globals.delta_time;
+        let previous_time = select(previous_time_unwrapped, previous_time_unwrapped + 3600.0, previous_time_unwrapped < 0.0);
+        previous_world = deform(previous_world, uv_b, wind, motion, previous_time, camera, burn, distance_sink);
         out.previous_world_position = vec4(previous_world, 1.0);
     }
     @if(!PREPASS_PIPELINE && VERTEX_NORMALS) {
-        var wn = mesh_functions::mesh_normal_local_to_world(vertex.normal, vertex.instance_index);
+        var wn = mesh_functions::mesh_normal_local_to_world(local_normal, instance_index);
         // Canopy shading (Physical lighting): the tuft's normal leans with the wind's push.
-        @if(!PREPASS_PIPELINE && NVF_CANOPY && VERTEX_UVS_B) {
-            let bend = saturate(vertex.uv_b.x * grass.wind.w / 60.0) * 0.25;
+        @if(!PREPASS_PIPELINE && NVF_CANOPY) {
+            let bend = saturate(uv_b.x * grass.wind.w / 60.0) * 0.25;
             wn = normalize(wn + grass.wind.xyz * bend);
         }
         out.world_normal = wn;
     }
 
-    // Opaque: the alpha held the way to the foot.
-    @if(VERTEX_COLORS) {
-        var vc = vertex.color.rgb * mix(1.0, CHARRED, saturate(burn * 2.0));
+    @if(!PREPASS_PIPELINE && VERTEX_COLORS) {
+        var vc = (pv.color.rgb * pl.yaw_shade_fit.y) * mix(1.0, CHARRED, saturate(burn * 2.0));
         // Canopy shading: each plant's brightness and hue varied a little by its foot
         // [design, tuned by eye on #3828's branch].
         @if(!PREPASS_PIPELINE && NVF_CANOPY) {
@@ -191,9 +265,9 @@ fn vertex(vertex: Vertex) -> VertexOutput {
         }
         out.color = vec4<f32>(vc, 1.0);
     }
-    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = vertex.instance_index;
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = instance_index;
     @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
-        vertex.instance_index, world_from_local[3]);
+        instance_index, world_from_local[3]);
     return out;
 }
 

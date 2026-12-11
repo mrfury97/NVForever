@@ -13,15 +13,18 @@
 use crate::fade::CellFade;
 use crate::world::{bevy_to_game, WorldData};
 use bevy::asset::{embedded_asset, RenderAssetUsages};
+use bevy::camera::primitives::Aabb;
 use bevy::ecs::system::SystemParam;
 use bevy::light::{NotShadowCaster, NvfDirectionalShadowOnly};
 use bevy::math::Affine3A;
-use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology};
-use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
+use bevy::mesh::{MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, NvfDrawVertexCount};
 use bevy::prelude::*;
-use bevy::tasks::{futures::check_ready, Task};
+use bevy::render::batching::NoAutomaticBatching;
 use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
+use bevy::tasks::{futures::check_ready, Task};
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded, SceneObject};
 use fnv_nif::NifFile;
 use fnv_world::grass::{load_grass, place_on, texture_grasses, Grass, GrassSettings, Plant};
@@ -52,18 +55,19 @@ pub struct GrassParams {
     /// distance over which it goes (game units); w: the shape's tuft height before the plant's
     /// scale (game units), for the canopy's root shading (grass.wesl `NVF_CANOPY`).
     pub motion: Vec4,
-    /// x: factor on the ambient light; y: factor on every other light (the sun).
+    /// x: factor on the ambient light; y: factor on every other light (the sun);
+    /// z: tuft horizontal radius before plant scale (game units); w: >0.5 uses canopy normals.
     pub light: Vec4,
     /// Parameters before the most recent change; used only on that rendered frame.
     pub previous_wind: Vec4,
     pub previous_motion: Vec4,
-    /// x: rendered frame of the change (FrameCount increments in Last).
+    /// x: rendered frame of the change (FrameCount increments in Last);
+    /// y: shape index count per plant.
     pub change_frame: UVec4,
 }
 
-/// The extension part of [`GrassMaterial`]: the vertex shader of the main pass and the
-/// prepass (so the depth matches), and the main pass's fragment shader, which softens
-/// the strands' cut-out edges where the view is multisampled (grass.wesl, "Edges").
+/// The extension part of [`GrassMaterial`]: GPU-instanced vertex pulling from prototype
+/// shape buffers + per-chunk plant storage buffer, used for main pass, prepass and shadows.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 pub struct GrassSway {
     #[uniform(100)]
@@ -71,6 +75,15 @@ pub struct GrassSway {
     /// The grass fires' burn map ([`GrassBurn`]), read by the vertex and fragment shaders.
     #[texture(101)]
     pub burn: Handle<Image>,
+    /// Shared per-shape prototype vertices (`GrassProtoVertex`, 3 × vec4 each).
+    #[storage(102, read_only)]
+    pub shape_verts: Handle<ShaderBuffer>,
+    /// Shared per-shape triangle indices (`u32`).
+    #[storage(103, read_only)]
+    pub shape_indices: Handle<ShaderBuffer>,
+    /// Per-chunk plant instances (`GrassPlant`, 3 × vec4 = 48 bytes per plant).
+    #[storage(104, read_only)]
+    pub plants: Handle<ShaderBuffer>,
 }
 
 /// The grass fires' burn map as a texture: one texel per patch, wrapping
@@ -110,6 +123,14 @@ impl MaterialExtension for GrassSway {
         _: &MeshVertexBufferLayoutRef,
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        // Geometry is pulled from storage buffers (@binding(102..104)) by @builtin(vertex_index).
+        // Keep one zero-stride, empty-attribute slot so Bevy's pipeline_specializer (which keys
+        // on `buffers[0]`) succeeds while wgpu imposes no per-vertex buffer bounds on slot 0.
+        descriptor.vertex.buffers = vec![bevy::mesh::VertexBufferLayout {
+            array_stride: 0,
+            step_mode: bevy::render::render_resource::VertexStepMode::Vertex,
+            attributes: Vec::new(),
+        }];
         // Grass fades in and out with its cell (fade.rs).
         nvf_assets::fade_prepass(descriptor, key.mesh_key);
         nvf_assets::enable_foliage_canopy(descriptor);
@@ -164,16 +185,16 @@ pub struct GrassConfig {
     pub generate: GrassSettings,
 }
 
-/// One shape of a grass model, kept on the CPU: every plant gets a transformed copy.
+/// One shape of a grass model, kept as shared GPU prototype storage buffers: every chunk
+/// instances it with 48 bytes per plant instead of duplicating the mesh's vertices.
 struct GrassShape {
-    positions: Vec<Vec3>,
-    /// The tallest vertex above the shape's foot (game units, at least 6).
-    max_height: f32,
-    uvs: Vec<[f32; 2]>,
-    /// Vertex colours (linear); the alpha is the sway weight.
-    colors: Vec<[f32; 4]>,
-    indices: Vec<u32>,
-    material: Handle<GrassMaterial>,
+    verts_buf: Handle<ShaderBuffer>,
+    indices_buf: Handle<ShaderBuffer>,
+    index_count: u32,
+    local_lo: Vec3,
+    local_hi: Vec3,
+    base_material: StandardMaterial,
+    params: GrassParams,
 }
 
 struct GrassModel {
@@ -189,6 +210,12 @@ pub struct GrassCache {
     texture_types: HashMap<u32, Vec<usize>>,
     /// Per index into `types`; `None` remembers a failure.
     models: HashMap<usize, Option<Arc<GrassModel>>>,
+    /// Shared 1-vertex placeholder mesh carrying the vertex attribute layout for pipeline specialization.
+    dummy_mesh: Option<Handle<Mesh>>,
+    /// Latest wind & fade parameters pushed by [`wind`], applied immediately to newly spawned chunks.
+    current_wind: Vec4,
+    current_fade: Vec2,
+    wind_initialized: bool,
     /// Plants in the loaded cells, and those of them near enough to be drawn.
     pub plants: usize,
     pub plants_in_range: usize,
@@ -321,14 +348,16 @@ fn wind_magnitude(strength: f32) -> f32 {
 /// and the distances it goes at (the settings page's grass distance,
 /// `draw_distance.rs`): materials are only touched when these or the set of materials
 /// change.
+#[allow(clippy::too_many_arguments)]
 fn wind(
     sky: Res<crate::sky::SkyState>,
     config: Res<GrassConfig>,
     tuning: Option<Res<GrassTuning>>,
-    cache: Res<GrassCache>,
+    mut cache: ResMut<GrassCache>,
     frame: Res<bevy::diagnostic::FrameCount>,
+    chunk_mats: Query<&MeshMaterial3d<GrassMaterial>, With<GrassChunk>>,
     mut materials: ResMut<Assets<GrassMaterial>>,
-    mut last: Local<(Vec4, Vec2, usize)>,
+    mut last: Local<(Vec4, Vec2)>,
 ) {
     let dir = crate::tree::wind_vector(&sky);
     let gt = tuning.as_deref().copied().unwrap_or_default();
@@ -337,15 +366,18 @@ fn wind(
         config.fade_start * gt.fade_start_scale,
         (config.fade_range * gt.fade_range_scale).max(1.0),
     );
-    let built = cache.models.len();
-    if *last == (wind, fade, built) {
+    cache.current_wind = wind;
+    cache.current_fade = fade;
+    let first = !cache.wind_initialized;
+    cache.wind_initialized = true;
+    if !first && *last == (wind, fade) {
         return;
     }
-    *last = (wind, fade, built);
-    for s in cache.models.values().flatten().flat_map(|m| &m.shapes) {
+    *last = (wind, fade);
+    for mat_h in &chunk_mats {
         // Read first: taking the asset mutably marks it changed.
-        if materials.get(&s.material).is_some_and(|m| m.extension.params.wind != wind || m.extension.params.motion.yz() != fade) {
-            if let Some(mut m) = materials.get_mut(&s.material) {
+        if materials.get(&mat_h.0).is_some_and(|m| m.extension.params.wind != wind || m.extension.params.motion.yz() != fade) {
+            if let Some(mut m) = materials.get_mut(&mat_h.0) {
                 m.extension.params.previous_wind = m.extension.params.wind;
                 m.extension.params.previous_motion = m.extension.params.motion;
                 m.extension.params.change_frame.x = frame.0.wrapping_add(1);
@@ -425,6 +457,7 @@ fn sync_generation_tuning(
 
 /// Grass was switched on (or density/spacing changed) with cells loaded that need grass:
 /// grow what they are owed, nearest cell to the camera first, one cell a frame.
+#[allow(clippy::too_many_arguments)]
 fn grow_owed(
     mut commands: Commands,
     world: Res<WorldData>,
@@ -433,6 +466,7 @@ fn grow_owed(
     owed: Query<(Entity, &GrassOwed)>,
     mut grass: GrassCtx,
     mut models: ModelCtx,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
     if !grass.config.enabled {
         return;
@@ -455,7 +489,7 @@ fn grow_owed(
     let Some(land) = load_land(world.lo, world.schema, o.land, LandParts::ALL) else { return };
     // The surface the cell's ground is drawn on (smoothed or stored, #2149).
     let Some(surface) = world.land_surface(o.grid) else { return };
-    grass.spawn(&mut commands, cell, &world, o.land, &land, &surface, o.grid, o.water, &mut models);
+    grass.spawn(&mut commands, cell, &world, o.land, &land, &surface, o.grid, o.water, &mut models, &mut buffers);
     if streamer.fade_secs > 0.0 {
         // The new meshes need a fade range like the cell's other meshes (fade.rs).
         streamer.fades.entry(o.grid).and_modify(CellFade::again).or_insert(CellFade::new(1.0, false));
@@ -505,14 +539,34 @@ impl GrassCtx<'_> {
         k
     }
 
-    fn model(&mut self, kind: usize, models: &mut ModelCtx) -> Option<Arc<GrassModel>> {
+    fn dummy_mesh(&mut self, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        if let Some(h) = &self.cache.dummy_mesh {
+            return h.clone();
+        }
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0.0, 0.0]]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 0.0, 1.0]]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32, 0.0]]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, vec![[0.0f32, 0.0]]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0f32, 1.0, 1.0, 1.0]]);
+        let h = meshes.add(mesh);
+        self.cache.dummy_mesh = Some(h.clone());
+        h
+    }
+
+    fn model(&mut self, kind: usize, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>) -> Option<Arc<GrassModel>> {
         if let Some(m) = self.cache.models.get(&kind) {
             return m.clone();
         }
         let g = &self.cache.types[kind];
         let params = GrassParams {
-            wind: Vec4::ZERO,
-            motion: Vec4::new(wave_speed(g.wave_period), self.config.fade_start, self.config.fade_range.max(1.0), 0.0),
+            wind: if self.cache.wind_initialized { self.cache.current_wind } else { Vec4::ZERO },
+            motion: Vec4::new(
+                wave_speed(g.wave_period),
+                if self.cache.wind_initialized { self.cache.current_fade.x } else { self.config.fade_start },
+                if self.cache.wind_initialized { self.cache.current_fade.y } else { self.config.fade_range.max(1.0) },
+                0.0,
+            ),
             light: Vec4::new(self.config.light.0, self.config.light.1, 0.0, 0.0),
             ..default()
         };
@@ -520,7 +574,7 @@ impl GrassCtx<'_> {
         let made = match g.model.as_deref().map(model_path) {
             None => Err("no model".to_string()),
             // A panic reading a broken file counts as an error: that grass is not drawn.
-            Some(path) => nvf_assets::guard::guarded(|| load_model(&path, models, &mut self.materials, params, &self.burn.0)).map_err(|e| format!("{path}: {e}")),
+            Some(path) => nvf_assets::guard::guarded(|| load_model(&path, models, buffers, params)).map_err(|e| format!("{path}: {e}")),
         };
         let made = match made {
             Ok(m) => Some(Arc::new(m)),
@@ -537,29 +591,29 @@ impl GrassCtx<'_> {
     /// `land_id`, drawn on `surface`) under `cell` (an entity at the cell's south-west
     /// corner, game space). With grass switched off the cell is owed it ([`GrassOwed`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land_id: u32, land: &Land, surface: &Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx) {
+    pub fn spawn(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land_id: u32, land: &Land, surface: &Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>) {
         commands.entity(cell).insert(GrassSource { land: land_id, grid, water });
         if !self.config.enabled {
             commands.entity(cell).insert(GrassOwed { land: land_id, grid, water });
             return;
         }
         let t0 = std::time::Instant::now();
-        self.grow(commands, cell, world, land, surface, grid, water, models);
+        self.grow(commands, cell, world, land, surface, grid, water, models, buffers);
         self.cache.build_ms += t0.elapsed().as_secs_f64() * 1000.0;
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn grow(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land: &Land, surface: &Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx) {
-        let Some(seed) = self.seed(world, land, models) else { return };
+    fn grow(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land: &Land, surface: &Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>) {
+        let Some(seed) = self.seed(world, land, models, buffers) else { return };
         let grown = seed.grow(land, surface, grid, water);
-        self.take_in(commands, cell, grid, grown, models);
+        self.take_in(commands, cell, grid, grown, models, buffers);
     }
 
     /// What growing a cell's grass reads besides its landscape: the types its textures
     /// grow (their records read on first use) and those types' models (made on first use).
     /// Both need this thread, and both are kept, so later cells find them. `None`: none of
     /// the landscape's textures grows grass.
-    fn seed(&mut self, world: &WorldData, land: &Land, models: &mut ModelCtx) -> Option<GrassSeed> {
+    fn seed(&mut self, world: &WorldData, land: &Land, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>) -> Option<GrassSeed> {
         let max_types = self.config.generate.max_types_per_texture;
         let mut texture_types: HashMap<u32, Vec<usize>> = HashMap::new();
         for t in land.layers.iter().filter_map(|l| l.texture) {
@@ -574,24 +628,62 @@ impl GrassCtx<'_> {
         if kinds.is_empty() {
             return None;
         }
-        let grass_models: HashMap<usize, Arc<GrassModel>> = kinds.into_iter().filter_map(|k| Some((k, self.model(k, models)?))).collect();
+        let grass_models: HashMap<usize, Arc<GrassModel>> = kinds.into_iter().filter_map(|k| Some((k, self.model(k, models, buffers)?))).collect();
         Some(GrassSeed { types: self.cache.types.clone(), texture_types, models: grass_models, settings: self.config.generate, patches: self.fires.is_some() })
     }
 
-    /// Put a cell's grown grass under `cell`: its meshes, the grass fires' fuel, the counts.
-    fn take_in(&mut self, commands: &mut Commands, cell: Entity, grid: (i32, i32), grown: Grown, models: &mut ModelCtx) {
+    /// Put a cell's grown grass under `cell`: its instanced chunks, the grass fires' fuel, the counts.
+    fn take_in(&mut self, commands: &mut Commands, cell: Entity, grid: (i32, i32), grown: Grown, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>) {
         self.cache.plants_generated += grown.plants;
         if let Some(fires) = self.fires.as_deref_mut().filter(|_| !grown.patches.is_empty()) {
             fires.fires.add_fuel(grid, grown.patches);
         }
+        if grown.chunks.is_empty() {
+            return;
+        }
         let cast_shadows = nvf_assets::authored::physical_pbr();
-        for (mesh, material, chunk) in grown.chunks {
+        let dummy = self.dummy_mesh(&mut models.meshes);
+        let wind_init = self.cache.wind_initialized;
+        let cur_wind = self.cache.current_wind;
+        let cur_fade = self.cache.current_fade;
+        let fade_default = Vec2::new(self.config.fade_start, self.config.fade_range.max(1.0));
+        for gc in grown.chunks {
+            let draw_verts = gc.chunk.plants.saturating_mul(gc.index_count);
+            if draw_verts == 0 || gc.plants_data.is_empty() {
+                continue;
+            }
+            let mut params = gc.params;
+            if wind_init {
+                params.wind = cur_wind;
+                params.motion.y = cur_fade.x;
+                params.motion.z = cur_fade.y;
+            } else {
+                params.motion.y = fade_default.x;
+                params.motion.z = fade_default.y;
+            }
+            params.light.w = if cast_shadows { 1.0 } else { 0.0 };
+            params.change_frame.y = gc.index_count;
+            let plants_buf = buffers.add(ShaderBuffer::new(gc.plants_data, RenderAssetUsages::RENDER_WORLD));
+            let material = self.materials.add(GrassMaterial {
+                base: gc.base_material,
+                extension: GrassSway {
+                    params,
+                    burn: self.burn.0.clone(),
+                    shape_verts: gc.verts_buf,
+                    shape_indices: gc.indices_buf,
+                    plants: plants_buf,
+                },
+            });
+            let aabb = Aabb::from_min_max(gc.lo, gc.hi);
             commands.entity(cell).with_children(|parent| {
                 let mut child = parent.spawn((
-                    Mesh3d(models.meshes.add(mesh)),
+                    Mesh3d(dummy.clone()),
                     MeshMaterial3d(material),
                     Transform::IDENTITY,
-                    chunk,
+                    aabb,
+                    NoAutomaticBatching,
+                    NvfDrawVertexCount(draw_verts),
+                    gc.chunk,
                 ));
                 if !cast_shadows {
                     // Display-value mode: plants take the sun's shadows but cast none [chosen].
@@ -606,21 +698,21 @@ impl GrassCtx<'_> {
         }
     }
 
-    /// [design] As [`GrassCtx::spawn`], with the placing and the meshes on a read thread
+    /// [design] As [`GrassCtx::spawn`], with the placing and instance packing on a read thread
     /// (docs/design/streaming-hitches.md §3.5): what needs this thread is done here (the
-    /// types and their models, [`GrassCtx::seed`]), the plants are placed and their meshes
-    /// merged on the read pool, and [`GrassCtx::finish`] puts them under the cell when
-    /// [`GrassGrowth::ready`] has them. `None`: nothing will grow (grass switched off, the
-    /// cell owed it as in `spawn`; or no texture of the landscape grows any).
+    /// types and their models, [`GrassCtx::seed`]), the plants are placed and packed on the
+    /// read pool, and [`GrassCtx::finish`] puts them under the cell when [`GrassGrowth::ready`]
+    /// has them. `None`: nothing will grow (grass switched off, the cell owed it as in `spawn`;
+    /// or no texture of the landscape grows any).
     #[allow(clippy::too_many_arguments)]
-    pub fn begin(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land_id: u32, land: Land, surface: Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx) -> Option<GrassGrowth> {
+    pub fn begin(&mut self, commands: &mut Commands, cell: Entity, world: &WorldData, land_id: u32, land: Land, surface: Surface, grid: (i32, i32), water: Option<f32>, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>) -> Option<GrassGrowth> {
         commands.entity(cell).insert(GrassSource { land: land_id, grid, water });
         if !self.config.enabled {
             commands.entity(cell).insert(GrassOwed { land: land_id, grid, water });
             return None;
         }
         let t0 = std::time::Instant::now();
-        let seed = self.seed(world, &land, models);
+        let seed = self.seed(world, &land, models, buffers);
         self.cache.build_ms += t0.elapsed().as_secs_f64() * 1000.0;
         let seed = seed?;
         let task = nvf_assets::read_pool::read_pool().spawn(async move { seed.grow(&land, &surface, grid, water) });
@@ -628,9 +720,9 @@ impl GrassCtx<'_> {
     }
 
     /// The grass [`GrassCtx::begin`] started, grown: under its cell.
-    pub fn finish(&mut self, commands: &mut Commands, cell: Entity, grid: (i32, i32), grown: Grown, models: &mut ModelCtx) {
+    pub fn finish(&mut self, commands: &mut Commands, cell: Entity, grid: (i32, i32), grown: Grown, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>) {
         let t0 = std::time::Instant::now();
-        self.take_in(commands, cell, grid, grown, models);
+        self.take_in(commands, cell, grid, grown, models, buffers);
         self.cache.build_ms += t0.elapsed().as_secs_f64() * 1000.0;
     }
 }
@@ -647,12 +739,26 @@ struct GrassSeed {
     patches: bool,
 }
 
-/// A cell's grass, grown: the plants placed and their meshes merged, by quadrant and type.
+/// One instanced grass chunk produced on a read thread, ready for GPU buffer upload.
+struct GrownChunk {
+    /// Packed `GrassPlant` array (`3 × [f32; 4]` = 48 bytes per plant).
+    plants_data: Vec<[f32; 4]>,
+    index_count: u32,
+    lo: Vec3,
+    hi: Vec3,
+    base_material: StandardMaterial,
+    params: GrassParams,
+    verts_buf: Handle<ShaderBuffer>,
+    indices_buf: Handle<ShaderBuffer>,
+    chunk: GrassChunk,
+}
+
+/// A cell's grass, grown: the plants placed and packed as GPU instances, by quadrant and type.
 pub struct Grown {
     plants: usize,
     /// The grass fires' fuel: the patches the plants stand on, at the lowest plant's ground.
     patches: HashMap<nvf_play::grass_fire::Key, f32>,
-    chunks: Vec<(Mesh, Handle<GrassMaterial>, GrassChunk)>,
+    chunks: Vec<GrownChunk>,
 }
 
 /// A cell's grass being grown on a read thread ([`GrassCtx::begin`]).
@@ -701,9 +807,19 @@ impl GrassSeed {
             let Some(model) = self.models.get(&kind) else { continue };
             let fit_to_slope = self.types[kind].fit_to_slope;
             for shape in &model.shapes {
-                let (mesh, lo, hi) = merged_mesh(shape, &group, fit_to_slope);
+                let (plants_data, lo, hi) = pack_plant_instances(shape.local_lo, shape.local_hi, &group, fit_to_slope);
                 let chunk = GrassChunk { centre: origin + (lo + hi) / 2.0, radius: (hi - lo).length() / 2.0, plants: group.len() as u32 };
-                grown.chunks.push((mesh, shape.material.clone(), chunk));
+                grown.chunks.push(GrownChunk {
+                    plants_data,
+                    index_count: shape.index_count,
+                    lo,
+                    hi,
+                    base_material: shape.base_material.clone(),
+                    params: shape.params,
+                    verts_buf: shape.verts_buf.clone(),
+                    indices_buf: shape.indices_buf.clone(),
+                    chunk,
+                });
             }
         }
         grown
@@ -754,6 +870,7 @@ fn shade_colour(shade: f32) -> f32 {
 /// the ground's at its dense root out to radial at the blade tips, so tufts catch the low
 /// sun's rim across their cards in place of one flat ground normal [design, tuned by eye on
 /// #3828's branch].
+#[cfg(test)]
 fn grass_canopy_normal(w: Vec3, foot: Vec3, ground: Vec3, max_h: f32, max_r: f32) -> Vec3 {
     let ground = ground.normalize_or(Vec3::Z);
     let offset = w - foot;
@@ -766,51 +883,41 @@ fn grass_canopy_normal(w: Vec3, foot: Vec3, ground: Vec3, max_h: f32, max_r: f32
     (horiz * horiz_scale + ground * up_scale).normalize_or(ground)
 }
 
-fn merged_mesh(shape: &GrassShape, plants: &[&Plant], fit_to_slope: bool) -> (Mesh, Vec3, Vec3) {
-    let tuft_normals = nvf_assets::authored::physical_pbr();
-    let shape_max_r = shape.positions.iter().fold(0.0f32, |m, p| m.max(Vec2::new(p.x, p.y).length())).max(4.0);
-    let n = shape.positions.len() * plants.len();
-    let (mut pos, mut nor, mut uv, mut uv_b, mut col) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-    let mut idx = Vec::with_capacity(shape.indices.len() * plants.len());
+/// Pack `plants` into `GrassPlant` GPU instance records (`3 × [f32; 4]` = 48 bytes per plant)
+/// and compute the tight cell-local `(lo, hi)` AABB from the shape's model-space bounds.
+fn pack_plant_instances(local_lo: Vec3, local_hi: Vec3, plants: &[&Plant], fit_to_slope: bool) -> (Vec<[f32; 4]>, Vec3, Vec3) {
+    let corners = [
+        Vec3::new(local_lo.x, local_lo.y, local_lo.z),
+        Vec3::new(local_hi.x, local_lo.y, local_lo.z),
+        Vec3::new(local_lo.x, local_hi.y, local_lo.z),
+        Vec3::new(local_hi.x, local_hi.y, local_lo.z),
+        Vec3::new(local_lo.x, local_lo.y, local_hi.z),
+        Vec3::new(local_hi.x, local_lo.y, local_hi.z),
+        Vec3::new(local_lo.x, local_hi.y, local_hi.z),
+        Vec3::new(local_hi.x, local_hi.y, local_hi.z),
+    ];
+    let mut out = Vec::with_capacity(plants.len() * 3);
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let fit = if fit_to_slope { 1.0 } else { 0.0 };
     for p in plants {
-        let first = pos.len() as u32;
         let t = plant_transform(p, fit_to_slope);
-        let shade = shade_colour(p.shade);
-        let ground = Vec3::from_array(p.normal);
-        let foot = Vec3::from_array(p.position);
-        let max_h = (shape.max_height * p.scale[1]).max(6.0);
-        let max_r = (shape_max_r * p.scale[0]).max(4.0);
-        for (i, v) in shape.positions.iter().enumerate() {
-            let w = t.transform_point3(*v);
+        for c in corners {
+            let w = t.transform_point3(c);
             lo = lo.min(w);
             hi = hi.max(w);
-            pos.push(w.to_array());
-            if tuft_normals {
-                nor.push(grass_canopy_normal(w, foot, ground, max_h, max_r).to_array());
-            } else {
-                nor.push(p.normal);
-            }
-            uv.push(shape.uvs[i]);
-            let c = shape.colors[i];
-            uv_b.push([c[3], (w.z - p.position[2]).max(0.0)]);
-            col.push([c[0] * shade, c[1] * shade, c[2] * shade, pack_foot(p.position[0] - w.x, p.position[1] - w.y)]);
         }
-        idx.extend(shape.indices.iter().map(|i| first + i));
+        let shade = shade_colour(p.shade);
+        out.push([p.position[0], p.position[1], p.position[2], p.scale[0]]);
+        out.push([p.normal[0], p.normal[1], p.normal[2], p.scale[1]]);
+        out.push([p.yaw, shade, fit, 0.0]);
     }
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv_b);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
-    mesh.insert_indices(Indices::U32(idx));
-    (mesh, lo, hi)
+    (out, lo, hi)
 }
 
 /// The way from a vertex to its plant's foot (game x, y, units), rounded to whole units and
 /// kept within ±1023, as one number: (x + 1024) × 2048 + (y + 1024), below 2²² so a 32-bit
 /// float holds it exactly (grass.wesl `foot_of` unpacks it).
+#[cfg(test)]
 fn pack_foot(dx: f32, dy: f32) -> f32 {
     let q = |v: f32| (v.round().clamp(-1023.0, 1023.0) + 1024.0) as u32;
     (q(dx) * 2048 + q(dy)) as f32
@@ -836,7 +943,7 @@ fn affine(t: &fnv_nif::scene::Transform) -> Affine3A {
 /// shapes whose texture is named by a TallGrassShaderProperty and which are cut out by a
 /// NiAlphaProperty alpha test [observed: grass.md §2]; the general model loader
 /// (`nvf_assets::model`) reads neither that property's texture nor the vertex alpha.
-fn load_model(path: &str, models: &mut ModelCtx, materials: &mut Assets<GrassMaterial>, params: GrassParams, burn: &Handle<Image>) -> Result<GrassModel, String> {
+fn load_model(path: &str, models: &mut ModelCtx, buffers: &mut Assets<ShaderBuffer>, params: GrassParams) -> Result<GrassModel, String> {
     let bytes = models.data.read(path).ok_or("not in any archive")?;
     let schema = models.data.schema.clone();
     let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
@@ -909,30 +1016,48 @@ fn load_model(path: &str, models: &mut ModelCtx, materials: &mut Assets<GrassMat
 
         let uvs = md.uv_sets.first().filter(|u| u.len() == n).cloned().unwrap_or_else(|| vec![[0.0, 0.0]; n]);
         let positions: Vec<Vec3> = md.positions.iter().map(|p| to_model.transform_point3(Vec3::from_array(*p))).collect();
+        let indices: Vec<u32> = md.triangles.iter().filter(|t| t.iter().all(|&i| (i as usize) < n)).flatten().copied().collect();
+        if indices.is_empty() {
+            continue;
+        }
         let max_height = positions.iter().fold(0.0f32, |m, p| m.max(p.z)).max(6.0);
+        let max_r = positions.iter().fold(0.0f32, |m, p| m.max(Vec2::new(p.x, p.y).length())).max(4.0);
+        let (local_lo, local_hi) = positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+        let mut proto_verts: Vec<[f32; 4]> = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            let p = positions[i];
+            let c = colors[i];
+            let uv = uvs[i];
+            proto_verts.push([p.x, p.y, p.z, c[3]]);
+            proto_verts.push([uv[0], uv[1], 0.0, 0.0]);
+            proto_verts.push([c[0], c[1], c[2], 1.0]);
+        }
+        let index_count = indices.len() as u32;
+        let verts_buf = buffers.add(ShaderBuffer::new(proto_verts, RenderAssetUsages::RENDER_WORLD));
+        let indices_buf = buffers.add(ShaderBuffer::new(indices, RenderAssetUsages::RENDER_WORLD));
         let mut shape_params = params;
         shape_params.motion.w = max_height;
-        let material = materials.add(GrassMaterial {
-            base: StandardMaterial {
-                base_color: if image.is_some() { Color::WHITE } else { Color::srgb(0.55, 0.5, 0.3) },
-                base_color_texture: image,
-                alpha_mode: AlphaMode::Mask(cutoff.unwrap_or(0.5)),
-                // Both faces drawn and lit alike: the normal is the ground's, not the face's.
-                cull_mode: None,
-                double_sided: false,
-                perceptual_roughness: 1.0,
-                reflectance: 0.0,
-                ..default()
-            },
-            extension: GrassSway { params: shape_params, burn: burn.clone() },
-        });
+        shape_params.light.z = max_r;
+        shape_params.change_frame.y = index_count;
+        let base_material = StandardMaterial {
+            base_color: if image.is_some() { Color::WHITE } else { Color::srgb(0.55, 0.5, 0.3) },
+            base_color_texture: image,
+            alpha_mode: AlphaMode::Mask(cutoff.unwrap_or(0.5)),
+            // Both faces drawn and lit alike: the normal is the ground's, not the face's.
+            cull_mode: None,
+            double_sided: false,
+            perceptual_roughness: 1.0,
+            reflectance: 0.0,
+            ..default()
+        };
         shapes.push(GrassShape {
-            positions,
-            max_height,
-            uvs,
-            colors,
-            indices: md.triangles.iter().filter(|t| t.iter().all(|&i| (i as usize) < n)).flatten().copied().collect(),
-            material,
+            verts_buf,
+            indices_buf,
+            index_count,
+            local_lo,
+            local_hi,
+            base_material,
+            params: shape_params,
         });
     }
     if shapes.is_empty() {
@@ -987,28 +1112,15 @@ mod tests {
     }
 
     #[test]
-    fn merged_mesh_copies_the_shape_per_plant() {
-        let shape = GrassShape {
-            positions: vec![Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, 10.0)],
-            max_height: 10.0,
-            uvs: vec![[0.0, 1.0], [1.0, 1.0], [0.5, 0.0]],
-            colors: vec![[0.5, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, 0.0], [1.0, 1.0, 1.0, 0.15]],
-            indices: vec![0, 1, 2],
-            material: Handle::default(),
-        };
+    fn pack_plant_instances_packs_48_bytes_per_plant_and_bounds() {
         let (a, b) = (plant([0.0, 0.0, 100.0], [0.0, 0.0, 1.0]), plant([500.0, 0.0, 50.0], [0.0, 0.0, 1.0]));
         let b = Plant { yaw: std::f32::consts::FRAC_PI_2, ..b };
-        let (mesh, lo, hi) = merged_mesh(&shape, &[&a, &b], true);
-        assert_eq!(mesh.count_vertices(), 6);
-        assert_eq!(mesh.indices().map(|i| i.iter().collect::<Vec<_>>()), Some(vec![0, 1, 2, 3, 4, 5]));
+        let (data, lo, hi) = pack_plant_instances(Vec3::ZERO, Vec3::new(1.0, 0.0, 10.0), &[&a, &b], true);
+        assert_eq!(data.len(), 6);
+        assert_eq!(data[0], [0.0, 0.0, 100.0, 1.0]);
+        assert_eq!(data[1], [0.0, 0.0, 1.0, 2.0]);
+        assert_eq!(data[2], [0.0, 1.0, 1.0, 0.0]);
         assert!((lo - Vec3::new(0.0, 0.0, 50.0)).length() < 1e-4 && (hi - Vec3::new(500.0, 1.0, 120.0)).length() < 1e-4, "{lo} {hi}");
-        // The tip: sway weight from the vertex alpha, height above the foot (10 × scale 2).
-        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv_b)) = mesh.attribute(Mesh::ATTRIBUTE_UV_1) else { panic!("no UV_1") };
-        assert_eq!(uv_b[5], [0.15, 20.0]);
-        assert_eq!(uv_b[3], [0.0, 0.0]);
-        // Every vertex has the ground's normal.
-        let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL) else { panic!("no normals") };
-        assert!(normals.iter().all(|n| *n == [0.0, 0.0, 1.0]));
     }
 
     #[test]

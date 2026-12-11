@@ -696,7 +696,7 @@ fn stream_cells(
         let t0 = std::time::Instant::now();
         let s = &mut *streamer;
         // What is left of its start first (terrain quadrants, grass), then its references.
-        let started = sp.start(commands, world, models, terrain, grass, sliced, || sliced && std::time::Instant::now() >= deadline);
+        let started = sp.start(commands, world, models, terrain, grass, &mut water.buffers, sliced, || sliced && std::time::Instant::now() >= deadline);
         if started {
             let _span = info_span!("world::cell_refs").entered();
             let (e, origin) = (sp.entity, sp.origin);
@@ -705,7 +705,7 @@ fn stream_cells(
             });
         }
         // All in but its grass, still on a read thread: the cell waits for it.
-        let done = started && sp.next >= sp.refs.len() && sp.grown(commands, grass, models);
+        let done = started && sp.next >= sp.refs.len() && sp.grown(commands, grass, models, &mut water.buffers);
         sp.ms += t0.elapsed().as_secs_f64() * 1000.0;
         sp.frames += 1;
         if !done {
@@ -755,14 +755,14 @@ fn stream_cells(
         };
         commands.entity(root).add_child(e);
         let mut sp = CellSpawn { entity: e, refs, next: 0, origin, ms: 0.0, frames: 1, start, grass: None };
-        let started = sp.start(commands, world, models, terrain, grass, sliced, || sliced && std::time::Instant::now() >= deadline);
+        let started = sp.start(commands, world, models, terrain, grass, &mut water.buffers, sliced, || sliced && std::time::Instant::now() >= deadline);
         if started {
             let _span = info_span!("world::cell_refs").entered();
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
                 spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s)
             });
         }
-        let done = started && sp.next >= sp.refs.len() && sp.grown(commands, grass, models);
+        let done = started && sp.next >= sp.refs.len() && sp.grown(commands, grass, models, &mut water.buffers);
         sp.ms = t0.elapsed().as_secs_f64() * 1000.0;
         if !done {
             streamer.spawning.insert(c, sp);
@@ -1065,7 +1065,7 @@ impl CellStart {
     /// on a read thread and left there to be taken in ([`CellSpawn::grown`]); without, it
     /// is grown here.
     #[allow(clippy::too_many_arguments)]
-    fn step(self, commands: &mut Commands, cell: Entity, world: &WorldData, models: &mut ModelCtx, terrain: &mut TerrainMaterials, grass: &mut crate::grass::GrassCtx, growth: Option<&mut Option<crate::grass::GrassGrowth>>) -> Option<Self> {
+    fn step(self, commands: &mut Commands, cell: Entity, world: &WorldData, models: &mut ModelCtx, terrain: &mut TerrainMaterials, grass: &mut crate::grass::GrassCtx, buffers: &mut Assets<bevy::render::storage::ShaderBuffer>, growth: Option<&mut Option<crate::grass::GrassGrowth>>) -> Option<Self> {
         match self {
             Self::Terrain { mut spawn, land_id, water } => {
                 let _span = info_span!("world::cell_terrain").entered();
@@ -1080,8 +1080,8 @@ impl CellStart {
             Self::Grass { land, surface, land_id, grid, water } => {
                 let _span = info_span!("world::cell_grass").entered();
                 match growth {
-                    Some(growth) => *growth = grass.begin(commands, cell, world, land_id, *land, *surface, grid, water, models),
-                    None => grass.spawn(commands, cell, world, land_id, &land, &surface, grid, water, models),
+                    Some(growth) => *growth = grass.begin(commands, cell, world, land_id, *land, *surface, grid, water, models, buffers),
+                    None => grass.spawn(commands, cell, world, land_id, &land, &surface, grid, water, models, buffers),
                 }
                 None
             }
@@ -1102,7 +1102,7 @@ impl CellSpawn {
     /// frames (hidden meanwhile), so its grass can be grown on a read thread; a cell
     /// loaded whole grows it here.
     #[allow(clippy::too_many_arguments)]
-    fn start(&mut self, commands: &mut Commands, world: &WorldData, models: &mut ModelCtx, terrain: &mut TerrainMaterials, grass: &mut crate::grass::GrassCtx, over_frames: bool, stop: impl Fn() -> bool) -> bool {
+    fn start(&mut self, commands: &mut Commands, world: &WorldData, models: &mut ModelCtx, terrain: &mut TerrainMaterials, grass: &mut crate::grass::GrassCtx, buffers: &mut Assets<bevy::render::storage::ShaderBuffer>, over_frames: bool, stop: impl Fn() -> bool) -> bool {
         let steps = start_in_steps();
         let apart = over_frames && crate::stream_pace::on_read_threads();
         while let Some(start) = self.start.take() {
@@ -1110,19 +1110,19 @@ impl CellSpawn {
                 self.start = Some(start);
                 return false;
             }
-            self.start = start.step(commands, self.entity, world, models, terrain, grass, apart.then_some(&mut self.grass));
+            self.start = start.step(commands, self.entity, world, models, terrain, grass, buffers, apart.then_some(&mut self.grass));
         }
         true
     }
 
     /// Whether the cell's grass is in: taken in now if the read thread is done with it
     /// (`true` also when none is being grown).
-    fn grown(&mut self, commands: &mut Commands, grass: &mut crate::grass::GrassCtx, models: &mut ModelCtx) -> bool {
+    fn grown(&mut self, commands: &mut Commands, grass: &mut crate::grass::GrassCtx, models: &mut ModelCtx, buffers: &mut Assets<bevy::render::storage::ShaderBuffer>) -> bool {
         let Some(mut growth) = self.grass.take() else { return true };
         match growth.ready() {
             Some(grown) => {
                 let _span = info_span!("world::cell_grass").entered();
-                grass.finish(commands, self.entity, growth.grid, grown, models);
+                grass.finish(commands, self.entity, growth.grid, grown, models, buffers);
                 true
             }
             None => {
@@ -2473,7 +2473,7 @@ fn load_cell(
     let tile = terrain.settings.tile;
     let (cell_e, refs, origin, start) = begin_cell(commands, world, key, None, tile, models, terrain, water, false, streamer);
     let mut sp = CellSpawn { entity: cell_e, refs, next: 0, origin, ms: 0.0, frames: 1, start, grass: None };
-    sp.start(commands, world, models, terrain, grass, false, || false);
+    sp.start(commands, world, models, terrain, grass, &mut water.buffers, false, || false);
     for r in sp.refs {
         spawn_ref(commands, world, cell_e, origin, r, models, water, trees, emittance, actors, streamer);
     }

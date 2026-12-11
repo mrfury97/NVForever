@@ -928,6 +928,11 @@ pub struct RenderMeshInstanceGpu {
     pub render_layers: Option<RenderLayers>,
 }
 
+/// Overrides the non-indexed draw vertex count for vertex-pulling shaders (e.g. GPU-instanced
+/// grass) that bind a shared 1-vertex placeholder [`Mesh`] and fetch geometry from storage buffers.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvfDrawVertexCount(pub u32);
+
 /// The thread-safe POD that's stored for each mesh, common to both the CPU and
 /// GPU preprocessing paths.
 ///
@@ -943,6 +948,7 @@ pub struct RenderMeshInstanceSharedFlat {
     lightmap_slab_index: LightmapSlabIndexFlat,
     tag: u32,
     current_uniform_index: u32,
+    draw_vertex_count: u32,
     flags: RenderMeshInstanceFlags,
 }
 
@@ -961,6 +967,7 @@ impl_atomic_pod!(
         set_lightmap_slab_index_flat
     ),
     field(tag: u32, tag, set_tag),
+    field(draw_vertex_count: u32, draw_vertex_count, set_draw_vertex_count),
     field(flags: RenderMeshInstanceFlags, flags, set_flags),
 );
 
@@ -1200,6 +1207,7 @@ impl RenderMeshInstanceSharedFlat {
         previous_transform: Option<&PreviousGlobalTransform>,
         mesh: &Mesh3d,
         tag: Option<&MeshTag>,
+        draw_vertex_count: Option<&NvfDrawVertexCount>,
         not_shadow_caster: bool,
         no_automatic_batching: bool,
         no_cpu_culling: bool,
@@ -1208,6 +1216,7 @@ impl RenderMeshInstanceSharedFlat {
             previous_transform,
             mesh,
             tag,
+            draw_vertex_count,
             default(),
             not_shadow_caster,
             no_automatic_batching,
@@ -1220,6 +1229,7 @@ impl RenderMeshInstanceSharedFlat {
         previous_transform: Option<&PreviousGlobalTransform>,
         mesh: &Mesh3d,
         tag: Option<&MeshTag>,
+        draw_vertex_count: Option<&NvfDrawVertexCount>,
         material_bindings_index: MaterialBindingId,
         not_shadow_caster: bool,
         no_automatic_batching: bool,
@@ -1228,6 +1238,7 @@ impl RenderMeshInstanceSharedFlat {
             previous_transform,
             mesh,
             tag,
+            draw_vertex_count,
             material_bindings_index,
             not_shadow_caster,
             no_automatic_batching,
@@ -1239,6 +1250,7 @@ impl RenderMeshInstanceSharedFlat {
         previous_transform: Option<&PreviousGlobalTransform>,
         mesh: &Mesh3d,
         tag: Option<&MeshTag>,
+        draw_vertex_count: Option<&NvfDrawVertexCount>,
         material_bindings_index: MaterialBindingId,
         not_shadow_caster: bool,
         no_automatic_batching: bool,
@@ -1260,6 +1272,7 @@ impl RenderMeshInstanceSharedFlat {
             asset_id: mesh.id().into(),
             material_bindings_index,
             tag: tag.map_or(0, |i| **i),
+            draw_vertex_count: draw_vertex_count.map_or(0, |c| c.0),
             flags: mesh_instance_flags,
             // Filled in later.
             lightmap_slab_index: LightmapSlabIndexFlat::default(),
@@ -1309,6 +1322,20 @@ impl RenderMeshInstances {
             RenderMeshInstances::CpuBuilding(ref instances) => instances.mesh_asset_id(entity),
             RenderMeshInstances::GpuBuilding(ref instances) => instances.mesh_asset_id(entity),
         }
+    }
+
+    /// Returns the non-indexed vertex-pulling draw count override for `entity`, if set (> 0).
+    #[inline]
+    pub fn draw_vertex_count(&self, entity: MainEntity) -> Option<u32> {
+        let count = match *self {
+            RenderMeshInstances::CpuBuilding(ref instances) => {
+                instances.get(&entity).map(|i| i.draw_vertex_count())
+            }
+            RenderMeshInstances::GpuBuilding(ref instances) => {
+                instances.get(&entity).map(|i| i.draw_vertex_count())
+            }
+        }?;
+        (count > 0).then_some(count)
     }
 
     /// Constructs [`RenderMeshQueueData`] for the given entity, if it has a
@@ -1553,14 +1580,17 @@ impl RenderMeshInstanceGpuBuilder {
         };
         self.shared.material_bindings_index = mesh_material_binding_id;
 
-        let (first_vertex_index, vertex_count) =
+        let (first_vertex_index, vertex_count) = if self.shared.draw_vertex_count > 0 {
+            (0, self.shared.draw_vertex_count)
+        } else {
             match mesh_allocator.mesh_vertex_slice(&self.shared.asset_id.into()) {
                 Some(mesh_vertex_slice) => (
                     mesh_vertex_slice.range.start,
                     mesh_vertex_slice.range.end - mesh_vertex_slice.range.start,
                 ),
                 None => (0, 0),
-            };
+            }
+        };
         let (mesh_is_indexed, first_index_index, index_count) =
             match mesh_allocator.mesh_index_slice(&self.shared.asset_id.into()) {
                 Some(mesh_index_slice) => (
@@ -1905,6 +1935,7 @@ pub fn extract_meshes_for_cpu_building(
             Has<NoAutomaticBatching>,
             Option<&VisibilityRange>,
             Option<&RenderLayers>,
+            Option<&NvfDrawVertexCount>,
         )>,
     >,
 ) {
@@ -1925,6 +1956,7 @@ pub fn extract_meshes_for_cpu_building(
             no_automatic_batching,
             visibility_range,
             render_layers,
+            draw_vertex_count,
         )| {
             if !view_visibility.get() {
                 return;
@@ -1954,6 +1986,7 @@ pub fn extract_meshes_for_cpu_building(
                 previous_transform,
                 mesh,
                 tag,
+                draw_vertex_count,
                 material_bindings_index,
                 not_shadow_caster,
                 no_automatic_batching,
@@ -2016,6 +2049,7 @@ type GpuMeshExtractionQuery = (
     ),
     Option<Read<VisibilityRange>>,
     Option<Read<RenderLayers>>,
+    Option<Read<NvfDrawVertexCount>>,
 );
 
 /// Extracts meshes from the main world to thread-local buffers in the render
@@ -2052,6 +2086,7 @@ pub fn extract_meshes_for_gpu_building(
                 Changed<VisibilityRange>,
                 Changed<SkinnedMesh>,
                 Changed<RenderLayers>,
+                Changed<NvfDrawVertexCount>,
             )>,
         >,
     >,
@@ -2069,6 +2104,7 @@ pub fn extract_meshes_for_gpu_building(
         mut removed_visibility_range_query,
         mut removed_skinned_mesh_query,
         mut removed_render_layers_query,
+        mut removed_draw_vertex_count_query,
     ): (
         Extract<RemovedComponents<PreviousGlobalTransform>>,
         Extract<RemovedComponents<Lightmap>>,
@@ -2083,6 +2119,7 @@ pub fn extract_meshes_for_gpu_building(
         Extract<RemovedComponents<VisibilityRange>>,
         Extract<RemovedComponents<SkinnedMesh>>,
         Extract<RemovedComponents<RenderLayers>>,
+        Extract<RemovedComponents<NvfDrawVertexCount>>,
     ),
     all_meshes_query: Extract<Query<GpuMeshExtractionQuery>>,
     mut removed_meshes_query: Extract<RemovedComponents<Mesh3d>>,
@@ -2123,7 +2160,8 @@ pub fn extract_meshes_for_gpu_building(
             .chain(removed_no_cpu_culling_query.read())
             .chain(removed_visibility_range_query.read())
             .chain(removed_skinned_mesh_query.read())
-            .chain(removed_render_layers_query.read()),
+            .chain(removed_render_layers_query.read())
+            .chain(removed_draw_vertex_count_query.read()),
     );
 
     // We have to skip the meshes in the potential reextraction set if we
@@ -2233,6 +2271,7 @@ fn extract_mesh_for_gpu_building(
         ),
         visibility_range,
         render_layers,
+        draw_vertex_count,
     ): <GpuMeshExtractionQuery as QueryData>::Item<'_, '_>,
     render_visibility_ranges: &RenderVisibilityRanges,
     render_mesh_instances: &RenderMeshInstancesGpu,
@@ -2266,6 +2305,7 @@ fn extract_mesh_for_gpu_building(
         previous_transform,
         mesh,
         tag,
+        draw_vertex_count,
         not_shadow_caster,
         no_automatic_batching,
         no_cpu_culling,
@@ -5215,7 +5255,11 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 
             RenderMeshBufferInfo::NonIndexed => match item.extra_index() {
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
-                    pass.draw(vertex_buffer_slice.range, batch_range.clone());
+                    let range = match mesh_instances.draw_vertex_count(item.main_entity()) {
+                        Some(count) => 0..count,
+                        None => vertex_buffer_slice.range,
+                    };
+                    pass.draw(range, batch_range.clone());
                 }
                 PhaseItemExtraIndex::IndirectParametersIndex {
                     range: indirect_parameters_range,

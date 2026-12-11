@@ -448,7 +448,7 @@ pub struct WaterCtx<'w> {
     cache: ResMut<'w, WaterCache>,
     reflection: Option<Res<'w, Reflection>>,
     ripples: Option<Res<'w, Ripples>>,
-    buffers: ResMut<'w, Assets<ShaderBuffer>>,
+    pub buffers: ResMut<'w, Assets<ShaderBuffer>>,
 }
 
 impl WaterCtx<'_> {
