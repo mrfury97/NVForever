@@ -15,6 +15,9 @@ use crate::shader_overlay::ShaderOverlayState;
 
 /// Default settle frames after each toggle before measuring (lets temporal buffers & GPU settle).
 pub const DEFAULT_SETTLE_FRAMES: u32 = 18;
+/// Minimum real seconds to settle after each toggle so Bevy's 0.5 s `DiagnosticsStore` GPU
+/// window flushes all samples from the previous phase before measuring.
+pub const DEFAULT_SETTLE_SECS: f64 = 0.55;
 /// Default measured frames per baseline / effect phase.
 pub const DEFAULT_MEASURE_FRAMES: u32 = 45;
 
@@ -272,6 +275,8 @@ pub struct SweepRunner {
     /// `0` = baseline, `1..=items.len()` = item `phase - 1` toggled OFF.
     phase: usize,
     settle_left: u32,
+    settle_elapsed_ms: f64,
+    min_settle_ms: f64,
     measure_left: u32,
     settle_frames: u32,
     measure_frames: u32,
@@ -344,10 +349,12 @@ impl SweepRunner {
             .filter(|n| (5..=240).contains(n));
         self.measure_frames = env_frames.unwrap_or(DEFAULT_MEASURE_FRAMES);
         self.settle_frames = if env_frames.is_some() { 6 } else { DEFAULT_SETTLE_FRAMES };
+        self.min_settle_ms = if env_frames.is_some() { 0.0 } else { DEFAULT_SETTLE_SECS * 1000.0 };
 
         self.active = true;
         self.phase = 0;
         self.settle_left = self.settle_frames;
+        self.settle_elapsed_ms = 0.0;
         self.measure_left = self.measure_frames;
         Ok(self.items.len())
     }
@@ -375,8 +382,9 @@ impl SweepRunner {
         if !self.active {
             return None;
         }
-        if self.settle_left > 0 {
-            self.settle_left -= 1;
+        if self.settle_left > 0 || self.settle_elapsed_ms < self.min_settle_ms {
+            self.settle_left = self.settle_left.saturating_sub(1);
+            self.settle_elapsed_ms += frame_ms.max(0.0);
             return None;
         }
         self.accum.push(frame_ms, gpu_ms, main_ms, render_ms);
@@ -406,6 +414,7 @@ impl SweepRunner {
             self.active_restore = Some((next, saved));
         }
         self.settle_left = self.settle_frames;
+        self.settle_elapsed_ms = 0.0;
         self.measure_left = self.measure_frames;
         None
     }
@@ -692,8 +701,10 @@ mod tests {
             let n = runner.start(&mut w, false).expect("at least 2 active targets");
             assert!(n >= 3);
             runner.settle_frames = 1;
+            runner.min_settle_ms = 0.0;
             runner.measure_frames = 2;
             runner.settle_left = 1;
+            runner.settle_elapsed_ms = 0.0;
             runner.measure_left = 2;
         }
         let mut done = None;
@@ -718,5 +729,37 @@ mod tests {
         assert!(g.bloom);
         assert!(!g.ssgi);
         assert_eq!(ls.choice, 2);
+    }
+
+    #[test]
+    fn sweep_waits_for_settle_duration_before_measuring() {
+        let mut g = Graphics::preset(crate::graphics::Preset::Enhanced);
+        g.bloom = true;
+        let mut runner = SweepRunner::default();
+        {
+            let mut w = SweepWorld {
+                graphics: Some(&mut g),
+                overlay: None,
+                light_shadows: None,
+                grass_config: None,
+            };
+            runner.start(&mut w, false).unwrap();
+            runner.settle_frames = 2;
+            runner.settle_left = 2;
+            runner.min_settle_ms = 550.0;
+            runner.measure_frames = 2;
+            runner.measure_left = 2;
+        }
+        // 50 frames at 10 ms = 500 ms < 550 ms: must still be settling (zero measured frames).
+        for _ in 0..50 {
+            let mut w = SweepWorld {
+                graphics: Some(&mut g),
+                overlay: None,
+                light_shadows: None,
+                grass_config: None,
+            };
+            assert!(runner.tick(&mut w, 10.0, Some(3.0), Some(4.0), Some(2.0), "C", "V").is_none());
+        }
+        assert_eq!(runner.accum.hist.count(), 0, "still settling until min_settle_ms elapsed");
     }
 }

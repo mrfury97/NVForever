@@ -147,15 +147,29 @@ pub fn flush(timeout: Duration) {
     if !STARTED.load(Ordering::Acquire) {
         return;
     }
+    let deadline = std::time::Instant::now() + timeout;
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-    {
-        let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(h) = guard.as_ref() else { return };
-        if h.tx.try_send(WriterMsg::Flush(done_tx)).is_err() {
-            return;
+    let mut msg = Some(WriterMsg::Flush(done_tx));
+    loop {
+        let res = {
+            let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(h) = guard.as_ref() else { return };
+            h.tx.try_send(msg.take().expect("flush msg"))
+        };
+        match res {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Full(m)) => {
+                msg = Some(m);
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return,
         }
     }
-    let _ = done_rx.recv_timeout(timeout);
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    let _ = done_rx.recv_timeout(rem);
 }
 
 /// Writes `text` to `path` via a sibling `.tmp` file + rename so readers never see a partial file.

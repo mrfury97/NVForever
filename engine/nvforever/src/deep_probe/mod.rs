@@ -149,9 +149,13 @@ struct SecBucket {
     frames: u64,
     frame_ms_sum: f64,
     frame_ms_max: f64,
+    frame_times: Vec<f32>,
     main_sum: f64,
+    main_n: u64,
     render_sum: f64,
+    render_n: u64,
     wait_sum: f64,
+    wait_n: u64,
     gpu_sum: f64,
     gpu_n: u64,
     script_sum: f64,
@@ -244,6 +248,7 @@ struct CaptureSession {
 pub enum ProbeAction {
     StartTimed(u32),
     StartLive,
+    SetLiveWindow(LiveWindow),
     StopCapture,
     StartSweep,
     StopSweep,
@@ -288,7 +293,7 @@ impl Default for DeepProbeState {
             live_window: LiveWindow::Sec10,
             live_hud_enabled: true,
             sweep_sort_by_gpu: false,
-            status_line: "Idle — F9 toggle window | Shift+F9 toggle Live Mode | Esc close".into(),
+            status_line: "Idle - F9 toggle window | Shift+F9 toggle Live Mode | Esc close".into(),
             copied_notice: None,
             summary: ProbeSummary::default(),
             live_view: LiveView::default(),
@@ -315,6 +320,12 @@ impl DeepProbeState {
 
     pub fn is_sweeping(&self) -> bool {
         self.sweep.active
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_live_for_test(&mut self) {
+        self.capture.active = true;
+        self.capture.live = true;
     }
 
     pub fn progress_label(&self) -> String {
@@ -378,6 +389,7 @@ impl Plugin for DeepProbePlugin {
                     drive_env_automation,
                     process_actions_and_tick,
                     ui::update_probe_ui,
+                    sync_overlay_capture_after_ui,
                     flush_on_exit,
                 )
                     .chain(),
@@ -397,7 +409,11 @@ fn handle_hotkeys(
     mut capture: Option<ResMut<OverlayCapture>>,
 ) {
     state.closed_this_frame = false;
-    if kb_capture.as_deref().is_some_and(|k| k.0) {
+    if kb_capture.as_deref().is_some_and(|k| k.0)
+        || shader_open
+            .as_deref()
+            .is_some_and(|s| s.open && (s.search_focused || s.export_name_focused))
+    {
         return;
     }
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -428,6 +444,24 @@ fn handle_hotkeys(
         state.ui_rev = state.ui_rev.wrapping_add(1);
     }
 
+    let want_probe_hold = state.open || state.closed_this_frame;
+    probe_open.set_if_neq(DeepProbeOpen(want_probe_hold));
+    if let Some(ref mut cap) = capture {
+        let shader_holds = shader_open
+            .as_deref()
+            .is_some_and(|s| s.open || s.closed_this_frame);
+        cap.set_if_neq(OverlayCapture(want_probe_hold || shader_holds));
+    }
+}
+
+/// Keeps `DeepProbeOpen` and `OverlayCapture` synchronized on the exact same frame when the
+/// user clicks the `X` close button or an auto-close capture finishes inside `Update`.
+fn sync_overlay_capture_after_ui(
+    state: Res<DeepProbeState>,
+    shader_open: Option<Res<ShaderOverlayState>>,
+    mut probe_open: ResMut<DeepProbeOpen>,
+    mut capture: Option<ResMut<OverlayCapture>>,
+) {
     let want_probe_hold = state.open || state.closed_this_frame;
     probe_open.set_if_neq(DeepProbeOpen(want_probe_hold));
     if let Some(ref mut cap) = capture {
@@ -496,12 +530,14 @@ fn process_actions_and_tick(
         Option<Res<UpscaleDrawn>>,
         Option<Res<MsaaSetting>>,
         Option<Res<PhysState>>,
+        Option<Res<nvf_play::phys_rate::PhysRate>>,
         Option<Res<PlayWorld>>,
         Option<Res<Location>>,
         Option<Res<crate::frame_gen::GeneratedFrames>>,
         Option<Res<Assets<Mesh>>>,
         Option<Res<Assets<Image>>>,
         Query<&Window, With<PrimaryWindow>>,
+        Query<&GlobalTransform, crate::fly::WorldCamera>,
     ),
     census_q: (
         LoadedCounts,
@@ -511,7 +547,7 @@ fn process_actions_and_tick(
         Query<&PointLight>,
         Query<&SpotLight>,
         Query<&DirectionalLight>,
-        Query<(), With<ActorRig>>,
+        Query<&GlobalTransform, With<ActorRig>>,
     ),
 ) {
     let tick_start = Instant::now();
@@ -551,9 +587,14 @@ fn process_actions_and_tick(
                 state.active_tab = ProbeTab::Live;
                 state.ui_rev = state.ui_rev.wrapping_add(1);
             }
+            ProbeAction::SetLiveWindow(w) => {
+                state.live_window = w;
+                state.live_view = build_live_view(&state.capture, w);
+                state.ui_rev = state.ui_rev.wrapping_add(1);
+            }
             ProbeAction::StopCapture => {
                 if state.capture.active {
-                    let loc = describe_location(telemetry_res.8.as_deref(), telemetry_res.9.as_deref());
+                    let loc = describe_location(telemetry_res.9.as_deref(), telemetry_res.10.as_deref());
                     let rt = describe_runtime(sweep_res.0.as_deref(), telemetry_res.4.as_deref(), telemetry_res.6.as_deref());
                     finish_capture(&mut state, &loc, &rt, true);
                     state.ui_rev = state.ui_rev.wrapping_add(1);
@@ -561,7 +602,7 @@ fn process_actions_and_tick(
             }
             ProbeAction::StartSweep => {
                 if state.capture.active {
-                    let loc = describe_location(telemetry_res.8.as_deref(), telemetry_res.9.as_deref());
+                    let loc = describe_location(telemetry_res.9.as_deref(), telemetry_res.10.as_deref());
                     let rt = describe_runtime(sweep_res.0.as_deref(), telemetry_res.4.as_deref(), telemetry_res.6.as_deref());
                     finish_capture(&mut state, &loc, &rt, true);
                 }
@@ -598,7 +639,7 @@ fn process_actions_and_tick(
                         grass_config: sweep_res.3.as_deref_mut(),
                     };
                     state.sweep.cancel(&mut sw);
-                    state.status_line = "Effect Sweep canceled — all effects restored cleanly.".into();
+                    state.status_line = "Effect Sweep canceled - all effects restored cleanly.".into();
                     state.ui_rev = state.ui_rev.wrapping_add(1);
                 }
             }
@@ -658,7 +699,7 @@ fn process_actions_and_tick(
     // 3. Advance Effect Impact Sweep if running.
     if state.sweep.active {
         if !is_loading {
-            let loc = describe_location(telemetry_res.8.as_deref(), telemetry_res.9.as_deref());
+            let loc = describe_location(telemetry_res.9.as_deref(), telemetry_res.10.as_deref());
             let rt = describe_runtime(sweep_res.0.as_deref(), telemetry_res.4.as_deref(), telemetry_res.6.as_deref());
             let mut sw = SweepWorld {
                 graphics: sweep_res.0.as_deref_mut(),
@@ -707,8 +748,8 @@ fn process_actions_and_tick(
     // 1-frame Scene Census on the first non-loading frame of the capture.
     if !cap.census_done && !is_loading {
         cap.census = collect_scene_census(
-            telemetry_res.8.as_deref(),
             telemetry_res.9.as_deref(),
+            telemetry_res.10.as_deref(),
             &census_q,
         );
         cap.forever = collect_forever_telemetry(&sweep_res, &telemetry_res, &census_q.7);
@@ -872,9 +913,21 @@ fn process_actions_and_tick(
             if dt_ms > cap.cur_bucket.frame_ms_max {
                 cap.cur_bucket.frame_ms_max = dt_ms;
             }
-            cap.cur_bucket.main_sum += cur_main as f64;
-            cap.cur_bucket.render_sum += cur_render as f64;
-            cap.cur_bucket.wait_sum += cur_wait as f64;
+            if cap.cur_bucket.frame_times.len() < 1024 {
+                cap.cur_bucket.frame_times.push(dt_ms as f32);
+            }
+            if let Some(m) = snap.and_then(|p| p.main_ms).filter(|v| v.is_finite()) {
+                cap.cur_bucket.main_sum += m as f64;
+                cap.cur_bucket.main_n += 1;
+            }
+            if let Some(r) = snap.and_then(|p| p.render_ms).filter(|v| v.is_finite()) {
+                cap.cur_bucket.render_sum += r as f64;
+                cap.cur_bucket.render_n += 1;
+            }
+            if let Some(w) = snap.and_then(|p| p.wait_ms).filter(|v| v.is_finite()) {
+                cap.cur_bucket.wait_sum += w as f64;
+                cap.cur_bucket.wait_n += 1;
+            }
             if cur_gpu > 0.0 {
                 cap.cur_bucket.gpu_sum += cur_gpu as f64;
                 cap.cur_bucket.gpu_n += 1;
@@ -894,7 +947,7 @@ fn process_actions_and_tick(
             cap.sec_started = Some(Instant::now());
             cap.forever = collect_forever_telemetry(&sweep_res, &telemetry_res, &census_q.7);
 
-            let loc = describe_location(telemetry_res.8.as_deref(), telemetry_res.9.as_deref());
+            let loc = describe_location(telemetry_res.9.as_deref(), telemetry_res.10.as_deref());
             let rt = describe_runtime(sweep_res.0.as_deref(), telemetry_res.4.as_deref(), telemetry_res.6.as_deref());
             let win = state.live_window;
             state.live_view = build_live_view(&state.capture, win);
@@ -920,7 +973,7 @@ fn process_actions_and_tick(
     let elapsed = cap.started_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
     if elapsed >= cap.duration_target_sec {
         cap.forever = collect_forever_telemetry(&sweep_res, &telemetry_res, &census_q.7);
-        let loc = describe_location(telemetry_res.8.as_deref(), telemetry_res.9.as_deref());
+        let loc = describe_location(telemetry_res.9.as_deref(), telemetry_res.10.as_deref());
         let rt = describe_runtime(sweep_res.0.as_deref(), telemetry_res.4.as_deref(), telemetry_res.6.as_deref());
         finish_capture(&mut state, &loc, &rt, true);
         state.ui_rev = state.ui_rev.wrapping_add(1);
@@ -968,7 +1021,7 @@ fn start_capture(state: &mut DeepProbeState, live: bool, duration_sec: f64, reop
         ..Default::default()
     };
     state.status_line = if live {
-        "Live Mode active — Shift+F9 to stop".into()
+        "Live Mode active - Shift+F9 to stop".into()
     } else {
         format!("Timed probe started ({duration_sec:.0}s)...")
     };
@@ -1222,9 +1275,13 @@ fn build_live_view(cap: &CaptureSession, win: LiveWindow) -> LiveView {
     let mut frames = 0u64;
     let mut ms_sum = 0.0;
     let mut max_ms = 0.0f64;
+    let mut win_times: Vec<f32> = Vec::new();
     let mut main_sum = 0.0;
+    let mut main_n = 0u64;
     let mut render_sum = 0.0;
+    let mut render_n = 0u64;
     let mut wait_sum = 0.0;
+    let mut wait_n = 0u64;
     let mut gpu_sum = 0.0;
     let mut gpu_n = 0u64;
     let mut script_sum = 0.0;
@@ -1239,9 +1296,13 @@ fn build_live_view(cap: &CaptureSession, win: LiveWindow) -> LiveView {
         if b.frame_ms_max > max_ms {
             max_ms = b.frame_ms_max;
         }
+        win_times.extend_from_slice(&b.frame_times);
         main_sum += b.main_sum;
+        main_n += b.main_n;
         render_sum += b.render_sum;
+        render_n += b.render_n;
         wait_sum += b.wait_sum;
+        wait_n += b.wait_n;
         gpu_sum += b.gpu_sum;
         gpu_n += b.gpu_n;
         script_sum += b.script_sum;
@@ -1261,10 +1322,21 @@ fn build_live_view(cap: &CaptureSession, win: LiveWindow) -> LiveView {
 
     let f = frames.max(1) as f64;
     let avg_ms = ms_sum / f;
-    let main_ms = main_sum / f;
-    let render_ms = render_sum / f;
-    let wait_ms = wait_sum / f;
+    let main_ms = if main_n > 0 { main_sum / main_n as f64 } else { 0.0 };
+    let render_ms = if render_n > 0 { render_sum / render_n as f64 } else { 0.0 };
+    let wait_ms = if wait_n > 0 { wait_sum / wait_n as f64 } else { 0.0 };
     let gpu_ms = if gpu_n > 0 { gpu_sum / gpu_n as f64 } else { 0.0 };
+
+    let (p50_ms, low_1pct_ms) = if win_times.is_empty() {
+        (0.0, 0.0)
+    } else {
+        win_times.sort_by(|a, b| a.total_cmp(b));
+        let n = win_times.len();
+        let p50 = win_times[n / 2] as f64;
+        let worst_n = ((n as f64) * 0.01).ceil().max(1.0) as usize;
+        let low1 = win_times[n - worst_n..].iter().map(|&v| v as f64).sum::<f64>() / worst_n as f64;
+        (p50, low1)
+    };
 
     let mut top_stages: Vec<(String, f64)> = spans.into_iter().map(|(k, ms)| (k, ms / f)).collect();
     top_stages.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1288,8 +1360,8 @@ fn build_live_view(cap: &CaptureSession, win: LiveWindow) -> LiveView {
         frames,
         avg_ms,
         fps: if avg_ms > 0.001 { 1000.0 / avg_ms } else { 0.0 },
-        p50_ms: cap.hist.percentile(0.50),
-        low_1pct_ms: cap.hist.worst_mean(0.01),
+        p50_ms,
+        low_1pct_ms,
         max_ms,
         main_ms,
         render_ms,
@@ -1355,17 +1427,12 @@ fn collect_scene_census(
         Query<&PointLight>,
         Query<&SpotLight>,
         Query<&DirectionalLight>,
-        Query<(), With<ActorRig>>,
+        Query<&GlobalTransform, With<ActorRig>>,
     ),
 ) -> SceneCensus {
     let loaded = census_q.0.read();
     let (opaque_bins, alpha_mask_bins, shadow_bins, transparent_items) = crate::profile::phase_bin_snapshot();
 
-    // Build parent -> RefVisual lookup so every child Mesh3d maps back to its owning ESP/ESM plugin.
-    let mut ref_owners: HashMap<Entity, (u32, String)> = HashMap::new();
-    for (rv, _, name) in census_q.1.iter() {
-        let _ = (rv, name);
-    }
     // Walk up ChildOf links from Mesh3d entities (bounded depth <= 8).
     let mut by_mod: HashMap<String, (u32, u32, u32, u32)> = HashMap::new();
     let mut mesh_names: HashMap<(String, String), (u32, bool)> = HashMap::new();
@@ -1421,7 +1488,6 @@ fn collect_scene_census(
         }
         let mrow = mesh_names.entry((mod_name, label)).or_insert((0, is_skinned));
         mrow.0 += 1;
-        let _ = &mut ref_owners;
     }
 
     let mut by_mod_rows: Vec<DrawModRow> = by_mod
@@ -1507,14 +1573,16 @@ fn collect_forever_telemetry(
         Option<Res<UpscaleDrawn>>,
         Option<Res<MsaaSetting>>,
         Option<Res<PhysState>>,
+        Option<Res<nvf_play::phys_rate::PhysRate>>,
         Option<Res<PlayWorld>>,
         Option<Res<Location>>,
         Option<Res<crate::frame_gen::GeneratedFrames>>,
         Option<Res<Assets<Mesh>>>,
         Option<Res<Assets<Image>>>,
         Query<&Window, With<PrimaryWindow>>,
+        Query<&GlobalTransform, crate::fly::WorldCamera>,
     ),
-    actors: &Query<(), With<ActorRig>>,
+    actors: &Query<&GlobalTransform, With<ActorRig>>,
 ) -> ForeverTelemetry {
     let (vram_used_mb, vram_budget_mb, vram_pressed, ram_share_pct) = t
         .0
@@ -1562,7 +1630,7 @@ fn collect_forever_telemetry(
         None => (None, None),
     };
     let output_res = drawn_out.or_else(|| {
-        t.13.single().ok().map(|w| {
+        t.14.single().ok().map(|w| {
             let p = w.physical_size();
             (p.x, p.y)
         })
@@ -1583,7 +1651,23 @@ fn collect_forever_telemetry(
                 st.colliders.values().sum(),
             )
         });
-    let actor_count = actors.iter().count();
+    let physics_rate_hz = t.8.as_deref().map_or(60, |r| if r.hz > 0 { r.hz } else { r.wanted.max(60) });
+    let cam_pos = t.15.iter().next().map(|c| c.translation());
+    let mut actor_count = 0usize;
+    let mut actor_lod_near = 0u32;
+    let mut actor_lod_mid = 0u32;
+    let mut actor_lod_far = 0u32;
+    for gt in actors.iter() {
+        actor_count += 1;
+        let dist = cam_pos.map_or(0.0, |cp| cp.distance(gt.translation()));
+        if dist <= 1200.0 {
+            actor_lod_near += 1;
+        } else if dist <= 2800.0 {
+            actor_lod_mid += 1;
+        } else {
+            actor_lod_far += 1;
+        }
+    }
     let (pipelines_ready, pipelines_waiting) = crate::profile::pipeline_snapshot();
 
     let mut active_feats = Vec::new();
@@ -1610,8 +1694,8 @@ fn collect_forever_telemetry(
         vram_pressed,
         ram_used_mb: process_ram_mb(),
         ram_share_pct,
-        loaded_mesh_assets: t.11.as_deref().map_or(0, |a| a.len()),
-        loaded_image_assets: t.12.as_deref().map_or(0, |a| a.len()),
+        loaded_mesh_assets: t.12.as_deref().map_or(0, |a| a.len()),
+        loaded_image_assets: t.13.as_deref().map_or(0, |a| a.len()),
         est_grass_gpu_mb,
         grass_enabled: sweep_res.3.as_deref().is_some_and(|g| g.enabled),
         grass_lod_enabled,
@@ -1633,17 +1717,17 @@ fn collect_forever_telemetry(
         internal_res,
         output_res,
         frame_gen_active: t
-            .10
+            .11
             .as_deref()
             .is_some_and(|g| g.0.load(std::sync::atomic::Ordering::Relaxed) > 0),
         anti_aliasing_desc,
-        physics_rate_hz: 60,
+        physics_rate_hz,
         phys_active_bodies,
         phys_colliders,
         actor_count,
-        actor_lod_near: actor_count as u32,
-        actor_lod_mid: 0,
-        actor_lod_far: 0,
+        actor_lod_near,
+        actor_lod_mid,
+        actor_lod_far,
         pipelines_ready,
         pipelines_waiting,
         active_features_summary: active_feats.join(", "),
@@ -1758,5 +1842,78 @@ mod tests {
         assert_eq!(ProbeTab::from_name("sweep"), Some(ProbeTab::Sweep));
         assert_eq!(ProbeTab::from_name("forever"), Some(ProbeTab::Forever));
         assert_eq!(ProbeTab::from_name("scripts"), Some(ProbeTab::ScriptsMods));
+    }
+
+    #[test]
+    fn live_window_quantiles_match_rolling_bucket_not_stale_session_spike() {
+        let mut cap = CaptureSession {
+            active: true,
+            live: true,
+            ..Default::default()
+        };
+        // Earlier session had a huge 80 ms spike, but the newest 1 s bucket is clean 8 ms frames.
+        cap.hist.push(80.0);
+        for _ in 0..50 {
+            cap.hist.push(8.0);
+        }
+        let mut b = SecBucket::default();
+        for _ in 0..60 {
+            b.frames += 1;
+            b.frame_ms_sum += 8.0;
+            b.frame_ms_max = 8.5;
+            b.frame_times.push(8.0);
+            b.main_sum += 4.0;
+            b.main_n += 1;
+        }
+        cap.buckets.push_back(b);
+
+        let lv_1s = build_live_view(&cap, LiveWindow::Sec1);
+        assert!(lv_1s.low_1pct_ms <= lv_1s.max_ms, "1% low ({}) must never exceed window max ({})", lv_1s.low_1pct_ms, lv_1s.max_ms);
+        assert!((lv_1s.p50_ms - 8.0).abs() < 0.01);
+        assert!((lv_1s.main_ms - 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn deep_probe_plugin_systems_run_without_ecs_conflicts() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<OverlayCapture>()
+            .init_resource::<DeepProbeProfilerDemand>()
+            .init_resource::<ProfilerSnapshot>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .add_message::<bevy::input::mouse::MouseWheel>()
+            .add_message::<AppExit>()
+            .add_plugins(DeepProbePlugin);
+
+        // Open window, cycle every tab, toggle Live Mode, switch LiveWindow, stop, close.
+        app.world_mut().resource_mut::<DeepProbeState>().open = true;
+        app.update();
+        assert!(app.world().resource::<DeepProbeOpen>().0);
+        assert!(app.world().resource::<OverlayCapture>().0);
+
+        for &tab in ProbeTab::ALL {
+            {
+                let mut st = app.world_mut().resource_mut::<DeepProbeState>();
+                st.active_tab = tab;
+                st.ui_rev = st.ui_rev.wrapping_add(1);
+            }
+            app.update();
+        }
+
+        // Start Live, switch window, then stop cleanly.
+        app.world_mut().resource_mut::<DeepProbeState>().pending_actions.push(ProbeAction::StartLive);
+        app.update();
+        assert!(app.world().resource::<DeepProbeState>().is_live());
+        app.world_mut()
+            .resource_mut::<DeepProbeState>()
+            .pending_actions
+            .push(ProbeAction::SetLiveWindow(LiveWindow::Sec1));
+        app.update();
+        assert_eq!(app.world().resource::<DeepProbeState>().live_view.window_label, "1 s");
+        app.world_mut().resource_mut::<DeepProbeState>().pending_actions.push(ProbeAction::StopCapture);
+        app.update();
+        assert!(!app.world().resource::<DeepProbeState>().is_capturing());
     }
 }

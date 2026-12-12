@@ -117,8 +117,11 @@ pub fn drain_frame() -> Vec<ScriptFrameSample> {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn nested_guards_split_self_and_inclusive_time() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_active(true);
         let _ = drain_frame();
         let outer_k: Arc<str> = Arc::from("FalloutNV.esm|OuterQuest");
@@ -139,5 +142,14 @@ mod tests {
         assert_eq!(inner.calls, 1);
         assert!(outer.incl_ns >= outer.self_ns + inner.incl_ns.saturating_sub(50_000));
         assert!(inner.self_ns > 0);
+    }
+
+    #[test]
+    fn inactive_probe_records_nothing() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_active(false);
+        let k: Arc<str> = Arc::from("FalloutNV.esm|IdleScript");
+        assert!(ScriptGuard::enter(0x0002_0002, &k).is_none());
+        assert!(drain_frame().is_empty());
     }
 }

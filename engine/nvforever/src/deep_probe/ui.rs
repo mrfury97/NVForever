@@ -31,6 +31,7 @@ pub(super) struct ProbeScrollBody;
 #[derive(Component, Clone, Copy, Debug)]
 pub(super) enum ProbeBtn {
     StartTimed,
+    StopTimed,
     Duration(u32),
     ToggleAutoClose,
     StartOrStopLive,
@@ -96,6 +97,9 @@ pub(super) fn update_probe_ui(
                 let secs = state.duration_secs;
                 state.pending_actions.push(ProbeAction::StartTimed(secs));
             }
+            ProbeBtn::StopTimed => {
+                state.pending_actions.push(ProbeAction::StopCapture);
+            }
             ProbeBtn::Duration(secs) => {
                 state.duration_secs = secs;
                 state.ui_rev = state.ui_rev.wrapping_add(1);
@@ -112,8 +116,7 @@ pub(super) fn update_probe_ui(
                 }
             }
             ProbeBtn::LiveWin(w) => {
-                state.live_window = w;
-                state.ui_rev = state.ui_rev.wrapping_add(1);
+                state.pending_actions.push(ProbeAction::SetLiveWindow(w));
             }
             ProbeBtn::ToggleLiveHud => {
                 state.live_hud_enabled = !state.live_hud_enabled;
@@ -167,8 +170,7 @@ pub(super) fn update_probe_ui(
         }
     }
 
-    let want_hud = !state.open
-        && ((state.is_live() && state.live_hud_enabled) || state.is_capturing() || state.is_sweeping());
+    let want_hud = should_show_live_hud(&state);
     let need_rebuild = cache.window_open != state.open
         || cache.hud_visible != want_hud
         || cache.last_rev != state.ui_rev;
@@ -310,7 +312,7 @@ fn spawn_probe_window(
             ))
             .with_children(|bar| {
                 if state.is_capturing() && !state.is_live() {
-                    spawn_btn(bar, "Stop Probe", ProbeBtn::StartOrStopLive, BG_BTN_STOP, TXT_MAIN, fs_sm, 10.0 * scale, font);
+                    spawn_btn(bar, "Stop Probe", ProbeBtn::StopTimed, BG_BTN_STOP, TXT_MAIN, fs_sm, 10.0 * scale, font);
                 } else {
                     spawn_btn(bar, "Start Probe", ProbeBtn::StartTimed, BG_BTN_ACTIVE, TXT_MAIN, fs_sm, 10.0 * scale, font);
                 }
@@ -448,13 +450,13 @@ fn spawn_live_hud(
         ))
         .with_children(|hud| {
             if state.is_sweeping() {
-                hud.spawn(txt("PERF PROBE — EFFECT SWEEP", fs, TXT_CYAN, font));
+                hud.spawn(txt("PERF PROBE - EFFECT SWEEP", fs, TXT_CYAN, font));
                 hud.spawn(txt(state.progress_label(), fs_sm, TXT_MAIN, font));
                 hud.spawn(txt("Keep camera still; F9 to view/cancel", fs_sm, TXT_MUTED, font));
                 return;
             }
             if state.is_capturing() && !state.is_live() {
-                hud.spawn(txt("PERF PROBE — TIMED CAPTURE", fs, TXT_ACCENT, font));
+                hud.spawn(txt("PERF PROBE - TIMED CAPTURE", fs, TXT_ACCENT, font));
                 hud.spawn(txt(state.progress_label(), fs_sm, TXT_MAIN, font));
                 return;
             }
@@ -979,7 +981,7 @@ fn render_forever_tab(body: &mut ChildSpawnerCommands, f: &super::stats::Forever
             ("Upscaler / Resolution", format!("{} | {}", f.upscaler_desc, res), TXT_MAIN),
             ("AA & Frame Generation", format!("{} | Frame Gen: {}", f.anti_aliasing_desc, if f.frame_gen_active { "ON" } else { "OFF" }), TXT_CYAN),
             ("Physics (Rapier3D)", format!("Rate {} Hz | {} bodies | {} colliders", f.physics_rate_hz, f.phys_active_bodies, f.phys_colliders), TXT_MAIN),
-            ("Active Actors", format!("{} loaded actors", f.actor_count), TXT_MAIN),
+            ("Active Actors", format!("{} loaded actors (LOD near/mid/far: {} / {} / {})", f.actor_count, f.actor_lod_near, f.actor_lod_mid, f.actor_lod_far), TXT_MAIN),
             ("Active Feature Flags", f.active_features_summary.clone(), TXT_ACCENT),
         ],
         fs_sm,
@@ -1104,4 +1106,39 @@ fn render_full_report_tab(body: &mut ChildSpawnerCommands, s: &ProbeSummary, fs_
         return;
     }
     body.spawn(txt(s.report_text.clone(), fs_sm * 0.92, TXT_MAIN, font));
+}
+
+pub(super) fn should_show_live_hud(state: &DeepProbeState) -> bool {
+    if state.open {
+        return false;
+    }
+    if state.is_sweeping() {
+        return true;
+    }
+    if state.is_live() {
+        return state.live_hud_enabled;
+    }
+    state.is_capturing()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn want_hud_respects_live_hud_toggle() {
+        let mut st = DeepProbeState::default();
+        assert!(!should_show_live_hud(&st));
+
+        // Live mode with Live HUD enabled -> shown when window closed, hidden when open.
+        st.start_live_for_test();
+        st.open = false;
+        st.live_hud_enabled = true;
+        assert!(should_show_live_hud(&st));
+        st.live_hud_enabled = false;
+        assert!(!should_show_live_hud(&st), "unchecking Live HUD must hide HUD during Live Mode");
+        st.live_hud_enabled = true;
+        st.open = true;
+        assert!(!should_show_live_hud(&st), "HUD hidden while F9 window is open");
+    }
 }
