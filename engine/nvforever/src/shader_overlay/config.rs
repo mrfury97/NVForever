@@ -128,6 +128,7 @@ pub const GRASS_DENSITY_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
 pub const GRASS_MIN_SIZE_RANGE: (f32, f32) = (25.0, 160.0);
 pub const GRASS_WIND_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
 pub const GRASS_DIST_SCALE_RANGE: (f32, f32) = (0.25, 2.5);
+pub const GRASS_LOD_DISTANCE_RANGE: (f32, f32) = (500.0, 10_000.0);
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
@@ -1527,6 +1528,8 @@ pub struct GrassConfigOverlay {
     pub fade_range_scale: f32,
     pub cast_shadows: bool,
     pub scrub_translucency: bool,
+    pub lod_enabled: bool,
+    pub lod_distance: f32,
 }
 
 impl Default for GrassConfigOverlay {
@@ -1545,6 +1548,8 @@ impl From<GrassTuning> for GrassConfigOverlay {
             fade_range_scale: t.fade_range_scale,
             cast_shadows: t.cast_shadows,
             scrub_translucency: t.scrub_translucency,
+            lod_enabled: t.lod_enabled,
+            lod_distance: t.lod_distance,
         }
     }
 }
@@ -1559,6 +1564,8 @@ impl From<GrassConfigOverlay> for GrassTuning {
             fade_range_scale: c.fade_range_scale,
             cast_shadows: c.cast_shadows,
             scrub_translucency: c.scrub_translucency,
+            lod_enabled: c.lod_enabled,
+            lod_distance: c.lod_distance,
         }
     }
 }
@@ -1571,6 +1578,7 @@ impl GrassConfigOverlay {
         self.wind_scale = sanitize_f32(self.wind_scale, d.wind_scale, GRASS_WIND_SCALE_RANGE);
         self.fade_start_scale = sanitize_f32(self.fade_start_scale, d.fade_start_scale, GRASS_DIST_SCALE_RANGE);
         self.fade_range_scale = sanitize_f32(self.fade_range_scale, d.fade_range_scale, GRASS_DIST_SCALE_RANGE);
+        self.lod_distance = sanitize_f32(self.lod_distance, d.lod_distance, GRASS_LOD_DISTANCE_RANGE);
     }
 }
 
@@ -1859,7 +1867,9 @@ impl ShaderConfig {
              fade_start_scale = {:.4}\n\
              fade_range_scale = {:.4}\n\
              cast_shadows = {}\n\
-             scrub_translucency = {}\n\n\
+             scrub_translucency = {}\n\
+             lod_enabled = {}\n\
+             lod_distance = {:.1}\n\n\
              [air_local]\n\
              enabled = {}\n\
              strength_scale = {:.4}\n\n\
@@ -1932,6 +1942,8 @@ impl ShaderConfig {
             c.grass.fade_range_scale,
             c.grass.cast_shadows,
             c.grass.scrub_translucency,
+            c.grass.lod_enabled,
+            c.grass.lod_distance,
             c.air_local.enabled,
             c.air_local.strength_scale,
             c.terrain.pom_self_shadow,
@@ -2449,6 +2461,8 @@ gamma = 0.92
         let loaded = ShaderConfig::from_toml(legacy).expect("legacy toml loads");
         assert!(loaded.grass.cast_shadows);
         assert!(loaded.grass.scrub_translucency);
+        assert!(loaded.grass.lod_enabled);
+        assert_eq!(loaded.grass.lod_distance, crate::grass::DEFAULT_GRASS_LOD_DISTANCE);
         assert!(loaded.clouds.physical_archetypes);
         assert!(loaded.clouds.cloud_ibl);
         assert_eq!(loaded.clouds.cirrus_scale, 1.0);
@@ -2466,6 +2480,8 @@ gamma = 0.92
         let mut cfg = ShaderConfig::default();
         cfg.grass.cast_shadows = false;
         cfg.grass.scrub_translucency = false;
+        cfg.grass.lod_enabled = false;
+        cfg.grass.lod_distance = 1650.0;
         cfg.clouds.physical_archetypes = false;
         cfg.clouds.cloud_ibl = false;
         cfg.clouds.cirrus_scale = 0.35;

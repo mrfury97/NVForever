@@ -1648,7 +1648,8 @@ where
     fn new(
         allow_copies_from_indirect_parameter_buffers: bool,
     ) -> MeshClassIndirectParametersBuffers<IP> {
-        let mut indirect_parameter_buffer_usages = BufferUsages::STORAGE | BufferUsages::INDIRECT;
+        let mut indirect_parameter_buffer_usages =
+            BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::VERTEX;
         if allow_copies_from_indirect_parameter_buffers {
             indirect_parameter_buffer_usages |= BufferUsages::COPY_SRC;
         }
@@ -1819,7 +1820,7 @@ where
             data_buffer: UninitBufferVec::new(BufferUsages::STORAGE),
             work_item_buffers: HashMap::default(),
             late_indexed_indirect_parameters_buffer: RawBufferVec::new(
-                BufferUsages::STORAGE | BufferUsages::INDIRECT,
+                BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::VERTEX,
             ),
             late_non_indexed_indirect_parameters_buffer: RawBufferVec::new(
                 BufferUsages::STORAGE | BufferUsages::INDIRECT,

@@ -933,6 +933,56 @@ pub struct RenderMeshInstanceGpu {
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NvfDrawVertexCount(pub u32);
 
+/// Drives a real indexed prototype [`Mesh`] via GPU-populated `DrawIndexedIndirectArgs` stored in
+/// [`NvfIndirectDrawBuffers`]. Slot `u32::MAX` skips drawing in that pass (e.g. LOD1 in shadows).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvfDrawIndexedIndirect {
+    pub camera_slot: u32,
+    pub shadow_slot: u32,
+}
+
+impl NvfDrawIndexedIndirect {
+    pub const NONE: u32 = u32::MAX;
+
+    #[inline]
+    pub fn pack(self) -> u32 {
+        let cam = if self.camera_slot == Self::NONE {
+            0
+        } else {
+            (self.camera_slot + 1) & 0xffff
+        };
+        let shd = if self.shadow_slot == Self::NONE {
+            0
+        } else {
+            (self.shadow_slot + 1) & 0xffff
+        };
+        cam | (shd << 16)
+    }
+
+    #[inline]
+    pub fn unpack(packed: u32) -> Option<(u32, u32)> {
+        if packed == 0 {
+            return None;
+        }
+        let cam_raw = packed & 0xffff;
+        let shd_raw = packed >> 16;
+        let cam = if cam_raw == 0 { Self::NONE } else { cam_raw - 1 };
+        let shd = if shd_raw == 0 { Self::NONE } else { shd_raw - 1 };
+        Some((cam, shd))
+    }
+}
+
+/// Render-world buffers backing [`NvfDrawIndexedIndirect`] draws (e.g. GPU-scattered grass).
+#[derive(Resource, Default)]
+pub struct NvfIndirectDrawBuffers {
+    /// Storage + indirect buffer of 20-byte `DrawIndexedIndirectArgs` entries.
+    pub args_buffer: Option<Buffer>,
+    /// Static `[0u32, 1u32, ..., N-1]` vertex buffer used as a zero-stride instance-index source
+    /// when a pass does not use Bevy GPU indirect parameters (`NoIndirectDrawing` / CPU path).
+    pub mesh_id_buffer: Option<Buffer>,
+    pub mesh_id_capacity: u32,
+}
+
 /// The thread-safe POD that's stored for each mesh, common to both the CPU and
 /// GPU preprocessing paths.
 ///
@@ -949,6 +999,7 @@ pub struct RenderMeshInstanceSharedFlat {
     tag: u32,
     current_uniform_index: u32,
     draw_vertex_count: u32,
+    draw_indirect_slots: u32,
     flags: RenderMeshInstanceFlags,
 }
 
@@ -968,6 +1019,7 @@ impl_atomic_pod!(
     ),
     field(tag: u32, tag, set_tag),
     field(draw_vertex_count: u32, draw_vertex_count, set_draw_vertex_count),
+    field(draw_indirect_slots: u32, draw_indirect_slots, set_draw_indirect_slots),
     field(flags: RenderMeshInstanceFlags, flags, set_flags),
 );
 
@@ -1208,6 +1260,7 @@ impl RenderMeshInstanceSharedFlat {
         mesh: &Mesh3d,
         tag: Option<&MeshTag>,
         draw_vertex_count: Option<&NvfDrawVertexCount>,
+        draw_indirect: Option<&NvfDrawIndexedIndirect>,
         not_shadow_caster: bool,
         no_automatic_batching: bool,
         no_cpu_culling: bool,
@@ -1217,6 +1270,7 @@ impl RenderMeshInstanceSharedFlat {
             mesh,
             tag,
             draw_vertex_count,
+            draw_indirect,
             default(),
             not_shadow_caster,
             no_automatic_batching,
@@ -1230,6 +1284,7 @@ impl RenderMeshInstanceSharedFlat {
         mesh: &Mesh3d,
         tag: Option<&MeshTag>,
         draw_vertex_count: Option<&NvfDrawVertexCount>,
+        draw_indirect: Option<&NvfDrawIndexedIndirect>,
         material_bindings_index: MaterialBindingId,
         not_shadow_caster: bool,
         no_automatic_batching: bool,
@@ -1239,6 +1294,7 @@ impl RenderMeshInstanceSharedFlat {
             mesh,
             tag,
             draw_vertex_count,
+            draw_indirect,
             material_bindings_index,
             not_shadow_caster,
             no_automatic_batching,
@@ -1251,6 +1307,7 @@ impl RenderMeshInstanceSharedFlat {
         mesh: &Mesh3d,
         tag: Option<&MeshTag>,
         draw_vertex_count: Option<&NvfDrawVertexCount>,
+        draw_indirect: Option<&NvfDrawIndexedIndirect>,
         material_bindings_index: MaterialBindingId,
         not_shadow_caster: bool,
         no_automatic_batching: bool,
@@ -1273,6 +1330,7 @@ impl RenderMeshInstanceSharedFlat {
             material_bindings_index,
             tag: tag.map_or(0, |i| **i),
             draw_vertex_count: draw_vertex_count.map_or(0, |c| c.0),
+            draw_indirect_slots: draw_indirect.map_or(0, |d| d.pack()),
             flags: mesh_instance_flags,
             // Filled in later.
             lightmap_slab_index: LightmapSlabIndexFlat::default(),
@@ -1336,6 +1394,20 @@ impl RenderMeshInstances {
             }
         }?;
         (count > 0).then_some(count)
+    }
+
+    /// Returns `(camera_slot, shadow_slot)` if `entity` uses GPU-driven `NvfDrawIndexedIndirect`.
+    #[inline]
+    pub fn draw_indexed_indirect(&self, entity: MainEntity) -> Option<(u32, u32)> {
+        let packed = match *self {
+            RenderMeshInstances::CpuBuilding(ref instances) => {
+                instances.get(&entity).map(|i| i.draw_indirect_slots())
+            }
+            RenderMeshInstances::GpuBuilding(ref instances) => {
+                instances.get(&entity).map(|i| i.draw_indirect_slots())
+            }
+        }?;
+        NvfDrawIndexedIndirect::unpack(packed)
     }
 
     /// Constructs [`RenderMeshQueueData`] for the given entity, if it has a
@@ -1936,6 +2008,7 @@ pub fn extract_meshes_for_cpu_building(
             Option<&VisibilityRange>,
             Option<&RenderLayers>,
             Option<&NvfDrawVertexCount>,
+            Option<&NvfDrawIndexedIndirect>,
         )>,
     >,
 ) {
@@ -1957,6 +2030,7 @@ pub fn extract_meshes_for_cpu_building(
             visibility_range,
             render_layers,
             draw_vertex_count,
+            draw_indirect,
         )| {
             if !view_visibility.get() {
                 return;
@@ -1987,6 +2061,7 @@ pub fn extract_meshes_for_cpu_building(
                 mesh,
                 tag,
                 draw_vertex_count,
+                draw_indirect,
                 material_bindings_index,
                 not_shadow_caster,
                 no_automatic_batching,
@@ -2050,6 +2125,7 @@ type GpuMeshExtractionQuery = (
     Option<Read<VisibilityRange>>,
     Option<Read<RenderLayers>>,
     Option<Read<NvfDrawVertexCount>>,
+    Option<Read<NvfDrawIndexedIndirect>>,
 );
 
 /// Extracts meshes from the main world to thread-local buffers in the render
@@ -2087,6 +2163,7 @@ pub fn extract_meshes_for_gpu_building(
                 Changed<SkinnedMesh>,
                 Changed<RenderLayers>,
                 Changed<NvfDrawVertexCount>,
+                Changed<NvfDrawIndexedIndirect>,
             )>,
         >,
     >,
@@ -2105,6 +2182,7 @@ pub fn extract_meshes_for_gpu_building(
         mut removed_skinned_mesh_query,
         mut removed_render_layers_query,
         mut removed_draw_vertex_count_query,
+        mut removed_draw_indirect_query,
     ): (
         Extract<RemovedComponents<PreviousGlobalTransform>>,
         Extract<RemovedComponents<Lightmap>>,
@@ -2120,6 +2198,7 @@ pub fn extract_meshes_for_gpu_building(
         Extract<RemovedComponents<SkinnedMesh>>,
         Extract<RemovedComponents<RenderLayers>>,
         Extract<RemovedComponents<NvfDrawVertexCount>>,
+        Extract<RemovedComponents<NvfDrawIndexedIndirect>>,
     ),
     all_meshes_query: Extract<Query<GpuMeshExtractionQuery>>,
     mut removed_meshes_query: Extract<RemovedComponents<Mesh3d>>,
@@ -2161,7 +2240,8 @@ pub fn extract_meshes_for_gpu_building(
             .chain(removed_visibility_range_query.read())
             .chain(removed_skinned_mesh_query.read())
             .chain(removed_render_layers_query.read())
-            .chain(removed_draw_vertex_count_query.read()),
+            .chain(removed_draw_vertex_count_query.read())
+            .chain(removed_draw_indirect_query.read()),
     );
 
     // We have to skip the meshes in the potential reextraction set if we
@@ -2272,6 +2352,7 @@ fn extract_mesh_for_gpu_building(
         visibility_range,
         render_layers,
         draw_vertex_count,
+        draw_indirect,
     ): <GpuMeshExtractionQuery as QueryData>::Item<'_, '_>,
     render_visibility_ranges: &RenderVisibilityRanges,
     render_mesh_instances: &RenderMeshInstancesGpu,
@@ -2306,6 +2387,7 @@ fn extract_mesh_for_gpu_building(
         mesh,
         tag,
         draw_vertex_count,
+        draw_indirect,
         not_shadow_caster,
         no_automatic_batching,
         no_cpu_culling,
@@ -5116,6 +5198,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         SRes<MeshAllocator>,
         Option<SRes<PreprocessPipelines>>,
         SRes<GpuPreprocessingSupport>,
+        Option<SRes<NvfIndirectDrawBuffers>>,
     );
     type ViewQuery = Has<PreprocessBindGroups>;
     type ItemQuery = ();
@@ -5132,6 +5215,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             mesh_allocator,
             preprocess_pipelines,
             preprocessing_support,
+            nvf_indirect_buffers,
         ): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
@@ -5179,6 +5263,55 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                 };
 
                 pass.set_index_buffer(index_buffer_slice.buffer.slice(..), *index_format);
+
+                if let Some((camera_slot, shadow_slot)) =
+                    mesh_instances.draw_indexed_indirect(item.main_entity())
+                {
+                    let is_shadow = TypeId::of::<P>() == TypeId::of::<Shadow>();
+                    let slot = if is_shadow { shadow_slot } else { camera_slot };
+                    if slot == NvfDrawIndexedIndirect::NONE {
+                        return RenderCommandResult::Skip;
+                    }
+                    let Some(nvf_indirect) = nvf_indirect_buffers.map(|r| r.into_inner()) else {
+                        return RenderCommandResult::Skip;
+                    };
+                    let Some(args_buf) = nvf_indirect.args_buffer.as_ref() else {
+                        return RenderCommandResult::Skip;
+                    };
+                    match item.extra_index() {
+                        PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
+                            let Some(id_buf) = nvf_indirect.mesh_id_buffer.as_ref() else {
+                                return RenderCommandResult::Skip;
+                            };
+                            if batch_range.start >= nvf_indirect.mesh_id_capacity {
+                                return RenderCommandResult::Skip;
+                            }
+                            pass.set_vertex_buffer(
+                                1,
+                                id_buf.slice((batch_range.start as u64 * 4)..),
+                            );
+                        }
+                        PhaseItemExtraIndex::IndirectParametersIndex { range, .. } => {
+                            let Some(phase_bufs) =
+                                indirect_parameters_buffer.get(&TypeId::of::<P>())
+                            else {
+                                return RenderCommandResult::Skip;
+                            };
+                            let Some(bevy_indirect_buf) = phase_bufs.indexed.data_buffer() else {
+                                return RenderCommandResult::Skip;
+                            };
+                            let first_instance_offset = range.start as u64
+                                * size_of::<IndirectParametersIndexed>() as u64
+                                + 16;
+                            pass.set_vertex_buffer(
+                                1,
+                                bevy_indirect_buf.slice(first_instance_offset..),
+                            );
+                        }
+                    }
+                    pass.draw_indexed_indirect(args_buf, slot as u64 * 20);
+                    return RenderCommandResult::Success;
+                }
 
                 match item.extra_index() {
                     PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
