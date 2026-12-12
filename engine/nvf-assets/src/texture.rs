@@ -91,6 +91,9 @@ pub struct TextureCache {
     map: CachedTextures,
     /// Copies sampled with clamped edges ([`Self::get_clamped`]), by the same key.
     clamped: CachedTextures,
+    /// Grass textures with clamped edges and alpha-coverage-preserving mipmaps
+    /// ([`Self::get_grass`]), keyed by `(path, usage, cutoff_u8)`.
+    grass: HashMap<(String, TextureUsage, u8), Option<(Handle<Image>, bool)>>,
     /// Files read ahead on a worker thread ([`Self::offer`]), by resolved path, with when
     /// they came in.
     ahead: HashMap<String, (Vec<u8>, f64)>,
@@ -935,7 +938,12 @@ impl TextureCache {
 
     /// Textures loaded and held now (failures not counted).
     pub fn len(&self) -> usize {
-        self.map.values().chain(self.clamped.values()).filter(|h| h.is_some()).count()
+        self.map
+            .values()
+            .chain(self.clamped.values())
+            .chain(self.grass.values())
+            .filter(|h| h.is_some())
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -966,6 +974,62 @@ impl TextureCache {
         formats: Option<&CompressedImageFormatSupport>,
     ) -> Option<Handle<Image>> {
         self.load(raw_path, TextureUsage::from_srgb(srgb), true, data, images, formats).map(|(h, _)| h)
+    }
+
+    /// Load a grass atlas with clamped edges and Castano alpha-coverage-preserving mipmaps
+    /// calibrated to `alpha_cutoff` (in-place BC3/BC2/RGBA8 alpha rewrite, zero extra VRAM).
+    /// Prevents both box-filtered alpha erosion and broken binary-thresholded DDS mips from
+    /// discarding distant grass fragments (especially under 1x DLSS/FSR/TAA without MSAA A2C).
+    pub fn get_grass(
+        &mut self,
+        raw_path: &str,
+        srgb: bool,
+        alpha_cutoff: f32,
+        data: &GameData,
+        images: &mut Assets<Image>,
+        formats: Option<&CompressedImageFormatSupport>,
+    ) -> Option<Handle<Image>> {
+        let usage = TextureUsage::from_srgb(srgb);
+        let cutoff = if alpha_cutoff.is_finite() { alpha_cutoff.clamp(0.05, 0.95) } else { 0.5 };
+        let cutoff_u8 = (cutoff * 255.0).round() as u8;
+        let path = resolved_texture_key(raw_path, |p| data.vfs.exists(p));
+        let key = (path.clone(), usage, cutoff_u8);
+        if let Some(h) = self.grass.get(&key) {
+            return h.clone().map(|(h, _)| h);
+        }
+        let bc = formats.is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
+        let (file, cube) = split_cube(&path);
+        let read = self.ahead.remove(file).map(|(bytes, _)| bytes).or_else(|| data.read(file));
+        let result = match read {
+            None => Err("not in any archive".to_string()),
+            Some(bytes) => decode(&bytes, cube, usage, bc),
+        };
+        let handle = match result {
+            Ok(DecodedTexture { mut image, lacks_alpha, srgb_code, source }) => {
+                image.texture_descriptor.label = Some(folder_label(file));
+                crate::authored::srgb_warning(&self.workers.authored, file, usage, srgb_code);
+                let size = image.texture_descriptor.size;
+                crate::authored::note_source(&self.workers.authored, file, source, (size.width, size.height));
+                if let ImageSampler::Descriptor(d) = &mut image.sampler {
+                    d.address_mode_u = ImageAddressMode::ClampToEdge;
+                    d.address_mode_v = ImageAddressMode::ClampToEdge;
+                }
+                preserve_alpha_coverage_mips(&mut image, cutoff);
+                let mean = mean_linear_rgb(&image);
+                let img_handle = images.add(image);
+                if let Some(rgb) = mean {
+                    self.mean_rgb.insert(img_handle.id(), rgb);
+                }
+                Some((img_handle, lacks_alpha))
+            }
+            Err(e) => {
+                texture_failed(&mut self.failures, &path, &e);
+                None
+            }
+        };
+        self.grass.insert(key, handle.clone());
+        self.generation += 1;
+        handle.map(|(h, _)| h)
     }
 
     /// Load for a material normal slot, returning the source's no-alpha flag.
@@ -2787,6 +2851,151 @@ mod dx10_tests {
         assert!(cache.alpha_height_with(true, "landscape\\flat.dds", &data, &mut images, None).is_none());
         assert_eq!(cache.failures.len(), 0, "flat alpha is not a texture failure");
     }
+
+    #[test]
+    fn preserve_alpha_coverage_mips_fixes_bc3_broken_and_eroded_mips_without_touching_rgb() {
+        // 128x128 BC3 (DXT5) atlas with 8 mips containing realistic multi-pixel grass blades
+        // (2-6 px wide across organic clusters, ~22% coverage in top half and ~45% in bottom
+        // half). Deliberately wipe mips 1..7 alpha blocks to zero (simulating broken
+        // binary-thresholded DDS mips like ccon_v15_summer.dds) and stamp recognizable RGB
+        // bytes in every block to verify RGB is untouched.
+        let (w, h, mips) = (128u32, 128u32, 8u32);
+        let mut raw = Vec::new();
+        let mut rgb_tags: Vec<(usize, [u8; 8])> = Vec::new();
+        let mut mip0_opaque = 0usize;
+        let (mut mw, mut mh) = (w, h);
+        for m in 0..mips {
+            let bw = (mw as usize).div_ceil(4).max(1);
+            let bh = (mh as usize).div_ceil(4).max(1);
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let mut alphas = [0u8; 16];
+                    if m == 0 {
+                        for py in 0..4 {
+                            for px in 0..4 {
+                                let x = bx * 4 + px;
+                                let y = by * 4 + py;
+                                // Organic multi-pixel grass blades (3-6 px wide with varied
+                                // heights and slant, matching real grass atlas silhouettes).
+                                let bx_id = (x + (y / 12)) / 4;
+                                let col_h = ((bx_id.wrapping_mul(2654435761) >> 24) % 48) as usize + 8;
+                                let tuft_y = y % 64;
+                                let blade = (bx_id.wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 7;
+                                let opaque = if y < 64 {
+                                    tuft_y >= (64 - col_h) && blade < 2
+                                } else {
+                                    tuft_y >= (60 - col_h.min(56)) && blade < 4
+                                };
+                                if opaque {
+                                    mip0_opaque += 1;
+                                }
+                                alphas[py * 4 + px] = if opaque { 255 } else { 0 };
+                            }
+                        }
+                    }
+                    let ablk = encode_bc3_alpha_block(&alphas);
+                    let rgb_blk = [
+                        (m as u8).wrapping_add(1),
+                        (bx as u8).wrapping_add(17),
+                        (by as u8).wrapping_add(31),
+                        0x5A,
+                        0xA5,
+                        0x3C,
+                        0xC3,
+                        0x99,
+                    ];
+                    let off = raw.len();
+                    raw.extend_from_slice(&ablk);
+                    raw.extend_from_slice(&rgb_blk);
+                    rgb_tags.push((off + 8, rgb_blk));
+                }
+            }
+            mw = (mw / 2).max(1);
+            mh = (mh / 2).max(1);
+        }
+
+        let mip0_cov = mip0_opaque as f32 / (w * h) as f32;
+        let mut img = checked_image(w, h, mips, TextureFormat::Bc3RgbaUnormSrgb, raw).unwrap();
+        let cutoff = 100.0 / 255.0;
+        preserve_alpha_coverage_mips(&mut img, cutoff);
+
+        let data = img.data.as_ref().unwrap();
+        // 1) Every RGB block across all 7 mips must be byte-for-byte identical.
+        for (off, expected) in rgb_tags {
+            assert_eq!(&data[off..off + 8], &expected, "BC3 RGB block must stay untouched");
+        }
+        // 2) Mips 1..5 must recover coverage near mip 0 instead of staying 0%.
+        let mut off = 0usize;
+        let (mut mw, mut mh) = (w, h);
+        for m in 0..mips {
+            let bw = (mw as usize).div_ceil(4).max(1);
+            let bh = (mh as usize).div_ceil(4).max(1);
+            let sz = bw * bh * 16;
+            let a = decode_bc3_alpha_plane(&data[off..off + sz], mw, mh);
+            let pass = a.iter().filter(|&&v| (v as f32 / 255.0) >= cutoff).count() as f32 / a.len() as f32;
+            if m <= 4 {
+                assert!(
+                    (pass - mip0_cov).abs() < 0.12,
+                    "mip {m} ({mw}x{mh}) coverage {pass:.3} drifted too far from mip-0 {mip0_cov:.3}"
+                );
+            } else {
+                assert!(pass > 0.15, "mip {m} ({mw}x{mh}) eroded to {pass:.3}");
+            }
+            off += sz;
+            mw = (mw / 2).max(1);
+            mh = (mh / 2).max(1);
+        }
+    }
+
+    #[test]
+    fn preserve_alpha_coverage_mips_works_on_rgba8_and_bc2() {
+        // Rgba8: 32x32 with 1-in-8 vertical blades (12.5% coverage); box filter alone drops
+        // mip 3 (4x4) to 0.125 (< 0.5 cutoff -> 0% pass). Coverage preservation keeps it alive.
+        let (w, h, mips) = (32u32, 32u32, 5u32);
+        let mut raw = Vec::new();
+        let (mut mw, mut mh) = (w, h);
+        for m in 0..mips {
+            for _y in 0..mh {
+                for x in 0..mw {
+                    let a = if m == 0 && x % 8 == 0 { 255 } else { 0 };
+                    raw.extend_from_slice(&[40, 90, 30, a]);
+                }
+            }
+            mw = (mw / 2).max(1);
+            mh = (mh / 2).max(1);
+        }
+        let mut img = checked_image(w, h, mips, TextureFormat::Rgba8UnormSrgb, raw).unwrap();
+        preserve_alpha_coverage_mips(&mut img, 0.5);
+        let data = img.data.as_ref().unwrap();
+        // Check mip 3 (4x4) offset: 32*32*4 + 16*16*4 + 8*8*4 = 5376.
+        let m3 = &data[5376..5376 + 16 * 4];
+        let pass = m3.chunks_exact(4).filter(|p| p[3] >= 128).count();
+        assert!(pass >= 1, "Rgba8 mip 3 must retain opaque texels, got {pass}/16");
+        // RGB untouched.
+        assert!(m3.chunks_exact(4).all(|p| p[0] == 40 && p[1] == 90 && p[2] == 30));
+
+        // BC2 (DXT3): 16x16 with 25% blades; wipe mip 1 & 2 alpha and confirm recovery.
+        let mut bc2 = Vec::new();
+        let (mut mw, mut mh) = (16u32, 16u32);
+        for m in 0..3u32 {
+            let bw = (mw as usize).div_ceil(4).max(1);
+            let bh = (mh as usize).div_ceil(4).max(1);
+            for _ in 0..(bw * bh) {
+                let ablk = if m == 0 { [0x0F, 0x00, 0x0F, 0x00, 0x0F, 0x00, 0x0F, 0x00] } else { [0u8; 8] };
+                bc2.extend_from_slice(&ablk);
+                bc2.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            }
+            mw = (mw / 2).max(1);
+            mh = (mh / 2).max(1);
+        }
+        let mut img2 = checked_image(16, 16, 3, TextureFormat::Bc2RgbaUnormSrgb, bc2).unwrap();
+        preserve_alpha_coverage_mips(&mut img2, 0.5);
+        let d2 = img2.data.as_ref().unwrap();
+        let m1_off = 16 * 16; // mip 0: 4x4 blocks * 16 bytes = 256
+        let m1_a = decode_bc2_alpha_plane(&d2[m1_off..m1_off + 64], 8, 8);
+        let m1_pass = m1_a.iter().filter(|&&v| v >= 128).count();
+        assert!(m1_pass >= 8, "BC2 mip 1 must recover alpha coverage, got {m1_pass}/64");
+    }
 }
 
 #[inline]
@@ -2898,4 +3107,407 @@ fn mean_linear_rgb(image: &Image) -> Option<[f32; 3]> {
         (acc[1] * inv).clamp(0.04, 0.92),
         (acc[2] * inv).clamp(0.04, 0.92),
     ])
+}
+
+/// Decode the 8-byte BC3/BC4 alpha block at `blk[0..8]` into 16 row-major texels.
+#[inline]
+fn decode_bc3_alpha_block(blk: &[u8]) -> [u8; 16] {
+    let a0 = blk[0] as u16;
+    let a1 = blk[1] as u16;
+    let mut pal = [0u8; 8];
+    pal[0] = a0 as u8;
+    pal[1] = a1 as u8;
+    if a0 > a1 {
+        for k in 1..=6u16 {
+            pal[(k + 1) as usize] = (((7 - k) * a0 + k * a1) / 7) as u8;
+        }
+    } else {
+        for k in 1..=4u16 {
+            pal[(k + 1) as usize] = (((5 - k) * a0 + k * a1) / 5) as u8;
+        }
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    let mut bits: u64 = 0;
+    for i in 0..6 {
+        bits |= (blk[2 + i] as u64) << (8 * i);
+    }
+    let mut out = [0u8; 16];
+    for (i, dst) in out.iter_mut().enumerate() {
+        *dst = pal[((bits >> (3 * i)) & 7) as usize];
+    }
+    out
+}
+
+/// Encode 16 row-major alpha bytes into an 8-byte BC3/BC4 alpha block (8-entry ramp).
+#[inline]
+fn encode_bc3_alpha_block(vals: &[u8; 16]) -> [u8; 8] {
+    let mut a_min = 255u8;
+    let mut a_max = 0u8;
+    for &v in vals {
+        a_min = a_min.min(v);
+        a_max = a_max.max(v);
+    }
+    if a_max == a_min {
+        return [a_max, a_min, 0, 0, 0, 0, 0, 0];
+    }
+    let a0 = a_max as i32;
+    let a1 = a_min as i32;
+    let pal = [
+        a0,
+        a1,
+        (6 * a0 + a1) / 7,
+        (5 * a0 + 2 * a1) / 7,
+        (4 * a0 + 3 * a1) / 7,
+        (3 * a0 + 4 * a1) / 7,
+        (2 * a0 + 5 * a1) / 7,
+        (a0 + 6 * a1) / 7,
+    ];
+    let mut bits: u64 = 0;
+    for (i, &v) in vals.iter().enumerate() {
+        let vi = v as i32;
+        let mut best_idx = 0u64;
+        let mut best_err = (vi - pal[0]).abs();
+        for (idx, &p) in pal.iter().enumerate().skip(1) {
+            let err = (vi - p).abs();
+            if err < best_err {
+                best_err = err;
+                best_idx = idx as u64;
+            }
+        }
+        bits |= best_idx << (3 * i);
+    }
+    let b = bits.to_le_bytes();
+    [a_max, a_min, b[0], b[1], b[2], b[3], b[4], b[5]]
+}
+
+fn decode_bc3_alpha_plane(slice: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let (wu, hu) = (w as usize, h as usize);
+    let bw = wu.div_ceil(4).max(1);
+    let bh = hu.div_ceil(4).max(1);
+    let mut out = vec![0u8; wu * hu];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let off = (by * bw + bx) * 16;
+            if off + 8 > slice.len() {
+                break;
+            }
+            let blk = decode_bc3_alpha_block(&slice[off..off + 8]);
+            for py in 0..4 {
+                let y = by * 4 + py;
+                if y >= hu {
+                    break;
+                }
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    if x >= wu {
+                        break;
+                    }
+                    out[y * wu + x] = blk[py * 4 + px];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn encode_bc3_alpha_plane_in_place(slice: &mut [u8], alphas: &[u8], w: u32, h: u32) {
+    let (wu, hu) = (w as usize, h as usize);
+    let bw = wu.div_ceil(4).max(1);
+    let bh = hu.div_ceil(4).max(1);
+    for by in 0..bh {
+        for bx in 0..bw {
+            let off = (by * bw + bx) * 16;
+            if off + 8 > slice.len() {
+                break;
+            }
+            let mut vals = [0u8; 16];
+            for py in 0..4 {
+                let y = (by * 4 + py).min(hu - 1);
+                for px in 0..4 {
+                    let x = (bx * 4 + px).min(wu - 1);
+                    vals[py * 4 + px] = alphas[y * wu + x];
+                }
+            }
+            let enc = encode_bc3_alpha_block(&vals);
+            slice[off..off + 8].copy_from_slice(&enc);
+        }
+    }
+}
+
+fn decode_bc2_alpha_plane(slice: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let (wu, hu) = (w as usize, h as usize);
+    let bw = wu.div_ceil(4).max(1);
+    let bh = hu.div_ceil(4).max(1);
+    let mut out = vec![0u8; wu * hu];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let off = (by * bw + bx) * 16;
+            if off + 8 > slice.len() {
+                break;
+            }
+            let bits = u64::from_le_bytes(slice[off..off + 8].try_into().unwrap());
+            for py in 0..4 {
+                let y = by * 4 + py;
+                if y >= hu {
+                    break;
+                }
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    if x >= wu {
+                        break;
+                    }
+                    let nib = ((bits >> (4 * (py * 4 + px))) & 0xF) as u8;
+                    out[y * wu + x] = nib * 17;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn encode_bc2_alpha_plane_in_place(slice: &mut [u8], alphas: &[u8], w: u32, h: u32) {
+    let (wu, hu) = (w as usize, h as usize);
+    let bw = wu.div_ceil(4).max(1);
+    let bh = hu.div_ceil(4).max(1);
+    for by in 0..bh {
+        for bx in 0..bw {
+            let off = (by * bw + bx) * 16;
+            if off + 8 > slice.len() {
+                break;
+            }
+            let mut bits: u64 = 0;
+            for py in 0..4 {
+                let y = (by * 4 + py).min(hu - 1);
+                for px in 0..4 {
+                    let x = (bx * 4 + px).min(wu - 1);
+                    let nib = ((alphas[y * wu + x] as u16 + 8) / 17).min(15) as u64;
+                    bits |= nib << (4 * (py * 4 + px));
+                }
+            }
+            slice[off..off + 8].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+}
+
+/// Rebuild alpha of mip levels `1..N` in-place using local Castano alpha-coverage preservation
+/// so alpha-tested grass keeps its mip-0 visual density across all distances (both in the
+/// prepass and main pass, under DLSS/FSR/TAA 1x and MSAA alike) without increasing VRAM or
+/// altering RGB blocks.
+pub fn preserve_alpha_coverage_mips(image: &mut Image, alpha_cutoff: f32) {
+    if image.texture_descriptor.dimension != TextureDimension::D2
+        || image.texture_descriptor.size.depth_or_array_layers != 1
+    {
+        return;
+    }
+    let mips = image.texture_descriptor.mip_level_count;
+    let (w, h) = (image.texture_descriptor.size.width, image.texture_descriptor.size.height);
+    if mips <= 1 || w == 0 || h == 0 {
+        return;
+    }
+    let format = image.texture_descriptor.format;
+    #[derive(Clone, Copy)]
+    enum AlphaLayout {
+        Bc3,
+        Bc2,
+        Rgba8,
+    }
+    let layout = match format {
+        TextureFormat::Bc3RgbaUnorm | TextureFormat::Bc3RgbaUnormSrgb => AlphaLayout::Bc3,
+        TextureFormat::Bc2RgbaUnorm | TextureFormat::Bc2RgbaUnormSrgb => AlphaLayout::Bc2,
+        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => AlphaLayout::Rgba8,
+        _ => return,
+    };
+    let level_bytes = |lw: u32, lh: u32| -> usize {
+        match layout {
+            AlphaLayout::Bc3 | AlphaLayout::Bc2 => {
+                (lw as usize).div_ceil(4).max(1) * (lh as usize).div_ceil(4).max(1) * 16
+            }
+            AlphaLayout::Rgba8 => (lw as usize) * (lh as usize) * 4,
+        }
+    };
+    let Some(data) = image.data.as_mut() else { return };
+
+    // Verify full mip chain fits in `data` before touching anything.
+    let mut offsets = Vec::with_capacity(mips as usize);
+    let mut total = 0usize;
+    let (mut lw, mut lh) = (w, h);
+    for _ in 0..mips {
+        let sz = level_bytes(lw, lh);
+        offsets.push((total, sz, lw, lh));
+        total = total.saturating_add(sz);
+        lw = (lw / 2).max(1);
+        lh = (lh / 2).max(1);
+    }
+    if data.len() < total {
+        return;
+    }
+
+    let cutoff = alpha_cutoff.clamp(0.05, 0.95);
+    let mip0_slice = &data[offsets[0].0..offsets[0].0 + offsets[0].1];
+    let a0_u8: Vec<u8> = match layout {
+        AlphaLayout::Bc3 => decode_bc3_alpha_plane(mip0_slice, w, h),
+        AlphaLayout::Bc2 => decode_bc2_alpha_plane(mip0_slice, w, h),
+        AlphaLayout::Rgba8 => mip0_slice.chunks_exact(4).map(|p| p[3]).collect(),
+    };
+    let opaque0 = a0_u8.iter().filter(|&&v| (v as f32 / 255.0) >= cutoff).count();
+    if opaque0 == 0 || opaque0 == a0_u8.len() {
+        return;
+    }
+
+    // Measure mip-0 target coverage on a local region grid (up to 8x8) so mixed atlases with
+    // both dense foliage tiles and sparse grass-blade tiles preserve each region accurately.
+    let grid_x: usize = if w >= 32 { 8 } else if w >= 16 { 4 } else { 1 };
+    let grid_y: usize = if h >= 32 { 8 } else if h >= 16 { 4 } else { 1 };
+    let (wu, hu) = (w as usize, h as usize);
+    let mut cur: Vec<f32> = a0_u8.iter().map(|&v| v as f32 / 255.0).collect();
+    let mut tgt = vec![0.0f32; grid_x * grid_y];
+    for ry in 0..grid_y {
+        let y0 = ry * hu / grid_y;
+        let y1 = ((ry + 1) * hu / grid_y).max(y0 + 1);
+        for rx in 0..grid_x {
+            let x0 = rx * wu / grid_x;
+            let x1 = ((rx + 1) * wu / grid_x).max(x0 + 1);
+            let mut hits = 0usize;
+            let mut n = 0usize;
+            for y in y0..y1 {
+                let row = &cur[y * wu + x0..y * wu + x1];
+                for &v in row {
+                    if v >= cutoff {
+                        hits += 1;
+                    }
+                }
+                n += row.len();
+            }
+            tgt[ry * grid_x + rx] = if n > 0 { hits as f32 / n as f32 } else { 0.0 };
+        }
+    }
+
+    let (mut prev_w, mut prev_h) = (wu, hu);
+    for &(off, sz, mw_u32, mh_u32) in &offsets[1..] {
+        let (mw, mh) = (mw_u32 as usize, mh_u32 as usize);
+        let mut next = vec![0.0f32; mw * mh];
+        for y in 0..mh {
+            let sy0 = (y * 2).min(prev_h - 1);
+            let sy1 = (y * 2 + 1).min(prev_h - 1);
+            for x in 0..mw {
+                let sx0 = (x * 2).min(prev_w - 1);
+                let sx1 = (x * 2 + 1).min(prev_w - 1);
+                let v = 0.25
+                    * (cur[sy0 * prev_w + sx0]
+                        + cur[sy0 * prev_w + sx1]
+                        + cur[sy1 * prev_w + sx0]
+                        + cur[sy1 * prev_w + sx1]);
+                next[y * mw + x] = v;
+            }
+        }
+        cur = next;
+        prev_w = mw;
+        prev_h = mh;
+
+        // Keep at least 16x16 texels per coverage region so small mips have smooth
+        // alpha histograms instead of coarse 16-texel quantization jumps.
+        let mut gx = grid_x;
+        while gx > 1 && mw < gx * 16 {
+            gx /= 2;
+        }
+        let mut gy = grid_y;
+        while gy > 1 && mh < gy * 16 {
+            gy /= 2;
+        }
+
+        let mut scaled = vec![0u8; mw * mh];
+        for ry in 0..gy {
+            let y0 = ry * mh / gy;
+            let y1 = ((ry + 1) * mh / gy).max(y0 + 1);
+            let ty0 = ry * grid_y / gy;
+            let ty1 = ((ry + 1) * grid_y / gy).max(ty0 + 1);
+            for rx in 0..gx {
+                let x0 = rx * mw / gx;
+                let x1 = ((rx + 1) * mw / gx).max(x0 + 1);
+                let tx0 = rx * grid_x / gx;
+                let tx1 = ((rx + 1) * grid_x / gx).max(tx0 + 1);
+
+                let mut t_sum = 0.0f32;
+                let mut t_cnt = 0usize;
+                for ty in ty0..ty1 {
+                    for tx in tx0..tx1 {
+                        t_sum += tgt[ty * grid_x + tx];
+                        t_cnt += 1;
+                    }
+                }
+                let t_cov = if t_cnt > 0 { t_sum / t_cnt as f32 } else { 0.0 };
+
+                let mut sub_max = 0.0f32;
+                let mut n_sub = 0usize;
+                for y in y0..y1 {
+                    for &v in &cur[y * mw + x0..y * mw + x1] {
+                        sub_max = sub_max.max(v);
+                        n_sub += 1;
+                    }
+                }
+
+                let cutoff_u8 = (cutoff * 255.0).ceil().clamp(1.0, 255.0) as u8;
+                let scale = if t_cov <= 1e-4 || sub_max <= 1e-4 || n_sub == 0 {
+                    1.0f32
+                } else {
+                    let mut lo = 0.5f32;
+                    let mut hi = 16.0f32;
+                    let mut best_scale = 1.0f32;
+                    let mut best_err = f32::MAX;
+                    let eval = |s: f32| -> (usize, f32) {
+                        let mut hits = 0usize;
+                        for y in y0..y1 {
+                            for &v in &cur[y * mw + x0..y * mw + x1] {
+                                let q = ((v * s).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                if q >= cutoff_u8 {
+                                    hits += 1;
+                                }
+                            }
+                        }
+                        (hits, hits as f32 / n_sub as f32)
+                    };
+                    for _ in 0..14 {
+                        let mid = 0.5 * (lo + hi);
+                        let (hits, cov) = eval(mid);
+                        let err = (cov - t_cov).abs();
+                        if hits > 0 && err < best_err {
+                            best_err = err;
+                            best_scale = mid;
+                        }
+                        if cov < t_cov {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    // If the region is completely uniform and binary search sat on the exact
+                    // threshold cliff, ensure `hi` keeps non-zero coverage rather than snapping to 0.
+                    if best_err == f32::MAX {
+                        hi
+                    } else {
+                        best_scale
+                    }
+                };
+
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let v = (cur[y * mw + x] * scale).clamp(0.0, 1.0);
+                        scaled[y * mw + x] = (v * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+
+        let dst = &mut data[off..off + sz];
+        match layout {
+            AlphaLayout::Bc3 => encode_bc3_alpha_plane_in_place(dst, &scaled, mw_u32, mh_u32),
+            AlphaLayout::Bc2 => encode_bc2_alpha_plane_in_place(dst, &scaled, mw_u32, mh_u32),
+            AlphaLayout::Rgba8 => {
+                for (i, &a) in scaled.iter().enumerate() {
+                    dst[i * 4 + 3] = a;
+                }
+            }
+        }
+    }
 }

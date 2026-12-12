@@ -1161,17 +1161,26 @@ fn build_lod_card_mesh(
     let mut out_col: Vec<[f32; 4]> = Vec::new();
     let mut out_idx: Vec<u32> = Vec::new();
 
+    let mut max_r_all = 0.0f32;
+    let (mut x_min_all, mut x_max_all) = (f32::MAX, f32::MIN);
+    let (mut y_min_all, mut y_max_all) = (f32::MAX, f32::MIN);
+    for &p in positions {
+        max_r_all = max_r_all.max(Vec2::new(p.x, p.y).length());
+        x_min_all = x_min_all.min(p.x);
+        x_max_all = x_max_all.max(p.x);
+        y_min_all = y_min_all.min(p.y);
+        y_max_all = y_max_all.max(p.y);
+    }
+
     if comps.len() <= 6 {
         // Case A: Clump-card tuft -> 2 crossed vertical quads (8 verts, 4 tris).
         let (u_min, u_max, v_bot, v_top, rgb, tip_sway) = uv_and_style(&comps[0].verts);
         let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
-        let mut max_r = 0.0f32;
         for &p in positions {
             z_min = z_min.min(p.z);
             z_max = z_max.max(p.z);
-            max_r = max_r.max(Vec2::new(p.x, p.y).length());
         }
-        let r = (max_r * 0.85).max(3.0);
+        let r = (max_r_all * 0.85).max(3.0);
         let z0 = z_min.min(0.0);
         let z1 = z_max.max(z0 + 4.0);
 
@@ -1199,8 +1208,99 @@ fn build_lod_card_mesh(
             ]);
             out_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
+    } else if comps.len() > 24 && max_r_all > 40.0 {
+        // Case B: Wide multi-tuft carpet mesh (e.g. Stalker/mod carpets spanning 100+ game
+        // units with 80-250 small quads) -> stratify onto a 5x5 spatial grid (up to 25
+        // largest quads) widened 1.8x along each quad's own horizontal span axis, keeping
+        // full ground coverage at a 5-18x triangle reduction.
+        const GRID: usize = 5;
+        let x_span = (x_max_all - x_min_all).max(1.0);
+        let y_span = (y_max_all - y_min_all).max(1.0);
+        let mut cell_taken = [false; GRID * GRID];
+        let mut chosen: Vec<usize> = Vec::with_capacity(GRID * GRID);
+
+        for (ci, c) in comps.iter().enumerate() {
+            if chosen.len() >= GRID * GRID {
+                break;
+            }
+            let mut mean_xy = Vec2::ZERO;
+            for &vi in &c.verts {
+                mean_xy += Vec2::new(positions[vi].x, positions[vi].y);
+            }
+            mean_xy /= c.verts.len().max(1) as f32;
+            let gx = (((mean_xy.x - x_min_all) / x_span) * GRID as f32)
+                .floor()
+                .clamp(0.0, (GRID - 1) as f32) as usize;
+            let gy = (((mean_xy.y - y_min_all) / y_span) * GRID as f32)
+                .floor()
+                .clamp(0.0, (GRID - 1) as f32) as usize;
+            let cell = gy * GRID + gx;
+            if !cell_taken[cell] {
+                cell_taken[cell] = true;
+                chosen.push(ci);
+            }
+        }
+
+        for ci in chosen {
+            let verts = &comps[ci].verts;
+            if verts.len() < 3 {
+                continue;
+            }
+            let (u_min, u_max, v_bot, v_top, rgb, tip_sway) = uv_and_style(verts);
+            let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
+            let mut center_xy = Vec2::ZERO;
+            for &vi in verts {
+                let p = positions[vi];
+                z_min = z_min.min(p.z);
+                z_max = z_max.max(p.z);
+                center_xy += Vec2::new(p.x, p.y);
+            }
+            center_xy /= verts.len().max(1) as f32;
+            // Find the quad's true horizontal span axis from its farthest vertex pair.
+            let mut best_d2 = 0.0f32;
+            let mut best_axis = Vec2::X;
+            for (i, &va) in verts.iter().enumerate() {
+                let pa = Vec2::new(positions[va].x, positions[va].y);
+                for &vb in &verts[i + 1..] {
+                    let diff = Vec2::new(positions[vb].x, positions[vb].y) - pa;
+                    let d2 = diff.length_squared();
+                    if d2 > best_d2 {
+                        best_d2 = d2;
+                        best_axis = diff;
+                    }
+                }
+            }
+            let axis = if best_d2 > 1e-4 { best_axis.normalize() } else { Vec2::X };
+            let half_w = (0.5 * best_d2.sqrt() * 1.8).max(3.0);
+            let side = Vec3::new(axis.x * half_w, axis.y * half_w, 0.0);
+            let z0 = z_min;
+            let z1 = z_max.max(z0 + 4.0);
+            let root = Vec3::new(center_xy.x, center_xy.y, z0);
+            let tip = Vec3::new(center_xy.x, center_xy.y, z1);
+
+            let base = out_pos.len() as u32;
+            out_pos.extend_from_slice(&[
+                (root - side).to_array(),
+                (root + side).to_array(),
+                (tip + side).to_array(),
+                (tip - side).to_array(),
+            ]);
+            out_uv.extend_from_slice(&[
+                [u_min, v_bot],
+                [u_max, v_bot],
+                [u_max, v_top],
+                [u_min, v_top],
+            ]);
+            out_col.extend_from_slice(&[
+                [rgb[0], rgb[1], rgb[2], 0.0],
+                [rgb[0], rgb[1], rgb[2], 0.0],
+                [rgb[0], rgb[1], rgb[2], tip_sway],
+                [rgb[0], rgb[1], rgb[2], tip_sway],
+            ]);
+            out_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
     } else {
-        // Case B: High-poly 3D blade tuft -> keep up to 6 radially spaced largest blades,
+        // Case C: High-poly 3D blade tuft -> keep up to 6 radially spaced largest blades,
         // each collapsed into one 1.6x-widened 2-triangle quad (<= 24 verts, 12 tris).
         const MAX_LOD_BLADES: usize = 6;
         let mut chosen: Vec<usize> = Vec::with_capacity(MAX_LOD_BLADES);
@@ -1357,8 +1457,16 @@ fn load_model(path: &str, models: &mut ModelCtx, params: GrassParams) -> Result<
                 }
             }
         }
+        let alpha_cutoff = cutoff.unwrap_or(0.5);
         let image = texture.as_deref().and_then(|t| {
-            models.textures.get_clamped(t, true, &models.data, &mut models.images, models.formats.as_deref())
+            models.textures.get_grass(
+                t,
+                true,
+                alpha_cutoff,
+                &models.data,
+                &mut models.images,
+                models.formats.as_deref(),
+            )
         });
         if image.is_none() {
             warn!("{path}: grass texture {texture:?} not loaded");
@@ -1396,7 +1504,7 @@ fn load_model(path: &str, models: &mut ModelCtx, params: GrassParams) -> Result<
         let base_material = StandardMaterial {
             base_color: if image.is_some() { Color::WHITE } else { Color::srgb(0.55, 0.5, 0.3) },
             base_color_texture: image,
-            alpha_mode: AlphaMode::Mask(cutoff.unwrap_or(0.5)),
+            alpha_mode: AlphaMode::Mask(alpha_cutoff),
             cull_mode: None,
             double_sided: false,
             perceptual_roughness: 1.0,
@@ -1478,6 +1586,28 @@ mod tests {
         }
         let (_, lod_indices) = build_lod_card_mesh(&pos, &uv, &col, &idx).expect("high-poly blades generate LOD1");
         assert_eq!(lod_indices, 36, "6 radially spaced blade quads = 12 tris = 36 indices");
+
+        // 3) Wide multi-tuft carpet (100 quads across [-60..60]^2, max_r > 40) stratifies onto
+        //    the 5x5 spatial grid (25 quads = 50 tris = 150 indices) instead of collapsing to 6.
+        let (mut cpos, mut cuv, mut ccol, mut cidx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for gy in 0..10 {
+            for gx in 0..10 {
+                let cx = -60.0 + gx as f32 * 13.0;
+                let cy = -60.0 + gy as f32 * 13.0;
+                let base = cpos.len() as u32;
+                cpos.extend_from_slice(&[
+                    Vec3::new(cx - 5.0, cy, 0.0),
+                    Vec3::new(cx + 5.0, cy, 0.0),
+                    Vec3::new(cx + 5.0, cy, 18.0),
+                    Vec3::new(cx - 5.0, cy, 18.0),
+                ]);
+                cuv.extend_from_slice(&[[0.0, 1.0], [0.2, 1.0], [0.2, 0.8], [0.0, 0.8]]);
+                ccol.extend_from_slice(&[[0.7, 0.8, 0.6, 0.0], [0.7, 0.8, 0.6, 0.0], [0.7, 0.8, 0.6, 0.3], [0.7, 0.8, 0.6, 0.3]]);
+                cidx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        let (_, carpet_lod_indices) = build_lod_card_mesh(&cpos, &cuv, &ccol, &cidx).expect("wide carpet generates spatial LOD1");
+        assert_eq!(carpet_lod_indices, 150, "5x5 spatial carpet grid = 25 quads = 50 tris = 150 indices");
     }
 
     #[test]
