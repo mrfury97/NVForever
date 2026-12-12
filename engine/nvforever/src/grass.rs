@@ -1041,15 +1041,17 @@ fn build_grass_mesh(
     mesh
 }
 
-/// Automatically generate a lightweight distance LOD1 card mesh from any grass NIF shape:
-/// - Already tiny shapes (`<= 4` triangles): returns `None` (LOD0 is already a 2-quad card).
-/// - Few-card clump shapes (`<= 6` connected triangle components, e.g. vanilla multi-card
-///   atlas tufts): builds a clean 2-quad crossed card (8 verts, 4 tris) preserving the
-///   shape's exact atlas UV rect, vertical UV orientation, height, radius, color, and sway.
-/// - High-poly 3D blade meshes (`> 6` components, e.g. `1_Grass Remesh` 250–500+ tris):
-///   selects up to 6 largest radially-distributed blades and collapses each into a single
-///   1.6×-widened 2-triangle quad preserving its own UV rect, color, and sway (24 verts,
-///   12 tris — ~25× reduction with zero stretched textures).
+/// Automatically generate a lightweight distance LOD1 mesh from any multi-component grass
+/// NIF shape by keeping a spatially stratified subset of its **real authored components
+/// verbatim** (exact original UVs, blade curvature, vertex colors, and sway, gently widened
+/// 1.15× horizontally around each component's own centroid to hold silhouette density):
+/// - Tiny shapes (`<= 8` tris or `< 4` components, e.g. vanilla 2–4 quad cards) or shapes
+///   where decimation saves `< 2×` triangles: returns `None` (LOD0 is already lightweight).
+/// - High-poly 3D blade tufts (e.g. `1_Grass Remesh`, 200–450 tris across 60–140 blades) and
+///   wide multi-tuft carpets (e.g. Stalker carpets, 160–870 tris across 80–260 quads):
+///   stratifies over a 4×4 (narrow) or 5×5 (wide, `r > 40`) spatial grid, prioritizing tall
+///   high-area components up to a 12–48 triangle budget (~6–14× triangle reduction with zero
+///   UV distortion or sideways/stretched atlas tiles).
 fn build_lod_card_mesh(
     positions: &[Vec3],
     uvs: &[[f32; 2]],
@@ -1057,7 +1059,7 @@ fn build_lod_card_mesh(
     indices: &[u32],
 ) -> Option<(Mesh, u32)> {
     let tri_count = indices.len() / 3;
-    if tri_count <= 4 || positions.is_empty() {
+    if tri_count <= 8 || positions.is_empty() {
         return None;
     }
 
@@ -1086,322 +1088,144 @@ fn build_lod_card_mesh(
     }
 
     struct Comp {
+        tris: Vec<[u32; 3]>,
         verts: Vec<usize>,
         area: f32,
+        center_xy: Vec2,
+        weight: f32,
     }
     let mut comp_map: HashMap<usize, Comp> = HashMap::new();
     for tri in indices.chunks_exact(3) {
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         let root = find(&mut parent, a);
         let area = 0.5 * (positions[b] - positions[a]).cross(positions[c] - positions[a]).length();
-        let entry = comp_map.entry(root).or_insert_with(|| Comp { verts: Vec::new(), area: 0.0 });
+        let entry = comp_map.entry(root).or_insert_with(|| Comp {
+            tris: Vec::new(),
+            verts: Vec::new(),
+            area: 0.0,
+            center_xy: Vec2::ZERO,
+            weight: 0.0,
+        });
         entry.area += area;
+        entry.tris.push([tri[0], tri[1], tri[2]]);
         entry.verts.push(a);
         entry.verts.push(b);
         entry.verts.push(c);
     }
 
-    let mut comps: Vec<Comp> = comp_map.into_values().collect();
-    for c in &mut comps {
-        c.verts.sort_unstable();
-        c.verts.dedup();
+    if comp_map.len() < 4 {
+        return None;
     }
-    comps.sort_by(|a, b| b.area.total_cmp(&a.area));
-
-    // Helper: compute UV rect `(u_min, u_max, v_bot, v_top)`, mean linear RGB, and tip sway.
-    let uv_and_style = |verts: &[usize]| -> (f32, f32, f32, f32, [f32; 3], f32) {
-        let (mut u_min, mut u_max) = (f32::MAX, f32::MIN);
-        let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
-        let mut rgb = [0.0f32; 3];
-        for &vi in verts {
-            let uv = uvs[vi];
-            u_min = u_min.min(uv[0]);
-            u_max = u_max.max(uv[0]);
-            z_min = z_min.min(positions[vi].z);
-            z_max = z_max.max(positions[vi].z);
-            rgb[0] += colors[vi][0];
-            rgb[1] += colors[vi][1];
-            rgb[2] += colors[vi][2];
-        }
-        let inv_n = 1.0 / (verts.len().max(1) as f32);
-        rgb = [rgb[0] * inv_n, rgb[1] * inv_n, rgb[2] * inv_n];
-
-        let z_mid = 0.5 * (z_min + z_max);
-        let (mut v_bot_sum, mut v_bot_n) = (0.0f32, 0u32);
-        let (mut v_top_sum, mut v_top_n) = (0.0f32, 0u32);
-        let (mut sway_sum, mut sway_n) = (0.0f32, 0u32);
-        let (mut v_min, mut v_max) = (f32::MAX, f32::MIN);
-        for &vi in verts {
-            let v = uvs[vi][1];
-            v_min = v_min.min(v);
-            v_max = v_max.max(v);
-            if positions[vi].z >= z_mid {
-                v_top_sum += v;
-                v_top_n += 1;
-                sway_sum += colors[vi][3];
-                sway_n += 1;
-            } else {
-                v_bot_sum += v;
-                v_bot_n += 1;
-            }
-        }
-        let v_top_avg = if v_top_n > 0 { v_top_sum / v_top_n as f32 } else { v_min };
-        let v_bot_avg = if v_bot_n > 0 { v_bot_sum / v_bot_n as f32 } else { v_max };
-        let (v_bot, v_top) = if v_top_avg < v_bot_avg {
-            (v_max, v_min)
-        } else {
-            (v_min, v_max)
-        };
-        let tip_sway = if sway_n > 0 { (sway_sum / sway_n as f32).clamp(0.0, 1.0) } else { 0.8 };
-        (u_min, u_max, v_bot, v_top, rgb, tip_sway)
-    };
-
-    let mut out_pos: Vec<[f32; 3]> = Vec::new();
-    let mut out_uv: Vec<[f32; 2]> = Vec::new();
-    let mut out_col: Vec<[f32; 4]> = Vec::new();
-    let mut out_idx: Vec<u32> = Vec::new();
 
     let mut max_r_all = 0.0f32;
     let (mut x_min_all, mut x_max_all) = (f32::MAX, f32::MIN);
     let (mut y_min_all, mut y_max_all) = (f32::MAX, f32::MIN);
+    let (mut z_min_all, mut z_max_all) = (f32::MAX, f32::MIN);
     for &p in positions {
         max_r_all = max_r_all.max(Vec2::new(p.x, p.y).length());
         x_min_all = x_min_all.min(p.x);
         x_max_all = x_max_all.max(p.x);
         y_min_all = y_min_all.min(p.y);
         y_max_all = y_max_all.max(p.y);
+        z_min_all = z_min_all.min(p.z);
+        z_max_all = z_max_all.max(p.z);
     }
+    let max_h = (z_max_all - z_min_all).max(1.0);
 
-    if comps.len() <= 6 {
-        // Case A: Clump-card tuft -> 2 crossed vertical quads (8 verts, 4 tris).
-        let (u_min, u_max, v_bot, v_top, rgb, tip_sway) = uv_and_style(&comps[0].verts);
+    let mut comps: Vec<Comp> = comp_map.into_values().collect();
+    for c in &mut comps {
+        c.verts.sort_unstable();
+        c.verts.dedup();
         let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
-        for &p in positions {
+        let mut xy_sum = Vec2::ZERO;
+        for &vi in &c.verts {
+            let p = positions[vi];
             z_min = z_min.min(p.z);
             z_max = z_max.max(p.z);
+            xy_sum += Vec2::new(p.x, p.y);
         }
-        let r = (max_r_all * 0.85).max(3.0);
-        let z0 = z_min.min(0.0);
-        let z1 = z_max.max(z0 + 4.0);
+        c.center_xy = xy_sum / c.verts.len().max(1) as f32;
+        let h_span = (z_max - z_min).max(0.0);
+        // Favor tall, prominent upright blades/cards over flat creeping ground twigs.
+        c.weight = c.area * (0.25 + h_span / max_h);
+    }
+    comps.sort_by(|a, b| b.weight.total_cmp(&a.weight));
 
-        for angle in [0.0f32, std::f32::consts::FRAC_PI_2] {
-            let dx = angle.cos() * r;
-            let dy = angle.sin() * r;
-            let base = out_pos.len() as u32;
-            out_pos.extend_from_slice(&[
-                [-dx, -dy, z0],
-                [dx, dy, z0],
-                [dx, dy, z1],
-                [-dx, -dy, z1],
-            ]);
-            out_uv.extend_from_slice(&[
-                [u_min, v_bot],
-                [u_max, v_bot],
-                [u_max, v_top],
-                [u_min, v_top],
-            ]);
-            out_col.extend_from_slice(&[
-                [rgb[0], rgb[1], rgb[2], 0.0],
-                [rgb[0], rgb[1], rgb[2], 0.0],
-                [rgb[0], rgb[1], rgb[2], tip_sway],
-                [rgb[0], rgb[1], rgb[2], tip_sway],
-            ]);
-            out_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    let target_tris = (tri_count / 6).clamp(12, 48);
+    let grid: usize = if max_r_all > 40.0 { 5 } else { 4 };
+    let x_span = (x_max_all - x_min_all).max(1.0);
+    let y_span = (y_max_all - y_min_all).max(1.0);
+
+    let mut cell_taken = vec![false; grid * grid];
+    let mut chosen_flag = vec![false; comps.len()];
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut kept_tris = 0usize;
+
+    // Pass 1: spatially stratified pick (highest-weight component in each occupied grid cell).
+    for (ci, c) in comps.iter().enumerate() {
+        if kept_tris >= target_tris {
+            break;
         }
-    } else if comps.len() > 24 && max_r_all > 40.0 {
-        // Case B: Wide multi-tuft carpet mesh (e.g. Stalker/mod carpets spanning 100+ game
-        // units with 80-250 small quads) -> stratify onto a 5x5 spatial grid (up to 25
-        // largest quads) widened 1.8x along each quad's own horizontal span axis, keeping
-        // full ground coverage at a 5-18x triangle reduction.
-        const GRID: usize = 5;
-        let x_span = (x_max_all - x_min_all).max(1.0);
-        let y_span = (y_max_all - y_min_all).max(1.0);
-        let mut cell_taken = [false; GRID * GRID];
-        let mut chosen: Vec<usize> = Vec::with_capacity(GRID * GRID);
-
-        for (ci, c) in comps.iter().enumerate() {
-            if chosen.len() >= GRID * GRID {
-                break;
-            }
-            let mut mean_xy = Vec2::ZERO;
-            for &vi in &c.verts {
-                mean_xy += Vec2::new(positions[vi].x, positions[vi].y);
-            }
-            mean_xy /= c.verts.len().max(1) as f32;
-            let gx = (((mean_xy.x - x_min_all) / x_span) * GRID as f32)
-                .floor()
-                .clamp(0.0, (GRID - 1) as f32) as usize;
-            let gy = (((mean_xy.y - y_min_all) / y_span) * GRID as f32)
-                .floor()
-                .clamp(0.0, (GRID - 1) as f32) as usize;
-            let cell = gy * GRID + gx;
-            if !cell_taken[cell] {
-                cell_taken[cell] = true;
-                chosen.push(ci);
-            }
+        let gx = (((c.center_xy.x - x_min_all) / x_span) * grid as f32)
+            .floor()
+            .clamp(0.0, (grid - 1) as f32) as usize;
+        let gy = (((c.center_xy.y - y_min_all) / y_span) * grid as f32)
+            .floor()
+            .clamp(0.0, (grid - 1) as f32) as usize;
+        let cell = gy * grid + gx;
+        if !cell_taken[cell] {
+            cell_taken[cell] = true;
+            chosen_flag[ci] = true;
+            chosen.push(ci);
+            kept_tris += c.tris.len();
         }
+    }
 
-        for ci in chosen {
-            let verts = &comps[ci].verts;
-            if verts.len() < 3 {
-                continue;
-            }
-            let (u_min, u_max, v_bot, v_top, rgb, tip_sway) = uv_and_style(verts);
-            let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
-            let mut center_xy = Vec2::ZERO;
-            for &vi in verts {
-                let p = positions[vi];
-                z_min = z_min.min(p.z);
-                z_max = z_max.max(p.z);
-                center_xy += Vec2::new(p.x, p.y);
-            }
-            center_xy /= verts.len().max(1) as f32;
-            // Find the quad's true horizontal span axis from its farthest vertex pair.
-            let mut best_d2 = 0.0f32;
-            let mut best_axis = Vec2::X;
-            for (i, &va) in verts.iter().enumerate() {
-                let pa = Vec2::new(positions[va].x, positions[va].y);
-                for &vb in &verts[i + 1..] {
-                    let diff = Vec2::new(positions[vb].x, positions[vb].y) - pa;
-                    let d2 = diff.length_squared();
-                    if d2 > best_d2 {
-                        best_d2 = d2;
-                        best_axis = diff;
-                    }
-                }
-            }
-            let axis = if best_d2 > 1e-4 { best_axis.normalize() } else { Vec2::X };
-            let half_w = (0.5 * best_d2.sqrt() * 1.8).max(3.0);
-            let side = Vec3::new(axis.x * half_w, axis.y * half_w, 0.0);
-            let z0 = z_min;
-            let z1 = z_max.max(z0 + 4.0);
-            let root = Vec3::new(center_xy.x, center_xy.y, z0);
-            let tip = Vec3::new(center_xy.x, center_xy.y, z1);
-
-            let base = out_pos.len() as u32;
-            out_pos.extend_from_slice(&[
-                (root - side).to_array(),
-                (root + side).to_array(),
-                (tip + side).to_array(),
-                (tip - side).to_array(),
-            ]);
-            out_uv.extend_from_slice(&[
-                [u_min, v_bot],
-                [u_max, v_bot],
-                [u_max, v_top],
-                [u_min, v_top],
-            ]);
-            out_col.extend_from_slice(&[
-                [rgb[0], rgb[1], rgb[2], 0.0],
-                [rgb[0], rgb[1], rgb[2], 0.0],
-                [rgb[0], rgb[1], rgb[2], tip_sway],
-                [rgb[0], rgb[1], rgb[2], tip_sway],
-            ]);
-            out_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    // Pass 2: if some cells were empty and we are still under budget, top up by weight.
+    for (ci, c) in comps.iter().enumerate() {
+        if kept_tris >= target_tris {
+            break;
         }
-    } else {
-        // Case C: High-poly 3D blade tuft -> keep up to 6 radially spaced largest blades,
-        // each collapsed into one 1.6x-widened 2-triangle quad (<= 24 verts, 12 tris).
-        const MAX_LOD_BLADES: usize = 6;
-        let mut chosen: Vec<usize> = Vec::with_capacity(MAX_LOD_BLADES);
-        let mut sector_taken = [false; MAX_LOD_BLADES];
-
-        for (ci, c) in comps.iter().enumerate() {
-            if chosen.len() >= MAX_LOD_BLADES {
-                break;
-            }
-            let mut mean_xy = Vec2::ZERO;
-            for &vi in &c.verts {
-                mean_xy += Vec2::new(positions[vi].x, positions[vi].y);
-            }
-            mean_xy /= c.verts.len().max(1) as f32;
-            let ang = mean_xy.y.atan2(mean_xy.x) + std::f32::consts::PI; // 0..TAU
-            let sector = ((ang / std::f32::consts::TAU) * MAX_LOD_BLADES as f32)
-                .floor()
-                .clamp(0.0, (MAX_LOD_BLADES - 1) as f32) as usize;
-            if !sector_taken[sector] {
-                sector_taken[sector] = true;
-                chosen.push(ci);
-            }
+        if !chosen_flag[ci] {
+            chosen_flag[ci] = true;
+            chosen.push(ci);
+            kept_tris += c.tris.len();
         }
-        // Fill remaining slots with next largest blades if some sectors were empty.
-        for ci in 0..comps.len() {
-            if chosen.len() >= MAX_LOD_BLADES {
-                break;
-            }
-            if !chosen.contains(&ci) {
-                chosen.push(ci);
-            }
-        }
+    }
 
-        for ci in chosen {
-            let verts = &comps[ci].verts;
-            if verts.len() < 3 {
-                continue;
-            }
-            let (u_min, u_max, v_bot, v_top, rgb, tip_sway) = uv_and_style(verts);
-            let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
-            for &vi in verts {
-                z_min = z_min.min(positions[vi].z);
-                z_max = z_max.max(positions[vi].z);
-            }
-            let z_span = (z_max - z_min).max(1.0);
-            let z_lo_cut = z_min + z_span * 0.30;
-            let z_hi_cut = z_max - z_span * 0.30;
+    // Skip LOD1 if decimation does not achieve at least a 2x triangle reduction.
+    if kept_tris == 0 || kept_tris * 2 >= tri_count {
+        return None;
+    }
 
-            let (mut root_sum, mut root_n) = (Vec3::ZERO, 0u32);
-            let (mut tip_sum, mut tip_n) = (Vec3::ZERO, 0u32);
-            for &vi in verts {
-                let p = positions[vi];
-                if p.z <= z_lo_cut {
-                    root_sum += p;
-                    root_n += 1;
-                }
-                if p.z >= z_hi_cut {
-                    tip_sum += p;
-                    tip_n += 1;
-                }
-            }
-            let root = if root_n > 0 { root_sum / root_n as f32 } else { positions[verts[0]] };
-            let tip = if tip_n > 0 { tip_sum / tip_n as f32 } else { root + Vec3::Z * z_span };
+    const HORIZ_WIDEN: f32 = 1.15;
+    let mut out_pos: Vec<[f32; 3]> = Vec::new();
+    let mut out_uv: Vec<[f32; 2]> = Vec::new();
+    let mut out_col: Vec<[f32; 4]> = Vec::new();
+    let mut out_idx: Vec<u32> = Vec::with_capacity(kept_tris * 3);
+    let mut vert_remap: HashMap<u32, u32> = HashMap::new();
 
-            // Determine horizontal width axis perpendicular to radial direction from tuft center.
-            let radial = Vec2::new(tip.x + root.x, tip.y + root.y);
-            let tangent = if radial.length_squared() > 1e-4 {
-                let r = radial.normalize();
-                Vec2::new(-r.y, r.x)
-            } else {
-                Vec2::X
-            };
-            let mut half_w = 0.0f32;
-            let mid_xy = 0.5 * (Vec2::new(root.x, root.y) + Vec2::new(tip.x, tip.y));
-            for &vi in verts {
-                let d = (Vec2::new(positions[vi].x, positions[vi].y) - mid_xy).dot(tangent).abs();
-                half_w = half_w.max(d);
+    for ci in chosen {
+        let c = &comps[ci];
+        let cx = c.center_xy.x;
+        let cy = c.center_xy.y;
+        vert_remap.clear();
+        for &tri in &c.tris {
+            for old_i in tri {
+                let new_i = *vert_remap.entry(old_i).or_insert_with(|| {
+                    let idx = out_pos.len() as u32;
+                    let p = positions[old_i as usize];
+                    out_pos.push([
+                        cx + (p.x - cx) * HORIZ_WIDEN,
+                        cy + (p.y - cy) * HORIZ_WIDEN,
+                        p.z,
+                    ]);
+                    out_uv.push(uvs[old_i as usize]);
+                    out_col.push(colors[old_i as usize]);
+                    idx
+                });
+                out_idx.push(new_i);
             }
-            let w = (half_w * 1.6).max(1.5);
-            let side = Vec3::new(tangent.x * w, tangent.y * w, 0.0);
-
-            let base = out_pos.len() as u32;
-            out_pos.extend_from_slice(&[
-                (root - side).to_array(),
-                (root + side).to_array(),
-                (tip + side).to_array(),
-                (tip - side).to_array(),
-            ]);
-            out_uv.extend_from_slice(&[
-                [u_min, v_bot],
-                [u_max, v_bot],
-                [u_max, v_top],
-                [u_min, v_top],
-            ]);
-            out_col.extend_from_slice(&[
-                [rgb[0], rgb[1], rgb[2], 0.0],
-                [rgb[0], rgb[1], rgb[2], 0.0],
-                [rgb[0], rgb[1], rgb[2], tip_sway],
-                [rgb[0], rgb[1], rgb[2], tip_sway],
-            ]);
-            out_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
 
@@ -1558,7 +1382,8 @@ mod tests {
         let tiny_idx = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
         assert!(build_lod_card_mesh(&tiny_pos, &tiny_uv, &tiny_col, &tiny_idx).is_none());
 
-        // 2) High-poly 3D blade mesh (20 blades × 6 tris = 120 tris) collapses to <= 12 tris (36 indices).
+        // 2) High-poly 3D blade mesh (20 blades × 6 tris = 120 tris, with rotated horizontal UVs)
+        //    keeps verbatim real blades (~24 tris = 72 indices) with zero UV distortion.
         let mut pos = Vec::new();
         let mut uv = Vec::new();
         let mut col = Vec::new();
@@ -1570,12 +1395,12 @@ mod tests {
             let base = pos.len() as u32;
             for seg in 0..4 {
                 let z = seg as f32 * 8.0;
-                let v = 1.0 - seg as f32 / 3.0;
+                let u_along = 0.2 + 0.15 * (seg as f32 / 3.0); // rotated 90 deg in UV space
                 let sway = seg as f32 / 3.0;
                 pos.push(Vec3::new(cx - 1.0, cy, z));
                 pos.push(Vec3::new(cx + 1.0, cy, z));
-                uv.push([0.0, v]);
-                uv.push([1.0, v]);
+                uv.push([u_along, 0.76]);
+                uv.push([u_along, 0.79]);
                 col.push([0.8, 0.9, 0.7, sway]);
                 col.push([0.8, 0.9, 0.7, sway]);
             }
@@ -1584,11 +1409,16 @@ mod tests {
                 idx.extend_from_slice(&[r, r + 1, r + 3, r, r + 3, r + 2]);
             }
         }
-        let (_, lod_indices) = build_lod_card_mesh(&pos, &uv, &col, &idx).expect("high-poly blades generate LOD1");
-        assert_eq!(lod_indices, 36, "6 radially spaced blade quads = 12 tris = 36 indices");
+        let (lod_mesh, lod_indices) = build_lod_card_mesh(&pos, &uv, &col, &idx).expect("high-poly blades generate LOD1");
+        assert!(lod_indices >= 36 && lod_indices <= 90, "expected 12-30 tris (36-90 indices), got {lod_indices}");
+        if let Some(bevy::mesh::VertexAttributeValues::Float32x2(lod_uvs)) = lod_mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+            assert!(lod_uvs.iter().all(|u| uv.contains(u)), "every LOD1 UV must be verbatim from LOD0");
+        } else {
+            panic!("LOD1 mesh missing UV_0");
+        }
 
-        // 3) Wide multi-tuft carpet (100 quads across [-60..60]^2, max_r > 40) stratifies onto
-        //    the 5x5 spatial grid (25 quads = 50 tris = 150 indices) instead of collapsing to 6.
+        // 3) Wide multi-tuft carpet (100 quads = 200 tris across [-60..60]^2, max_r > 40)
+        //    stratifies onto the 5x5 spatial grid with verbatim quads (~34 tris = ~102 indices).
         let (mut cpos, mut cuv, mut ccol, mut cidx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for gy in 0..10 {
             for gx in 0..10 {
@@ -1607,7 +1437,7 @@ mod tests {
             }
         }
         let (_, carpet_lod_indices) = build_lod_card_mesh(&cpos, &cuv, &ccol, &cidx).expect("wide carpet generates spatial LOD1");
-        assert_eq!(carpet_lod_indices, 150, "5x5 spatial carpet grid = 25 quads = 50 tris = 150 indices");
+        assert!(carpet_lod_indices >= 90 && carpet_lod_indices <= 150, "expected 30-50 tris (90-150 indices), got {carpet_lod_indices}");
     }
 
     #[test]
