@@ -1042,16 +1042,16 @@ fn build_grass_mesh(
 }
 
 /// Automatically generate a lightweight distance LOD1 mesh from any multi-component grass
-/// NIF shape by keeping a spatially stratified subset of its **real authored components
-/// verbatim** (exact original UVs, blade curvature, vertex colors, and sway, gently widened
-/// 1.15× horizontally around each component's own centroid to hold silhouette density):
-/// - Tiny shapes (`<= 8` tris or `< 4` components, e.g. vanilla 2–4 quad cards) or shapes
-///   where decimation saves `< 2×` triangles: returns `None` (LOD0 is already lightweight).
-/// - High-poly 3D blade tufts (e.g. `1_Grass Remesh`, 200–450 tris across 60–140 blades) and
-///   wide multi-tuft carpets (e.g. Stalker carpets, 160–870 tris across 80–260 quads):
-///   stratifies over a 4×4 (narrow) or 5×5 (wide, `r > 40`) spatial grid, prioritizing tall
-///   high-area components up to a 12–48 triangle budget (~6–14× triangle reduction with zero
-///   UV distortion or sideways/stretched atlas tiles).
+/// NIF shape by keeping a UV-tile- and spatially-stratified subset of its **real authored
+/// components verbatim** (exact original UVs, blade curvature, vertex colors, and sway)
+/// tuned to match LOD0 nearly 1:1 in silhouette, color, and coverage at 3–4× fewer triangles:
+/// - Anchors the 2 tallest components so upper silhouette height never drops.
+/// - Preserves per-UV-atlas-region area proportions (4×4 UV buckets) so mixed-species NIFs
+///   keep their exact balance of leaves, dark stalks, and flowers without color shift.
+/// - Stratifies each UV bucket over a 4×4 (narrow) or 5×5 (wide, `r > 40`) spatial grid,
+///   scoring components by triangle-efficiency × height prominence (`target = (tris/3).clamp(16, 96)`).
+/// - Applies adaptive gentle horizontal widening (`1.12–1.38×`, derived from kept surface-area
+///   fraction) around each component's own centroid so projected coverage holds near LOD0.
 fn build_lod_card_mesh(
     positions: &[Vec3],
     uvs: &[[f32; 2]],
@@ -1092,7 +1092,9 @@ fn build_lod_card_mesh(
         verts: Vec<usize>,
         area: f32,
         center_xy: Vec2,
-        weight: f32,
+        z_max: f32,
+        tile: usize,
+        eff: f32,
     }
     let mut comp_map: HashMap<usize, Comp> = HashMap::new();
     for tri in indices.chunks_exact(3) {
@@ -1104,7 +1106,9 @@ fn build_lod_card_mesh(
             verts: Vec::new(),
             area: 0.0,
             center_xy: Vec2::ZERO,
-            weight: 0.0,
+            z_max: f32::MIN,
+            tile: 0,
+            eff: 0.0,
         });
         entry.area += area;
         entry.tris.push([tri[0], tri[1], tri[2]]);
@@ -1131,65 +1135,139 @@ fn build_lod_card_mesh(
         z_max_all = z_max_all.max(p.z);
     }
     let max_h = (z_max_all - z_min_all).max(1.0);
+    let x_span = (x_max_all - x_min_all).max(1.0);
+    let y_span = (y_max_all - y_min_all).max(1.0);
 
     let mut comps: Vec<Comp> = comp_map.into_values().collect();
+    let mut total_area = 0.0f32;
     for c in &mut comps {
         c.verts.sort_unstable();
         c.verts.dedup();
         let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
         let mut xy_sum = Vec2::ZERO;
+        let mut uv_sum = Vec2::ZERO;
         for &vi in &c.verts {
             let p = positions[vi];
             z_min = z_min.min(p.z);
             z_max = z_max.max(p.z);
             xy_sum += Vec2::new(p.x, p.y);
+            uv_sum += Vec2::new(uvs[vi][0], uvs[vi][1]);
         }
-        c.center_xy = xy_sum / c.verts.len().max(1) as f32;
+        let inv_n = 1.0 / (c.verts.len().max(1) as f32);
+        c.center_xy = xy_sum * inv_n;
+        c.z_max = z_max;
+        let uv_avg = uv_sum * inv_n;
+        let bu = (uv_avg.x * 4.0).floor().clamp(0.0, 3.0) as usize;
+        let bv = (uv_avg.y * 4.0).floor().clamp(0.0, 3.0) as usize;
+        c.tile = bv * 4 + bu;
         let h_span = (z_max - z_min).max(0.0);
-        // Favor tall, prominent upright blades/cards over flat creeping ground twigs.
-        c.weight = c.area * (0.25 + h_span / max_h);
+        // Triangle-efficiency × height prominence so tall slender stalks compete fairly
+        // against wide low leaves and high-tri branches don't starve the tuft.
+        c.eff = (c.area / (c.tris.len().max(1) as f32).sqrt()) * (0.35 + h_span / max_h);
+        total_area += c.area;
     }
-    comps.sort_by(|a, b| b.weight.total_cmp(&a.weight));
 
-    let target_tris = (tri_count / 6).clamp(12, 48);
+    let target_tris = (tri_count / 3).clamp(16, 96);
     let grid: usize = if max_r_all > 40.0 { 5 } else { 4 };
-    let x_span = (x_max_all - x_min_all).max(1.0);
-    let y_span = (y_max_all - y_min_all).max(1.0);
+    let grid_cell = |xy: Vec2| -> usize {
+        let gx = (((xy.x - x_min_all) / x_span) * grid as f32)
+            .floor()
+            .clamp(0.0, (grid - 1) as f32) as usize;
+        let gy = (((xy.y - y_min_all) / y_span) * grid as f32)
+            .floor()
+            .clamp(0.0, (grid - 1) as f32) as usize;
+        gy * grid + gx
+    };
 
-    let mut cell_taken = vec![false; grid * grid];
     let mut chosen_flag = vec![false; comps.len()];
     let mut chosen: Vec<usize> = Vec::new();
     let mut kept_tris = 0usize;
+    let mut kept_area = 0.0f32;
 
-    // Pass 1: spatially stratified pick (highest-weight component in each occupied grid cell).
-    for (ci, c) in comps.iter().enumerate() {
-        if kept_tris >= target_tris {
-            break;
-        }
-        let gx = (((c.center_xy.x - x_min_all) / x_span) * grid as f32)
-            .floor()
-            .clamp(0.0, (grid - 1) as f32) as usize;
-        let gy = (((c.center_xy.y - y_min_all) / y_span) * grid as f32)
-            .floor()
-            .clamp(0.0, (grid - 1) as f32) as usize;
-        let cell = gy * grid + gx;
-        if !cell_taken[cell] {
-            cell_taken[cell] = true;
+    // Step 1: Anchor the top 2 tallest components so upper silhouette height matches LOD0.
+    let mut by_height: Vec<usize> = (0..comps.len()).collect();
+    by_height.sort_by(|&a, &b| comps[b].z_max.total_cmp(&comps[a].z_max));
+    for ci in by_height.into_iter().take(2) {
+        if kept_tris + comps[ci].tris.len() <= target_tris + 6 {
             chosen_flag[ci] = true;
             chosen.push(ci);
-            kept_tris += c.tris.len();
+            kept_tris += comps[ci].tris.len();
+            kept_area += comps[ci].area;
         }
     }
 
-    // Pass 2: if some cells were empty and we are still under budget, top up by weight.
+    // Step 2: Per-UV-tile proportional spatially-stratified selection (preserves color & species mix).
+    let mut by_tile: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut tile_area: HashMap<usize, f32> = HashMap::new();
     for (ci, c) in comps.iter().enumerate() {
-        if kept_tris >= target_tris {
-            break;
+        by_tile.entry(c.tile).or_default().push(ci);
+        *tile_area.entry(c.tile).or_insert(0.0) += c.area;
+    }
+    let mut tile_order: Vec<usize> = by_tile.keys().copied().collect();
+    tile_order.sort_by(|a, b| tile_area[b].total_cmp(&tile_area[a]));
+
+    let mut cell_taken = vec![false; grid * grid];
+    for tile in tile_order {
+        let share = tile_area[&tile] / total_area.max(1e-6);
+        let quota = ((target_tris as f32 * share).round() as usize).max(2);
+        let mut tile_comps = by_tile.remove(&tile).unwrap_or_default();
+        tile_comps.sort_by(|&a, &b| comps[b].eff.total_cmp(&comps[a].eff));
+
+        cell_taken.fill(false);
+        let mut tile_tris = 0usize;
+        for &ci in &chosen {
+            if comps[ci].tile == tile {
+                cell_taken[grid_cell(comps[ci].center_xy)] = true;
+                tile_tris += comps[ci].tris.len();
+            }
         }
-        if !chosen_flag[ci] {
-            chosen_flag[ci] = true;
-            chosen.push(ci);
-            kept_tris += c.tris.len();
+        // Spatial stratified pass within this UV tile.
+        for &ci in &tile_comps {
+            if tile_tris >= quota || kept_tris >= target_tris {
+                break;
+            }
+            if chosen_flag[ci] {
+                continue;
+            }
+            let cell = grid_cell(comps[ci].center_xy);
+            if !cell_taken[cell] {
+                cell_taken[cell] = true;
+                chosen_flag[ci] = true;
+                chosen.push(ci);
+                tile_tris += comps[ci].tris.len();
+                kept_tris += comps[ci].tris.len();
+                kept_area += comps[ci].area;
+            }
+        }
+        // Top-up pass within this UV tile.
+        for &ci in &tile_comps {
+            if tile_tris >= quota || kept_tris >= target_tris {
+                break;
+            }
+            if !chosen_flag[ci] {
+                chosen_flag[ci] = true;
+                chosen.push(ci);
+                tile_tris += comps[ci].tris.len();
+                kept_tris += comps[ci].tris.len();
+                kept_area += comps[ci].area;
+            }
+        }
+    }
+
+    // Step 3: Global efficiency top-up if rounding left budget unused.
+    if kept_tris < target_tris {
+        let mut by_eff: Vec<usize> = (0..comps.len()).collect();
+        by_eff.sort_by(|&a, &b| comps[b].eff.total_cmp(&comps[a].eff));
+        for ci in by_eff {
+            if kept_tris >= target_tris {
+                break;
+            }
+            if !chosen_flag[ci] {
+                chosen_flag[ci] = true;
+                chosen.push(ci);
+                kept_tris += comps[ci].tris.len();
+                kept_area += comps[ci].area;
+            }
         }
     }
 
@@ -1198,7 +1276,11 @@ fn build_lod_card_mesh(
         return None;
     }
 
-    const HORIZ_WIDEN: f32 = 1.15;
+    // Adaptive gentle horizontal widening around each component's centroid to compensate
+    // for removed blades without bloating the silhouette.
+    let area_frac = (kept_area / total_area.max(1e-6)).max(0.25);
+    let horiz_widen = (1.0 / area_frac).powf(0.35).clamp(1.12, 1.38);
+
     let mut out_pos: Vec<[f32; 3]> = Vec::new();
     let mut out_uv: Vec<[f32; 2]> = Vec::new();
     let mut out_col: Vec<[f32; 4]> = Vec::new();
@@ -1216,8 +1298,8 @@ fn build_lod_card_mesh(
                     let idx = out_pos.len() as u32;
                     let p = positions[old_i as usize];
                     out_pos.push([
-                        cx + (p.x - cx) * HORIZ_WIDEN,
-                        cy + (p.y - cy) * HORIZ_WIDEN,
+                        cx + (p.x - cx) * horiz_widen,
+                        cy + (p.y - cy) * horiz_widen,
                         p.z,
                     ]);
                     out_uv.push(uvs[old_i as usize]);
@@ -1410,7 +1492,7 @@ mod tests {
             }
         }
         let (lod_mesh, lod_indices) = build_lod_card_mesh(&pos, &uv, &col, &idx).expect("high-poly blades generate LOD1");
-        assert!(lod_indices >= 36 && lod_indices <= 90, "expected 12-30 tris (36-90 indices), got {lod_indices}");
+        assert!(lod_indices >= 72 && lod_indices <= 162, "expected ~40 tris (120 indices, ~3x reduction), got {lod_indices}");
         if let Some(bevy::mesh::VertexAttributeValues::Float32x2(lod_uvs)) = lod_mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
             assert!(lod_uvs.iter().all(|u| uv.contains(u)), "every LOD1 UV must be verbatim from LOD0");
         } else {
@@ -1418,7 +1500,7 @@ mod tests {
         }
 
         // 3) Wide multi-tuft carpet (100 quads = 200 tris across [-60..60]^2, max_r > 40)
-        //    stratifies onto the 5x5 spatial grid with verbatim quads (~34 tris = ~102 indices).
+        //    stratifies onto the 5x5 spatial grid with verbatim quads (~66 tris = ~198 indices).
         let (mut cpos, mut cuv, mut ccol, mut cidx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for gy in 0..10 {
             for gx in 0..10 {
@@ -1437,7 +1519,7 @@ mod tests {
             }
         }
         let (_, carpet_lod_indices) = build_lod_card_mesh(&cpos, &cuv, &ccol, &cidx).expect("wide carpet generates spatial LOD1");
-        assert!(carpet_lod_indices >= 90 && carpet_lod_indices <= 150, "expected 30-50 tris (90-150 indices), got {carpet_lod_indices}");
+        assert!(carpet_lod_indices >= 150 && carpet_lod_indices <= 222, "expected ~66 tris (~198 indices), got {carpet_lod_indices}");
     }
 
     #[test]
