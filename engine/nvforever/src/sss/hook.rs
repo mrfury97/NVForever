@@ -89,7 +89,11 @@ const DISPLAY_WEIGHTS_ANCHOR: &str = "    if nvf_display {\n        let nvf_w = 
 const SKIN_SPEC_TEXT: &str = "    @if(NVF_SKIN_SSS && NVF_SKIN_SPLIT)
     let nvf_skin_w = select(vec2(1.0), pow(max(nvf_weights, vec2(0.0)), vec2(2.2)), nvf_display);
     @if(NVF_SKIN_SSS && NVF_SKIN_SPLIT)
-    let nvf_skin_spec = max(direct_light - nvf_skin_d_direct, vec3(0.0)) * nvf_skin_w.y + max(indirect_light - nvf_skin_d_indirect, vec3(0.0)) * nvf_skin_w.x;
+    let nvf_skin_spec_direct = max(direct_light - nvf_skin_d_direct, vec3(0.0)) * nvf_skin_w.y;
+    @if(NVF_SKIN_SSS && NVF_SKIN_SPLIT)
+    let nvf_skin_spec_indirect = max(indirect_light - nvf_skin_d_indirect, vec3(0.0)) * nvf_skin_w.x;
+    @if(NVF_SKIN_SSS && NVF_SKIN_SPLIT)
+    var nvf_skin_spec = nvf_skin_spec_direct + nvf_skin_spec_indirect;
 ";
 
 /// Physical PBR: the skin's mark in the picture's alpha, which the screen-space scattering
@@ -238,6 +242,10 @@ fn directional_sss_text(physical: bool) -> String {
             @if(NVF_SUN_VISIBILITY)
             if ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT) != 0u {{
                 nvf_back_sh = nvf_sun_visibility(nvf_sun_pos.xyz, (*light).direction_to_light, nvf_back_sh, view_z);
+            }}
+            @if(NVF_BEND_SHADOWS && !FIRST_PERSON_DEPTH)
+            if !nvf_shade_override && ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT) != 0u {{
+                nvf_back_sh *= nvf_bend_shadow(in.frag_coord.xy);
             }}
             nvf_fol_shadow = max(nvf_fol_shadow, nvf_back_sh);
         }}

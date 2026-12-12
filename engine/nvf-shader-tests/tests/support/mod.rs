@@ -105,6 +105,11 @@ impl Compiler {
         Self::build(&[], true, false, physical_pbr, false, true, true)
     }
 
+    /// The full production hook stack: AO + Bend SSS + Two-Level GI-1.0 + SSS.
+    pub fn with_all_hooks(physical_pbr: bool) -> Self {
+        Self::build(&[], true, false, physical_pbr, true, true, true)
+    }
+
     fn build(
         remove_invariance: &[&str],
         ambient_occlusion_hook: bool,

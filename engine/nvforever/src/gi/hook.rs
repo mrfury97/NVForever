@@ -30,6 +30,8 @@ const PHYSICAL_GI_TEXT: &str = "    // NVForever Two-Level GI-1.0 (Physical PBR)
         let nvf_gi_pre = max(nvf_gi_val.rgb, vec3<f32>(0.0)) / max(view_bindings::view.exposure, 1e-6);
         indirect_light = indirect_light * nvf_gi_sky
             + diffuse_color * nvf_gi_pre * (nvf_gi_bounce_strength() * nvf_gi_w);
+        @if(NVF_SKIN_SSS && NVF_SKIN_SPLIT)
+        nvf_skin_spec = nvf_skin_spec_direct + nvf_skin_spec_indirect * nvf_gi_sky;
     }
 ";
 

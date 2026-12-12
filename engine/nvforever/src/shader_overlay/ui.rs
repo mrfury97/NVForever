@@ -33,8 +33,9 @@ use super::{
 use crate::bend_shadows::{hook_state, HookState};
 use crate::distant_objects::DistantObjects;
 use crate::full_detail::FullDetail;
-use crate::graphics::{Graphics, MsaaSetting, ScreenAa, AA_CHOICES, SHADOW_FILTERS};
+use crate::graphics::{Graphics, MsaaSetting, ScreenAa, AA_CHOICES, SHADOW_FILTERS, SHADOW_RESOLUTIONS};
 use crate::light_shadows::{LightShadows, CHOICES as LIGHT_SHADOW_CHOICES};
+use crate::shadow_rate::{PerformanceShadows, SUN_SHADOW_CHOICES};
 use crate::lights::linear_tonemap_active;
 use crate::medium_air_demand::{AirStrengthSetting, STRENGTH_MOST};
 use crate::perf_overlay::ProfilerSnapshot;
@@ -203,6 +204,8 @@ pub(super) enum ChoiceKey {
     CloudLevel,
     CloudForcedType,
     AoLevel,
+    SunShadows,
+    ShadowResolution,
     ShadowFilter,
     LightShadows,
     ScreenAa,
@@ -1071,6 +1074,7 @@ pub(super) struct UiStructure {
     last_dropdown: Option<MenuDrop>,
     last_dirty_mask: u32,
     last_gi_status: Option<(bool, bool, u32, u32)>,
+    last_grass_status: Option<(bool, usize, usize, usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1117,6 +1121,9 @@ pub(super) fn update_overlay_ui(
         Option<Res<ProfilerSnapshot>>,
         Option<Res<crate::gi::GiStatus>>,
         Option<ResMut<crate::grass::GrassConfig>>,
+        Option<Res<PerformanceShadows>>,
+        Option<Res<crate::grass_gpu::GrassGpuState>>,
+        Option<Res<bevy::light::DirectionalLightShadowMap>>,
     ),
     mut wheel: MessageReader<MouseWheel>,
     hosts: (
@@ -1699,6 +1706,20 @@ pub(super) fn update_overlay_ui(
                     state.ini_dirty = true;
                 }
             }
+            ChoiceKey::SunShadows => {
+                let cur = sun_shadows_index(game_res.3.as_deref(), game_res.11.as_deref());
+                let next = (cur as isize + (*dir as isize)).rem_euclid(SUN_SHADOW_CHOICES.len() as isize) as usize;
+                commands.queue(move |w: &mut World| crate::shadow_rate::set_sun_shadow_choice(w, next));
+                state.ini_dirty = true;
+                state.status_line = format!("Sun shadows: {}", SUN_SHADOW_CHOICES[next]);
+            }
+            ChoiceKey::ShadowResolution => {
+                let cur = shadow_resolution_index(game_res.13.as_deref());
+                let next = (cur as isize + (*dir as isize)).rem_euclid(SHADOW_RESOLUTIONS.len() as isize) as usize;
+                commands.queue(move |w: &mut World| crate::graphics::set_shadow_resolution_choice(w, next));
+                state.ini_dirty = true;
+                state.status_line = format!("Shadow resolution: {}", SHADOW_RESOLUTIONS[next].0);
+            }
             ChoiceKey::ShadowFilter => {
                 if let Some(ref mut g) = game_res.0 {
                     g.shadow_filter = cycle_shadow_filter(g.shadow_filter, *dir);
@@ -1715,17 +1736,20 @@ pub(super) fn update_overlay_ui(
             }
             ChoiceKey::ScreenAa => {
                 if let Some(ref mut g) = game_res.0 {
-                    let cur = aa_choice_index(Some(g), game_res.4.as_deref());
-                    let next = (cur as isize + (*dir as isize)).rem_euclid(AA_CHOICES.len() as isize) as usize;
-                    let (label, aa, msaa_val) = AA_CHOICES[next];
-                    g.screen_aa = aa;
-                    if aa == ScreenAa::Off {
+                    if g.upscaler.upscaler() != Upscaler::Off {
+                        state.status_line =
+                            "Anti-aliasing disabled while Upscaler is active (set Upscaler -> Off first)".into();
+                    } else {
+                        let cur = aa_choice_index(Some(g), game_res.4.as_deref());
+                        let next = (cur as isize + (*dir as isize)).rem_euclid(AA_CHOICES.len() as isize) as usize;
+                        let (label, aa, msaa_val) = AA_CHOICES[next];
+                        g.screen_aa = aa;
                         if let Some(ref mut msaa) = game_res.4 {
                             msaa.0 = msaa_val;
                         }
+                        state.ini_dirty = true;
+                        state.status_line = format!("Anti-aliasing: {label}");
                     }
-                    state.ini_dirty = true;
-                    state.status_line = format!("Anti-aliasing: {label}");
                 }
             }
             ChoiceKey::Upscaler => {
@@ -2089,12 +2113,22 @@ pub(super) fn update_overlay_ui(
         .9
         .as_deref()
         .map(|s| (s.active, s.ray_query_supported, s.blas_count, s.tlas_instances));
+    let grass_status_key = game_res.12.as_deref().map(|g| {
+        (
+            g.enabled,
+            g.active_cell_count(),
+            g.slot_meshes.len(),
+            sun_shadows_index(game_res.3.as_deref(), game_res.11.as_deref()),
+            shadow_resolution_index(game_res.13.as_deref()),
+        )
+    });
     let structure_dirty = !cache.last_open
         || cache.last_page != Some(state.active_page)
         || cache.last_search != state.search
         || cache.last_collapsed != state.collapsed_folders
         || cache.last_dirty_mask != dirty_mask
-        || (state.active_page == PageId::Status && cache.last_gi_status != gi_status_key);
+        || (state.active_page == PageId::Status
+            && (cache.last_gi_status != gi_status_key || cache.last_grass_status != grass_status_key));
 
     if structure_dirty {
         if let (Ok(sb), Ok(ct)) = (hosts.1.single(), hosts.2.single()) {
@@ -2128,6 +2162,9 @@ pub(super) fn update_overlay_ui(
                 game_res.8.as_deref(),
                 game_res.9.as_deref(),
                 game_res.10.as_deref(),
+                game_res.11.as_deref(),
+                game_res.12.as_deref(),
+                game_res.13.as_deref(),
             );
             cache.last_open = true;
             cache.last_page = Some(state.active_page);
@@ -2135,6 +2172,7 @@ pub(super) fn update_overlay_ui(
             cache.last_collapsed = state.collapsed_folders;
             cache.last_dirty_mask = dirty_mask;
             cache.last_gi_status = gi_status_key;
+            cache.last_grass_status = grass_status_key;
         }
     }
 
@@ -2323,6 +2361,8 @@ pub(super) fn update_overlay_ui(
                     game_res.5.as_deref(),
                     game_res.6.as_deref(),
                     game_res.7.as_deref(),
+                    game_res.11.as_deref(),
+                    game_res.13.as_deref(),
                 ),
                 pal.text,
             ),
@@ -3406,6 +3446,8 @@ fn page_rows(page: PageId) -> Vec<RowSpec> {
             slider_row(SliderKey::BendBilinear),
             slider_row(SliderKey::BendContrast),
             RowSpec::SubHeader("Sun Cascades, PCSS & Skin"),
+            RowSpec::Choice { label: "Sun shadows", key: ChoiceKey::SunShadows },
+            RowSpec::Choice { label: "Shadow resolution", key: ChoiceKey::ShadowResolution },
             RowSpec::Choice { label: "Shadow filtering", key: ChoiceKey::ShadowFilter },
             RowSpec::Toggle { label: toggle_label(ToggleKey::PcssSunShadows), key: ToggleKey::PcssSunShadows, restart: false },
             slider_row(SliderKey::PcssSunSoftness),
@@ -3655,6 +3697,8 @@ fn spawn_row(
     light_shadows: Option<&LightShadows>,
     env_ctrl: Option<&EnvironmentControl>,
     grass_cfg: Option<&crate::grass::GrassConfig>,
+    perf_shadows: Option<&PerformanceShadows>,
+    shadow_map: Option<&bevy::light::DirectionalLightShadowMap>,
 ) {
     let label_col_w = Val::Px((185.0 * metrics.scale).min(230.0));
     let row_h = Val::Px(24.0 * metrics.scale);
@@ -3830,6 +3874,8 @@ fn spawn_row(
                 kept_q,
                 light_shadows,
                 env_ctrl,
+                perf_shadows,
+                shadow_map,
             );
             p.spawn(Node {
                 width: Val::Percent(100.0),
@@ -3990,6 +4036,9 @@ fn build_content(
     profiler: Option<&ProfilerSnapshot>,
     gi_status: Option<&crate::gi::GiStatus>,
     grass_cfg: Option<&crate::grass::GrassConfig>,
+    perf_shadows: Option<&PerformanceShadows>,
+    grass_gpu: Option<&crate::grass_gpu::GrassGpuState>,
+    shadow_map: Option<&bevy::light::DirectionalLightShadowMap>,
 ) {
     let q = state.search.trim().to_ascii_lowercase();
     commands.entity(host).with_children(|ct| {
@@ -4014,7 +4063,7 @@ fn build_content(
                     }
                     ct.spawn(txt(format!("{} > {}", folder.label(), pid.label()), metrics.font_px * 0.92, pal.text_disabled, font));
                     for r in &rows {
-                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl, grass_cfg);
+                        spawn_row(ct, r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl, grass_cfg, perf_shadows, shadow_map);
                         hits += 1;
                     }
                 }
@@ -4091,15 +4140,34 @@ fn build_content(
             } else {
                 "OFF".to_string()
             };
+            let sun_sh_diag = format!(
+                "{} ({}px)",
+                SUN_SHADOW_CHOICES[sun_shadows_index(sky, perf_shadows)],
+                SHADOW_RESOLUTIONS[shadow_resolution_index(shadow_map)].0
+            );
+            let grass_gpu_diag = match grass_gpu {
+                Some(g) => format!(
+                    "{} ({}/{} cells, {}/{} slots, pool {})",
+                    if g.enabled { "Active" } else { "OFF" },
+                    g.active_cell_count(),
+                    crate::grass_gpu::MAX_GRASS_CELLS,
+                    g.slot_meshes.len(),
+                    crate::grass_gpu::MAX_DRAW_SLOTS,
+                    crate::grass_gpu::MAX_VISIBLE_PLANTS,
+                ),
+                None => "Unavailable".to_string(),
+            };
             let cfg_loc = config::config_path()
                 .map_or_else(|| "Unavailable".into(), |p| p.display().to_string());
             for (k, v) in [
                 ("Active Skin", state.active_skin().name.to_string()),
                 ("Physical PBR", pbr.to_string()),
                 ("Subsurface Scattering", sss.to_string()),
+                ("Sun Shadows", sun_sh_diag),
                 ("Bend SSS Shader Hook", bend_hook.to_string()),
                 ("Hardware RTGI Hook", gi_hook.to_string()),
                 ("Two-Level GI-1.0", gi_diag),
+                ("GPU Grass Scatter", grass_gpu_diag),
                 ("Modern PBR DoF", dof_status),
                 ("Active Weather & Time", weather),
                 ("Tonemapping Preset", tp_name),
@@ -4168,6 +4236,8 @@ fn build_content(
                 light_shadows,
                 env_ctrl,
                 grass_cfg,
+                perf_shadows,
+                shadow_map,
             );
             for i in 0..PROFILER_PASS_SLOTS {
                 let (pname, pms) = if let Some((n, ms)) = profiler.and_then(|s| s.passes.get(i)) {
@@ -4206,6 +4276,8 @@ fn build_content(
                 light_shadows,
                 env_ctrl,
                 grass_cfg,
+                perf_shadows,
+                shadow_map,
             );
             return;
         }
@@ -4227,7 +4299,7 @@ fn build_content(
         }
 
         for r in page_rows(state.active_page) {
-            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl, grass_cfg);
+            spawn_row(ct, &r, state, pal, metrics, font, graphics, air, presets, sky, msaa, kept_q, light_shadows, env_ctrl, grass_cfg, perf_shadows, shadow_map);
         }
     });
 }
@@ -4441,11 +4513,15 @@ fn choice_display_value(
     kept_q: Option<&KeptQuality>,
     light_shadows: Option<&LightShadows>,
     env_ctrl: Option<&EnvironmentControl>,
+    perf_shadows: Option<&PerformanceShadows>,
+    shadow_map: Option<&bevy::light::DirectionalLightShadowMap>,
 ) -> String {
     match ck {
         ChoiceKey::CloudLevel => graphics.map_or("Normal", |g| g.volumetric_clouds_level.name()).to_string(),
         ChoiceKey::CloudForcedType => cloud_forced_type_name(cfg.clouds.forced_type).to_string(),
         ChoiceKey::AoLevel => graphics.map_or("Quality", |g| g.ambient_occlusion_level.name()).to_string(),
+        ChoiceKey::SunShadows => SUN_SHADOW_CHOICES[sun_shadows_index(sky, perf_shadows)].to_string(),
+        ChoiceKey::ShadowResolution => SHADOW_RESOLUTIONS[shadow_resolution_index(shadow_map)].0.to_string(),
         ChoiceKey::ShadowFilter => {
             let cur = graphics.map_or(ShadowFilteringMethod::Gaussian, |g| g.shadow_filter);
             SHADOW_FILTERS
@@ -4458,7 +4534,13 @@ fn choice_display_value(
             let c = light_shadows.map_or(0, |l| l.choice.min(2));
             LIGHT_SHADOW_CHOICES[c].to_string()
         }
-        ChoiceKey::ScreenAa => AA_CHOICES[aa_choice_index(graphics, msaa)].0.to_string(),
+        ChoiceKey::ScreenAa => {
+            if graphics.is_some_and(|g| g.upscaler.upscaler() != Upscaler::Off) {
+                "Off (upscaler active)".to_string()
+            } else {
+                AA_CHOICES[aa_choice_index(graphics, msaa)].0.to_string()
+            }
+        }
         ChoiceKey::Upscaler => graphics.map_or("Off", |g| g.upscaler.upscaler().name()).to_string(),
         ChoiceKey::UpscaleQuality => {
             let kept = kept_q.map_or(UpscaleQuality::default(), |k| k.0);
@@ -4504,6 +4586,24 @@ fn cloud_forced_type_name(v: u32) -> &'static str {
         3 => "Tower",
         _ => "Weather Mix (Auto)",
     }
+}
+
+fn sun_shadows_index(sky: Option<&SkyState>, perf: Option<&PerformanceShadows>) -> usize {
+    if !sky.map_or(true, |s| s.shadows) {
+        0
+    } else if perf.is_some_and(|p| p.0) {
+        1
+    } else {
+        2
+    }
+}
+
+fn shadow_resolution_index(shadow_map: Option<&bevy::light::DirectionalLightShadowMap>) -> usize {
+    let size = shadow_map.map_or(2048, |m| m.size);
+    SHADOW_RESOLUTIONS
+        .iter()
+        .position(|&(_, s)| s == size)
+        .unwrap_or(0)
 }
 
 fn aa_choice_index(graphics: Option<&Graphics>, msaa: Option<&MsaaSetting>) -> usize {
@@ -4749,5 +4849,41 @@ mod tests {
                 assert_eq!(active_count, 1, "mode {idx} left conflicting flags active");
             }
         }
+    }
+
+    #[test]
+    fn screen_aa_shows_locked_under_upscaler_and_shadow_choices_format() {
+        let cfg = config::ShaderConfig::default();
+        let mut g = Graphics::preset(crate::graphics::Preset::Enhanced);
+        let msaa = MsaaSetting(Msaa::Sample4);
+
+        g.upscaler = UpscalerChoice::new(Upscaler::Off, UpscaleQuality::default());
+        g.screen_aa = ScreenAa::Off;
+        assert_eq!(
+            choice_display_value(ChoiceKey::ScreenAa, &cfg, Some(&g), None, None, Some(&msaa), None, None, None, None, None),
+            "4x"
+        );
+
+        g.upscaler = UpscalerChoice::new(Upscaler::Dlss, UpscaleQuality::NativeAa);
+        assert_eq!(
+            choice_display_value(ChoiceKey::ScreenAa, &cfg, Some(&g), None, None, Some(&msaa), None, None, None, None, None),
+            "Off (upscaler active)"
+        );
+
+        let perf_on = PerformanceShadows(true);
+        let perf_off = PerformanceShadows(false);
+        let map_4k = bevy::light::DirectionalLightShadowMap { size: 4096 };
+        assert_eq!(
+            choice_display_value(ChoiceKey::SunShadows, &cfg, Some(&g), None, None, None, None, None, None, Some(&perf_on), None),
+            "Performance"
+        );
+        assert_eq!(
+            choice_display_value(ChoiceKey::SunShadows, &cfg, Some(&g), None, None, None, None, None, None, Some(&perf_off), None),
+            "Quality"
+        );
+        assert_eq!(
+            choice_display_value(ChoiceKey::ShadowResolution, &cfg, Some(&g), None, None, None, None, None, None, None, Some(&map_4k)),
+            "4096"
+        );
     }
 }

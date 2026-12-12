@@ -104,7 +104,7 @@ const QUAD_SPACING: f32 = 128.0; // 2048 / 16
 const COV_U32_STRIDE: u32 = 289u; // 4 * 289 bytes = 1156 bytes = 289 u32s
 const CELL_LOOKUP_SIDE: i32 = 16;
 const MAX_DRAW_SLOTS: u32 = 512u;
-const MAX_VISIBLE_PLANTS: u32 = 262144u;
+const MAX_VISIBLE_PLANTS: u32 = 524288u;
 const BURN_PATCH: f32 = 64.0;
 const BURN_MAP: i32 = 512;
 const TAU: f32 = 6.28318530718;

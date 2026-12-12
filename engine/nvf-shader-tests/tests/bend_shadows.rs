@@ -66,3 +66,34 @@ fn world_materials_compile_with_bend_shadows_in_display_and_physical_lighting() 
         }
     }
 }
+
+#[test]
+fn grass_backlit_translucency_and_foliage_sss_compose_with_bend_shadows() {
+    for physical in [false, true] {
+        let mut compiler = Compiler::with_all_hooks(physical);
+        for foliage_sss in [false, true] {
+            for bend_on in [false, true] {
+                let mut defs = vec!["NVF_CANOPY", "NVF_AMBIENT_OCCLUSION"];
+                if physical {
+                    defs.push("NVF_PHYSICAL_PBR");
+                }
+                if foliage_sss {
+                    defs.push("NVF_FOLIAGE_SSS");
+                }
+                if bend_on {
+                    defs.push("NVF_BEND_SHADOWS");
+                }
+                let compiled = compiler.compile("nvforever/grass.wesl", &defs);
+                assert_eq!(
+                    binds(&compiled, 0, 57),
+                    bend_on,
+                    "physical={physical} foliage_sss={foliage_sss} bend={bend_on}: binding 57"
+                );
+                assert!(
+                    compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
+                    "physical={physical} {defs:?}: fragment entry point"
+                );
+            }
+        }
+    }
+}

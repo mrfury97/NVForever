@@ -100,3 +100,30 @@ fn world_materials_compile_with_gi_radiance_in_display_and_physical_lighting() {
         }
     }
 }
+
+#[test]
+fn split_skin_sss_composes_with_gi_radiance_and_bend_shadows() {
+    let mut compiler = Compiler::with_all_hooks(true);
+    let defs = [
+        "NVF_PHYSICAL_PBR",
+        "NVF_AMBIENT_OCCLUSION",
+        "NVF_BEND_SHADOWS",
+        "NVF_GI_RADIANCE",
+        "NVF_SKIN_SSS",
+        "NVF_SKIN_SPLIT",
+        "NVF_SKIN_ALBEDO",
+        "DEPTH_PREPASS",
+        "ENVIRONMENT_MAP",
+    ];
+    let compiled = compiler.compile("nvf_assets/nif_material.wesl", &defs);
+    assert!(binds(&compiled, 0, 51), "skin albedo binding 51");
+    assert!(binds(&compiled, 0, 52), "skin spec binding 52");
+    assert!(binds(&compiled, 0, 57), "bend shadow binding 57");
+    assert!(binds(&compiled, 0, 58), "gi binding 58");
+    assert!(binds(&compiled, 0, 59), "gi binding 59");
+    assert!(binds(&compiled, 0, 60), "gi binding 60");
+    assert!(
+        compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
+        "split skin + GI + Bend fragment entry point"
+    );
+}

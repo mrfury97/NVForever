@@ -77,7 +77,7 @@ pub const MAX_COV_SLOTS: usize = 2048;
 pub const MAX_GRASS_TYPES: usize = 256;
 pub const MAX_GRASS_BUCKETS: usize = 256;
 pub const MAX_DRAW_SLOTS: usize = 512;
-pub const MAX_VISIBLE_PLANTS: usize = 262_144;
+pub const MAX_VISIBLE_PLANTS: usize = 524_288;
 pub const HEIGHT_SIDE: usize = 65;
 pub const HEIGHT_STRIDE: usize = HEIGHT_SIDE * HEIGHT_SIDE; // 4225
 pub const COV_U32_STRIDE: usize = 289; // 4 quadrants * 17 * 17 bytes / 4
@@ -536,6 +536,7 @@ struct ExtractedGrassGpu {
     cast_shadows: bool,
     wind_cull_pad: f32,
     active_cells: usize,
+    sun_render_entities: Vec<Entity>,
     grid_map: HashMap<(i32, i32), u32>,
     slot_meshes: Vec<SlotMeshInfo>,
 
@@ -747,10 +748,14 @@ fn extract_grass_gpu(
     mut extracted: ResMut<ExtractedGrassGpu>,
     main_state: Extract<Option<Res<GrassGpuState>>>,
     world_cam: Extract<Query<bevy::render::sync_world::RenderEntity, crate::fly::WorldCamera>>,
+    suns: Extract<Query<bevy::render::sync_world::RenderEntity, With<crate::sky::Sun>>>,
 ) {
     for render_cam in &world_cam {
         commands.entity(render_cam).insert(GrassScatterView);
     }
+
+    extracted.sun_render_entities.clear();
+    extracted.sun_render_entities.extend(suns.iter());
 
     let Some(state) = main_state.as_deref() else {
         extracted.enabled = false;
@@ -928,15 +933,19 @@ fn run_grass_scatter(
         .unwrap_or_else(|| cam_view.clip_from_view * cam_view.world_from_view.to_matrix().inverse());
     let cam_planes = extract_frustum_planes(cam_vp);
 
-    // Find Cascade 0 directional shadow frustum for this view, if active.
+    // Find Cascade 0 directional shadow frustum for the outdoor Sun (never ArmsShade or
+    // other auxiliary directional lights, which carry a tiny near-eye frustum).
     let mut shadow_planes = [[0.0f32; 4]; 6];
     let mut has_shadow_frustum = 0i32;
-    if extracted.cast_shadows {
+    if extracted.cast_shadows && !extracted.sun_render_entities.is_empty() {
         if let Some(vl) = view_lights {
             for &light_e in &vl.lights {
-                if let Ok((LightEntity::Directional { cascade_index: 0, .. }, sv)) =
+                if let Ok((LightEntity::Directional { light_entity, cascade_index: 0 }, sv)) =
                     light_views.get(light_e)
                 {
+                    if !extracted.sun_render_entities.contains(light_entity) {
+                        continue;
+                    }
                     let svp = sv.clip_from_world.unwrap_or_else(|| {
                         sv.clip_from_view * sv.world_from_view.to_matrix().inverse()
                     });
@@ -1130,7 +1139,7 @@ impl Plugin for GrassGpuPlugin {
     }
 }
 
-/// Allocate the shared `visible_plants` storage buffer asset (12.6 MB, `STORAGE | COPY_DST`).
+/// Allocate the shared `visible_plants` storage buffer asset (25.2 MB, `STORAGE | COPY_DST`).
 pub fn create_visible_plants_buffer(buffers: &mut Assets<ShaderBuffer>) -> Handle<ShaderBuffer> {
     let mut sb = ShaderBuffer::with_size((MAX_VISIBLE_PLANTS * 48) as u64, RenderAssetUsages::RENDER_WORLD);
     sb.buffer_usage |= BufferUsages::STORAGE | BufferUsages::COPY_DST;
@@ -1141,6 +1150,13 @@ pub fn create_visible_plants_buffer(buffers: &mut Assets<ShaderBuffer>) -> Handl
 mod tests {
     use super::*;
     use bevy::pbr::NvfDrawIndexedIndirect;
+
+    #[test]
+    fn wgsl_max_visible_plants_matches_rust_constant() {
+        let wgsl = include_str!("grass_scatter.wgsl");
+        let needle = format!("const MAX_VISIBLE_PLANTS: u32 = {}u;", MAX_VISIBLE_PLANTS);
+        assert!(wgsl.contains(&needle), "grass_scatter.wgsl must match Rust MAX_VISIBLE_PLANTS ({MAX_VISIBLE_PLANTS})");
+    }
 
     #[test]
     fn frustum_planes_keep_visible_and_cull_behind() {

@@ -50,11 +50,12 @@ import bevy_render::globals::Globals;
 // (sun_visibility.wesl) [design, #6075]. With Ambient occlusion on it also takes the
 // occlusion pass's sun contact shadow (ssao_lighting.wesl `nvf_physical_occlusion` .z), as
 // the loop's ssao_lighting/hook.rs `PHYSICAL_CONTACT_SHADOW_TEXT` gives the first light.
-@if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::nvf_physical_occlusion;
+@if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && NVF_AMBIENT_OCCLUSION && !NVF_BEND_SHADOWS) import nvforever::ssao_lighting::nvf_physical_occlusion;
+@if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && NVF_BEND_SHADOWS && !FIRST_PERSON_DEPTH) import nvforever::bend_shadows_lighting::nvf_bend_shadow;
 @if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && CONTACT_SHADOWS && DEPTH_PREPASS) import bevy_pbr::render::pbr_functions::calculate_contact_shadow;
 @if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && CONTACT_SHADOWS && DEPTH_PREPASS) import bevy_pbr::render::mesh_view_bindings::contact_shadows_settings;
 @if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && CONTACT_SHADOWS && DEPTH_PREPASS) import bevy_pbr::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT;
-@if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && NVF_SUN_VISIBILITY) import bevy_pbr::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT;
+@if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && (NVF_SUN_VISIBILITY || (NVF_BEND_SHADOWS && !FIRST_PERSON_DEPTH))) import bevy_pbr::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT;
 @if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && NVF_SUN_VISIBILITY) import nvforever::sun_visibility::nvf_sun_visibility;
 @if(!PREPASS_PIPELINE && VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) import bevy_pbr::prepass::bindings::previous_view_uniforms;
@@ -318,7 +319,7 @@ fn fragment(
         let tip_weight = mix(0.35, 1.0, canopy_tip);
         let ndotv = max(abs(dot(pbr_input.N, pbr_input.V)), 0.0001);
         let rim_grazing = pow(1.0 - saturate(ndotv), 2.5);
-        @if(NVF_AMBIENT_OCCLUSION) let sun_contact = nvf_physical_occlusion(in.position.xy, -view_z).z;
+        @if(NVF_AMBIENT_OCCLUSION && !NVF_BEND_SHADOWS) let sun_contact = nvf_physical_occlusion(in.position.xy, -view_z).z;
         for (var i = 0u; i < lights.n_directional_lights; i += 1u) {
             let light = lights.directional_lights[i];
             let L = light.direction_to_light;
@@ -330,8 +331,9 @@ fn fragment(
                 let back_pos = in.world_position + vec4<f32>(L * 6.0, 0.0);
                 let back_n = select(pbr_input.world_normal, -pbr_input.world_normal, dot(pbr_input.N, L) < 0.0);
                 sh = fetch_directional_shadow(i, back_pos, back_n, view_z, in.position.xy);
-                // The occlusion pass's sun contact on the first light of a world view.
-                @if(NVF_AMBIENT_OCCLUSION)
+                // The occlusion pass's sun contact on the first light of a world view
+                // (replaced by full-res Bend SSS when active).
+                @if(NVF_AMBIENT_OCCLUSION && !NVF_BEND_SHADOWS)
                 if i == 0u && lights.ambient_color.a < 0.0 {
                     sh *= sun_contact;
                 }
@@ -344,6 +346,10 @@ fn fragment(
             @if(NVF_SUN_VISIBILITY)
             if (light.flags & DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT) != 0u {
                 sh = nvf_sun_visibility(in.world_position.xyz, L, sh, view_z);
+            }
+            @if(NVF_BEND_SHADOWS && !FIRST_PERSON_DEPTH)
+            if (light.flags & DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT) != 0u {
+                sh *= nvf_bend_shadow(in.position.xy);
             }
             if sh <= 0.001 {
                 continue;

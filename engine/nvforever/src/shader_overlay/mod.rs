@@ -443,6 +443,7 @@ impl ShaderOverlayState {
         self.config.bend_sss = def.bend_sss;
         self.config.ao = def.ao;
         self.config.ssgi = def.ssgi;
+        self.config.gi = def.gi;
         self.config.aerial = def.aerial;
         self.config.haze = def.haze;
         self.config.heat_haze = def.heat_haze;
@@ -1007,6 +1008,8 @@ mod tests {
         st.config.style.skin = "Pip-Boy".into();
         st.config.clouds.density = 1.9;
         st.config.ssgi.strength_scale = 2.0;
+        st.config.gi.enabled = true;
+        st.config.gi.bounce_strength = 1.8;
         st.config.ao.radius = 80.0;
         st.config.aerial.strength_scale = 1.8;
         st.config.haze.density_scale = 1.7;
@@ -1043,6 +1046,7 @@ mod tests {
 
         st.reset_all(None);
         let def = ShaderConfig::default();
+        assert_eq!(st.config.gi, def.gi);
         assert_eq!(st.config.sky, def.sky);
         assert_eq!(st.config.aerial, def.aerial);
         assert_eq!(st.config.haze, def.haze);
