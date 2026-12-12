@@ -537,8 +537,15 @@ impl SplitInputs<'_> {
     }
 
     /// The window's split plus sorted top-level and sub-pass GPU durations (ms) from
-    /// Bevy's render diagnostics store while active.
+    /// Bevy's render diagnostics store while active (capped to top 20 for compact UI).
     pub fn read_with_passes(&self) -> (Option<Split>, Vec<(String, f32)>) {
+        let (split, mut passes) = self.read_with_all_passes();
+        passes.truncate(20);
+        (split, passes)
+    }
+
+    /// Full untruncated per-pass GPU durations (ms) for `deep_probe`.
+    pub fn read_with_all_passes(&self) -> (Option<Split>, Vec<(String, f32)>) {
         let m = self.clock.0.take();
         let now = Instant::now();
         // The frames of this window recorded since the showing began: the store stamps a
@@ -566,7 +573,6 @@ impl SplitInputs<'_> {
             gpu_frame_ms(rows)
         });
         passes.sort_by(|a, b| b.1.total_cmp(&a.1));
-        passes.truncate(20);
         let split = m.main.map(|main_ms| Split {
             main_ms: main_ms + m.extract.unwrap_or(0.0),
             extract_ms: m.extract.unwrap_or(0.0),

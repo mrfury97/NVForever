@@ -83,14 +83,23 @@ use readings::{Frames, Readings};
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProfilerDemand(pub bool);
 
-/// Latest CPU/GPU split and per-pass GPU breakdown sampled for the shader overlay Profiler page.
+/// Whether the standalone `F9` Performance Probe (`deep_probe`) requests live frame-split & GPU timestamps.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeepProbeProfilerDemand(pub bool);
+
+/// Latest CPU/GPU split and per-pass GPU breakdown sampled for the shader overlay Profiler page
+/// and the standalone `F9` Performance Probe.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct ProfilerSnapshot {
     pub main_ms: Option<f32>,
+    #[allow(dead_code)]
+    pub extract_ms: Option<f32>,
     pub render_ms: Option<f32>,
     pub wait_ms: Option<f32>,
     pub gpu_ms: Option<f32>,
     pub passes: Vec<(String, f32)>,
+    /// Incremented every time a fresh reading is published (lets `deep_probe` consume exact samples once).
+    pub seq: u64,
 }
 
 /// Whether the overlay is shown, and its rows.
@@ -163,6 +172,7 @@ impl Plugin for PerfOverlayPlugin {
         // (`nvf_play::interface::fix_ui_scale`, PostStartup).
         app.insert_resource(FpsCounter { show: self.0, ..default() })
             .init_resource::<ProfilerDemand>()
+            .init_resource::<DeepProbeProfilerDemand>()
             .init_resource::<ProfilerSnapshot>()
             .init_resource::<Overlay>()
             .add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
@@ -183,6 +193,7 @@ impl Plugin for PerfOverlayPlugin {
 fn switch(
     counter: Res<FpsCounter>,
     demand: Res<ProfilerDemand>,
+    probe_demand: Res<DeepProbeProfilerDemand>,
     mut overlay: ResMut<Overlay>,
     clock: Res<split::SplitClock>,
     benchmark: Option<Res<crate::benchmark::Runtime>>,
@@ -190,12 +201,13 @@ fn switch(
     mut was: Local<Option<bool>>,
     mut split_was: Local<bool>,
 ) {
-    if !counter.is_changed() && !demand.is_changed() {
+    if !counter.is_changed() && !demand.is_changed() && !probe_demand.is_changed() {
         return;
     }
+    let want_prof = demand.0 || probe_demand.0;
     let split_on = counter.show && counter.rows.split;
-    clock.0.set_on(split_on || demand.0 || benchmark.is_some());
-    if demand.is_changed() && !demand.0 {
+    clock.0.set_on(split_on || want_prof || benchmark.is_some());
+    if (demand.is_changed() || probe_demand.is_changed()) && !want_prof {
         *profiler = ProfilerSnapshot::default();
     }
     if !counter.is_changed() {
@@ -290,6 +302,7 @@ fn follow_upscale(o: &mut Overlay, on: bool, now: impl FnOnce() -> Option<readin
 fn sample(
     counter: Res<FpsCounter>,
     demand: Res<ProfilerDemand>,
+    probe_demand: Res<DeepProbeProfilerDemand>,
     time: Res<Time<Real>>,
     generated: Option<Res<GeneratedFrames>>,
     budget: Option<Res<MemoryBudget>>,
@@ -303,22 +316,33 @@ fn sample(
     // Frame generation's count, noted every frame after the frame's time, the overlay
     // shown or not ([`readings::Frames::note_generated`]).
     let generated = generated_count(generated.as_deref());
+    let want_prof = demand.0 || probe_demand.0;
     if !counter.show {
         overlay.frames.note_generated(generated);
-        if demand.0 && !timing.for_benchmark() {
+        if want_prof && !timing.for_benchmark() {
             let dt = time.delta_secs();
             if dt.is_finite() && dt > 0.0 {
                 *prof_since += dt;
             }
-            if *prof_since >= 0.25 {
+            // When `deep_probe` is actively capturing/sweeping, sample every frame so per-frame
+            // CSV records and sweep phases receive fresh CPU/GPU splits without 250 ms quantization.
+            let period = if probe_demand.0 { 0.0 } else { 0.25 };
+            if *prof_since >= period {
                 *prof_since = 0.0;
-                let (s, passes) = timing.read_with_passes();
+                let (s, passes) = if probe_demand.0 {
+                    timing.read_with_all_passes()
+                } else {
+                    timing.read_with_passes()
+                };
+                let next_seq = profiler.seq.wrapping_add(1);
                 *profiler = ProfilerSnapshot {
                     main_ms: s.map(|v| v.main_ms),
+                    extract_ms: s.map(|v| v.extract_ms),
                     render_ms: s.and_then(|v| v.render_ms),
                     wait_ms: s.and_then(|v| v.wait_ms),
                     gpu_ms: s.and_then(|v| v.gpu_ms),
                     passes,
+                    seq: next_seq,
                 };
             }
         } else {
@@ -353,18 +377,25 @@ fn sample(
     }
     let frame = overlay.frames.take();
     let got = u.map_or_else(usage::Usage::default, |u| u.read());
-    let (split_raw, prof_passes) = if (rows.split || demand.0) && !timing.for_benchmark() {
-        timing.read_with_passes()
+    let (split_raw, prof_passes) = if (rows.split || want_prof) && !timing.for_benchmark() {
+        if probe_demand.0 {
+            timing.read_with_all_passes()
+        } else {
+            timing.read_with_passes()
+        }
     } else {
         (None, Vec::new())
     };
-    if demand.0 {
+    if want_prof {
+        let next_seq = profiler.seq.wrapping_add(1);
         *profiler = ProfilerSnapshot {
             main_ms: split_raw.map(|v| v.main_ms),
+            extract_ms: split_raw.map(|v| v.extract_ms),
             render_ms: split_raw.and_then(|v| v.render_ms),
             wait_ms: split_raw.and_then(|v| v.wait_ms),
             gpu_ms: split_raw.and_then(|v| v.gpu_ms),
             passes: prof_passes,
+            seq: next_seq,
         };
     }
     let split = rows.split.then_some(split_raw).flatten();

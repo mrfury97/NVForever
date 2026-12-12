@@ -6204,6 +6204,7 @@ impl<'a> Game<'a> {
         if self.script_blocked(key, script, event) {
             return false;
         }
+        let _probe_guard = crate::script_probe::ScriptGuard::enter(script.0, unit.shared_key());
         let mut ran = false;
         let coded = |b: &&Block| !coded_only || b.params.as_ref().is_some_and(|p| !p.is_empty());
         for (i, b) in unit.program.blocks.iter().enumerate().filter(|(_, b)| b.event == event && coded(b)) {

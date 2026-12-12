@@ -653,10 +653,12 @@ fn handle_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     mut typed: MessageReader<KeyboardInput>,
     mut state: ResMut<ShaderOverlayState>,
+    probe_open: Option<Res<crate::deep_probe::DeepProbeOpen>>,
     mut capture: ResMut<OverlayCapture>,
     menu_flags: OverlayMenuFlags<'_>,
 ) {
     state.closed_this_frame = false;
+    let probe_holds = probe_open.as_deref().is_some_and(|p| p.0);
     let (main_menu, console, paused, active_menu, external_kb) = menu_flags;
     let blocked_by_game_ui = main_menu.is_some_and(|m| m.open)
         || console.is_some_and(|c| c.open)
@@ -668,7 +670,7 @@ fn handle_hotkeys(
         if state.open {
             state.set_open(false);
         }
-        capture.set_if_neq(OverlayCapture(false));
+        capture.set_if_neq(OverlayCapture(probe_holds));
         typed.clear();
         return;
     }
@@ -741,7 +743,7 @@ fn handle_hotkeys(
         }
     }
 
-    capture.set_if_neq(OverlayCapture(state.open || state.closed_this_frame));
+    capture.set_if_neq(OverlayCapture(state.open || state.closed_this_frame || probe_holds));
 }
 
 fn update_fps_stats(time: Res<Time<Real>>, mut state: ResMut<ShaderOverlayState>) {

@@ -203,13 +203,53 @@ pub fn outfit_replacements(count: usize, ms: f64) {
 /// and the window's frame took 100-500 ms on long tours with nothing else in them).
 static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PIPELINES_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_OPAQUE_BINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PHASE_MASK_BINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PHASE_SHADOW_BINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PHASE_TRANS_ITEMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_SPAN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Time per span key since the last frame's report: (seconds, entries).
 static FRAME: Mutex<Option<HashMap<String, (f64, u64)>>> = Mutex::new(None);
+/// Per-frame span accumulator for the standalone Performance Probe (`deep_probe`).
+static PROBE_FRAME: Mutex<Option<HashMap<String, (f64, u64)>>> = Mutex::new(None);
 
-/// The layer, when the profile is asked for.
+/// Enables or disables live span & render-phase telemetry for `deep_probe` (zero cost when off).
+pub fn set_probe_active(on: bool) {
+    PROBE_SPAN_ACTIVE.store(on, std::sync::atomic::Ordering::Release);
+    if !on {
+        if let Ok(mut f) = PROBE_FRAME.lock() {
+            *f = None;
+        }
+    }
+}
+
+/// Drains the spans recorded since the previous frame for `deep_probe`.
+pub fn take_probe_frame() -> HashMap<String, (f64, u64)> {
+    let mut f = PROBE_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    f.take().unwrap_or_default()
+}
+
+/// Latest `(ready_pipelines, waiting_pipelines)` snapshot from the render world.
+pub fn pipeline_snapshot() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PIPELINES.load(Relaxed), PIPELINES_WAITING.load(Relaxed))
+}
+
+/// Latest `(opaque_bins, alpha_mask_bins, shadow_bins, transparent_items)` from the render world.
+pub fn phase_bin_snapshot() -> (u32, u32, u32, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        PHASE_OPAQUE_BINS.load(Relaxed),
+        PHASE_MASK_BINS.load(Relaxed),
+        PHASE_SHADOW_BINS.load(Relaxed),
+        PHASE_TRANS_ITEMS.load(Relaxed),
+    )
+}
+
+/// Always installs `SpanTimes`, which short-circuits on a single relaxed atomic check when
+/// neither `NVF_PLAY_TEST_PROFILE` nor the standalone Performance Probe (`F9`) is active.
 pub fn layer() -> Option<BoxedLayer> {
-    interval()?;
     Some(Box::new(SpanTimes))
 }
 
@@ -265,6 +305,9 @@ fn span_key(base: &str, fields: NameField) -> String {
 
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for SpanTimes {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        if interval().is_none() && !PROBE_SPAN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let mut fields = NameField::default();
         attrs.record(&mut fields);
         let key = span_key(attrs.metadata().name(), fields);
@@ -274,6 +317,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for SpanTimes {
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+        if interval().is_none() && !PROBE_SPAN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if let Some(span) = ctx.span(id) {
             if let Some(t) = span.extensions_mut().get_mut::<Timing>() {
                 t.entered = Some(Instant::now());
@@ -282,20 +328,33 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for SpanTimes {
     }
 
     fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+        let prof_on = interval().is_some();
+        let probe_on = PROBE_SPAN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+        if !prof_on && !probe_on {
+            return;
+        }
         let Some(span) = ctx.span(id) else { return };
         let mut ext = span.extensions_mut();
         let Some(t) = ext.get_mut::<Timing>() else { return };
         let Some(at) = t.entered.take() else { return };
         let secs = at.elapsed().as_secs_f64();
-        let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        let e = totals.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
-        e.0 += secs;
-        e.1 += 1;
-        drop(totals);
-        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        let e = frame.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
-        e.0 += secs;
-        e.1 += 1;
+        if prof_on {
+            let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let e = totals.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
+            e.0 += secs;
+            e.1 += 1;
+            drop(totals);
+            let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+            let e = frame.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
+            e.0 += secs;
+            e.1 += 1;
+        }
+        if probe_on {
+            let mut pf = PROBE_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+            let e = pf.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
+            e.0 += secs;
+            e.1 += 1;
+        }
     }
 }
 
@@ -326,6 +385,11 @@ impl Plugin for ProfilePlugin {
             fnv_nav::path::probe::enable();
             fnv_ai::apart::probe::enable();
             app.add_systems(Last, report_counts);
+        }
+        // Always install lightweight gated render-world counters for `deep_probe` (single
+        // relaxed atomic early-return when neither `NVF_PLAY_TEST_PROFILE` nor `deep_probe` is active).
+        if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render.add_systems(bevy::render::Render, probe_render_counters.in_set(bevy::render::RenderSystems::Render));
         }
         let Some(every) = interval() else { return };
         info!("test aid NVF_PLAY_TEST_PROFILE: a span profile every {every} s");
@@ -380,6 +444,37 @@ fn pipeline_counts(cache: Res<bevy::render::render_resource::PipelineCache>) {
     use std::sync::atomic::Ordering::Relaxed;
     PIPELINES.store(cache.pipelines().count() as u64, Relaxed);
     PIPELINES_WAITING.store(cache.waiting_pipelines().count() as u64, Relaxed);
+}
+
+/// Lightweight gated render-world telemetry for `deep_probe` (pipeline & binned phase counts).
+fn probe_render_counters(
+    cache: Res<bevy::render::render_resource::PipelineCache>,
+    shadow: Res<ViewBinnedRenderPhases<bevy::pbr::Shadow>>,
+    opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
+    transparent: Res<bevy::render::render_phase::ViewSortedRenderPhases<bevy::core_pipeline::core_3d::Transparent3d>>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PROBE_SPAN_ACTIVE.load(Relaxed) {
+        return;
+    }
+    PIPELINES.store(cache.pipelines().count() as u64, Relaxed);
+    PIPELINES_WAITING.store(cache.waiting_pipelines().count() as u64, Relaxed);
+    let count_bins = |m: usize, b: usize, u: usize| -> u32 { (m + b + u).min(u32::MAX as usize) as u32 };
+    let sum_phase = |phases: &ViewBinnedRenderPhases<Opaque3d>| -> u32 {
+        phases.values().map(|p| count_bins(p.multidrawable_meshes.len(), p.batchable_meshes.len(), p.unbatchable_meshes.len())).sum()
+    };
+    let sum_mask = |phases: &ViewBinnedRenderPhases<AlphaMask3d>| -> u32 {
+        phases.values().map(|p| count_bins(p.multidrawable_meshes.len(), p.batchable_meshes.len(), p.unbatchable_meshes.len())).sum()
+    };
+    let sum_shadow = |phases: &ViewBinnedRenderPhases<bevy::pbr::Shadow>| -> u32 {
+        phases.values().map(|p| count_bins(p.multidrawable_meshes.len(), p.batchable_meshes.len(), p.unbatchable_meshes.len())).sum()
+    };
+    PHASE_OPAQUE_BINS.store(sum_phase(&opaque), Relaxed);
+    PHASE_MASK_BINS.store(sum_mask(&mask), Relaxed);
+    PHASE_SHADOW_BINS.store(sum_shadow(&shadow), Relaxed);
+    let trans_items: usize = transparent.values().map(|p| p.items.len()).sum();
+    PHASE_TRANS_ITEMS.store(trans_items.min(u32::MAX as usize) as u32, Relaxed);
 }
 
 /// `<phase> <v> views, <m> multi-drawn sets, <b> batched bins, <u> unbatched bins`, summed

@@ -259,6 +259,7 @@ pub mod radiation;
 pub mod radio;
 pub mod repair;
 pub mod respawn;
+pub mod script_probe;
 pub mod resurrect;
 pub mod rest;
 pub mod roulette;

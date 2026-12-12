@@ -312,6 +312,7 @@ mod terrain_lod;
 mod terrain_parallax_ab;
 mod terrain_shadows;
 mod bend_shadows;
+mod deep_probe;
 mod gi;
 mod shader_overlay;
 mod terrain_wireframe;
@@ -2711,6 +2712,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(bend_shadows::BendShadowsPlugin)
     .add_plugins(gi::GiPlugin)
     .add_plugins(shader_overlay::ShaderOverlayPlugin)
+    .add_plugins(deep_probe::DeepProbePlugin)
     .add_systems(Update, (cell_buffer::remember, cell_buffer::tell_game).chain().after(world::stream))
     .add_systems(Update, world::script_markers.before(world::stream))
     // The start's cells read ahead under its picture hold, before `stream` may run.
